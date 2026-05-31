@@ -64,13 +64,13 @@ impl Modifiers {
 ///
 /// The `code` is a `global-hotkey` `Code` token name (e.g. `"Space"`,
 /// `"KeyS"`, `"KeyR"`, `"KeyV"`) kept as a `String` at this layer so L0 has no
-/// hard dependency on the hotkey crate's enum in its public types; the macOS
-/// hotkey backend parses it into `global_hotkey::hotkey::Code`. This is the
-/// `accel: Accelerator` argument named in spec § 8.
+/// hard dependency on any hotkey crate's enum in its public types; the macOS
+/// hotkey backend maps it to a macOS virtual keycode for the `NSEvent` monitor.
+/// This is the `accel: Accelerator` argument named in spec § 8.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Accelerator {
     pub mods: Modifiers,
-    /// `KeyboardEvent.code`-style token (matches `global-hotkey`'s `Code`).
+    /// `KeyboardEvent.code`-style token (`"Space"`, `"KeyS"`, …).
     pub code: String,
 }
 
@@ -265,6 +265,12 @@ pub trait HotkeyBackend: Send + Sync {
     fn register(&mut self, id: HotkeyId, accel: Accelerator) -> Result<()>;
     fn unregister(&mut self, id: HotkeyId);
     fn events(&self) -> broadcast::Receiver<HotkeyEvent>;
+    /// Install any OS-level event hook required for delivery. Must be called once
+    /// on the **main thread after the UI event loop is running** (the macOS
+    /// `NSEvent` global monitor needs `NSApplication` to exist and the run loop
+    /// to pump). Idempotent. Default: no-op — backends whose `register` is
+    /// self-sufficient need not override it.
+    fn arm(&self) {}
 }
 
 pub trait OverlayBackend: Send + Sync {

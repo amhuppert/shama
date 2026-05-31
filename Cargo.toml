@@ -24,7 +24,6 @@ cpal = "0.17.3"
 dirs = "6.0.0"
 eframe = { version = "0.34.3", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 egui = "0.34.3"
-global-hotkey = "0.8.0"
 hound = "3.5.1"
 image = "0.25.10"
 keyring = "4.0.1"
@@ -52,9 +51,10 @@ tray-icon = "0.24.0"
 uuid = { version = "1.23.2", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 core-foundation = "0.10.1"
 objc2 = "0.6.4"
-objc2-app-kit = "0.3.2"
+objc2-app-kit = { version = "0.3.2", features = ["block2"] }
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioServices"] }
 objc2-core-foundation = "0.3.2"
 objc2-foundation = { version = "0.3.2", features = ["NSString", "NSThread", "NSGeometry"] }

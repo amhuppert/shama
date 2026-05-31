@@ -609,9 +609,12 @@ fn apply_hotkeys(
         let Some(accel) = accel else {
             continue; // cleared/unbound (FR-G2.1) — reachable via tray only.
         };
-        if let Err(e) = hotkey.register(*id, accel.clone()) {
-            tracing::warn!(?id, error = %e, "hotkey registration failed (rebind in Setup)");
-            conflicts.push(*id);
+        match hotkey.register(*id, accel.clone()) {
+            Ok(()) => tracing::info!(?id, chord = %accel.code, "hotkey registered"),
+            Err(e) => {
+                tracing::warn!(?id, error = %e, "hotkey registration failed (rebind in Setup)");
+                conflicts.push(*id);
+            }
         }
     }
     conflicts
@@ -965,6 +968,17 @@ struct TrayState {
 
 impl ShamaApp {
     fn new(cc: &eframe::CreationContext<'_>, services: Services) -> Self {
+        // Install OS-level hotkey delivery now that we are on the main thread
+        // with NSApplication up and the run loop about to pump (the macOS
+        // NSEvent global monitor requires this; FR-G2). Idempotent; a no-op on
+        // backends whose `register` is self-sufficient. The live backend lives in
+        // the `PLATFORM_FOR_UI` one-shot handoff.
+        if let Some(p) = PLATFORM_FOR_UI.get() {
+            if let Ok(hk) = p.hotkey.lock() {
+                hk.arm();
+            }
+        }
+
         // Wire the repaint pump: whenever the actor publishes state or an event,
         // wake the egui event loop so the UI reflects it (§ 5.6). The root
         // context repaint re-renders every deferred viewport the app draws, so a

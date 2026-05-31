@@ -1,243 +1,273 @@
-//! macOS global hotkey backend (spec § 8 `HotkeyBackend`; FR-G2.x).
+//! macOS global hotkey backend via an `NSEvent` global monitor (spec § 8
+//! `HotkeyBackend`; FR-G2.x).
 //!
-//! Wraps the [`global_hotkey`] `GlobalHotKeyManager` (Carbon-style registration).
-//! The crate delivers activations on a single process-global crossbeam channel
-//! keyed by an opaque `u32` id; this backend keeps a `u32 → HotkeyId` map and a
-//! background listener thread that rebroadcasts **press** events (FR-G2.1 is
-//! press-to-toggle, so we ignore the matching key-up) onto a tokio
-//! [`broadcast`] channel the actor subscribes to.
+//! ## Why not `global-hotkey`?
 //!
-//! Registration failures never panic (FR-G2.8): `register` returns
-//! `Err(AppError::Platform(..))` and the bootstrap surfaces the conflict in the
-//! tray badge + Rebind panel.
+//! The `global-hotkey` crate uses Carbon `RegisterEventHotKey`, whose events are
+//! dispatched through the main run loop — and that path is **not delivered under
+//! `eframe`/`winit`** on macOS (registration succeeds but the handler never
+//! fires). Instead we observe key-down events with
+//! `+[NSEvent addGlobalMonitorForEventsMatchingMask:handler:]`, which runs
+//! independently of winit's event loop. This is the same mechanism the legacy
+//! Swift `MacKeyServer` uses and, like it, requires the **Input Monitoring**
+//! permission the spec's Setup flow already asks for (FR-G2.8).
+//!
+//! ## Model
+//!
+//! A single global monitor observes every key-down and matches it against a
+//! shared `HotkeyId → Chord` map; [`HotkeyBackend::register`]/`unregister` just
+//! mutate that map (no per-chord OS registration, so there is no cross-app chord
+//! conflict to fail on — only an unmapped key token fails, FR-G2.8). The monitor
+//! is installed lazily by [`HotkeyBackend::arm`], which **must** be called on the
+//! main thread after `NSApplication` exists and the run loop is pumping (the
+//! `eframe` app creator). Matched presses are rebroadcast on a tokio
+//! [`broadcast`] channel the actor subscribes to; FR-G2.1 is press-to-toggle, so
+//! a key-down is exactly one intent (there is no key-up to suppress here).
 
 use std::collections::HashMap;
-use std::str::FromStr;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use global_hotkey::hotkey::{Code, HotKey, Modifiers as GhModifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use block2::RcBlock;
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
 use tokio::sync::broadcast;
 
 use crate::domain::ids::HotkeyId;
 use crate::error::{AppError, Result};
-use crate::platform::{Accelerator, HotkeyBackend, HotkeyEvent, Modifiers};
+use crate::platform::{Accelerator, HotkeyBackend, HotkeyEvent};
 
 /// Capacity of the rebroadcast channel. Hotkey presses are rare; a small buffer
 /// is plenty and a slow consumer simply lags (the actor only cares about the
 /// latest intent).
 const EVENT_CHANNEL_CAP: usize = 32;
 
-/// Translate a platform-neutral [`Accelerator`] into a `global-hotkey`
-/// [`HotKey`]. Pure (no OS calls) so the mapping is unit-tested.
-///
-/// The `code` token is a `KeyboardEvent.code` string (`"Space"`, `"KeyS"`, …)
-/// parsed by `keyboard_types::Code::from_str`; unknown tokens are a config
-/// error surfaced as [`AppError::Platform`].
-pub fn accelerator_to_hotkey(accel: &Accelerator) -> Result<HotKey> {
-    let code = Code::from_str(&accel.code).map_err(|_| {
+/// A registered chord: a macOS virtual keycode plus an **exact** match on the
+/// four device-independent modifier keys.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Chord {
+    keycode: u16,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+}
+
+impl Chord {
+    /// Exact-match test against an observed key-down's keycode + modifier state.
+    fn matches(&self, keycode: u16, ctrl: bool, alt: bool, shift: bool, meta: bool) -> bool {
+        self.keycode == keycode
+            && self.ctrl == ctrl
+            && self.alt == alt
+            && self.shift == shift
+            && self.meta == meta
+    }
+}
+
+/// Translate a platform-neutral [`Accelerator`] into a [`Chord`]. Pure (no OS
+/// calls) so the mapping is unit-tested. Unknown code tokens are a config error
+/// surfaced as [`AppError::Platform`] (FR-G2.8 — reported, never a panic).
+fn accelerator_to_chord(accel: &Accelerator) -> Result<Chord> {
+    let keycode = code_to_macos_keycode(&accel.code).ok_or_else(|| {
         AppError::Platform(format!(
             "unrecognized hotkey code token '{}' (expected a KeyboardEvent.code, e.g. 'Space' or 'KeyS')",
             accel.code
         ))
     })?;
-    let mods = modifiers_to_gh(accel.mods);
-    Ok(HotKey::new(Some(mods), code))
+    Ok(Chord {
+        keycode,
+        ctrl: accel.mods.ctrl,
+        alt: accel.mods.alt,
+        shift: accel.mods.shift,
+        meta: accel.mods.meta,
+    })
 }
 
-/// Map our [`Modifiers`] bitset to `global-hotkey`'s `keyboard_types::Modifiers`.
-fn modifiers_to_gh(m: Modifiers) -> GhModifiers {
-    let mut out = GhModifiers::empty();
-    if m.ctrl {
-        out |= GhModifiers::CONTROL;
-    }
-    if m.alt {
-        out |= GhModifiers::ALT;
-    }
-    if m.shift {
-        out |= GhModifiers::SHIFT;
-    }
-    if m.meta {
-        // global-hotkey normalizes META → SUPER internally; set SUPER directly.
-        out |= GhModifiers::SUPER;
-    }
-    out
+/// Map a `KeyboardEvent.code` token to a macOS virtual keycode (`kVK_*` from
+/// Carbon `HIToolbox/Events.h`). macOS letter keycodes are **not** alphabetical,
+/// so this is an explicit table. Covers the realistic configurable set; unknown
+/// tokens return `None` and fail registration (FR-G2.8).
+fn code_to_macos_keycode(code: &str) -> Option<u16> {
+    Some(match code {
+        // Letters (kVK_ANSI_*) — note the non-alphabetical ordering.
+        "KeyA" => 0x00, "KeyS" => 0x01, "KeyD" => 0x02, "KeyF" => 0x03,
+        "KeyH" => 0x04, "KeyG" => 0x05, "KeyZ" => 0x06, "KeyX" => 0x07,
+        "KeyC" => 0x08, "KeyV" => 0x09, "KeyB" => 0x0B, "KeyQ" => 0x0C,
+        "KeyW" => 0x0D, "KeyE" => 0x0E, "KeyR" => 0x0F, "KeyY" => 0x10,
+        "KeyT" => 0x11, "KeyO" => 0x1F, "KeyU" => 0x20, "KeyI" => 0x22,
+        "KeyP" => 0x23, "KeyL" => 0x25, "KeyJ" => 0x26, "KeyK" => 0x28,
+        "KeyN" => 0x2D, "KeyM" => 0x2E,
+        // Digit row.
+        "Digit1" => 0x12, "Digit2" => 0x13, "Digit3" => 0x14, "Digit4" => 0x15,
+        "Digit6" => 0x16, "Digit5" => 0x17, "Digit9" => 0x19, "Digit7" => 0x1A,
+        "Digit8" => 0x1C, "Digit0" => 0x1D,
+        // Punctuation.
+        "Equal" => 0x18, "Minus" => 0x1B, "BracketRight" => 0x1E,
+        "BracketLeft" => 0x21, "Quote" => 0x27, "Semicolon" => 0x29,
+        "Backslash" => 0x2A, "Comma" => 0x2B, "Slash" => 0x2C, "Period" => 0x2F,
+        "Backquote" => 0x32,
+        // Named keys.
+        "Return" | "Enter" => 0x24, "Tab" => 0x30, "Space" => 0x31,
+        "Backspace" => 0x33, "Escape" => 0x35,
+        "ArrowLeft" => 0x7B, "ArrowRight" => 0x7C, "ArrowDown" => 0x7D, "ArrowUp" => 0x7E,
+        // Function keys.
+        "F1" => 0x7A, "F2" => 0x78, "F3" => 0x63, "F4" => 0x76, "F5" => 0x60,
+        "F6" => 0x61, "F7" => 0x62, "F8" => 0x64, "F9" => 0x65, "F10" => 0x6D,
+        "F11" => 0x67, "F12" => 0x6F,
+        _ => return None,
+    })
 }
 
-/// macOS global hotkey backend.
+/// macOS global hotkey backend (NSEvent global monitor).
 pub struct MacosHotkeyBackend {
-    manager: GlobalHotKeyManager,
-    /// `HotkeyId → registered HotKey`, so `unregister` can rebuild the exact
-    /// `HotKey` value the manager expects.
-    registered: HashMap<HotkeyId, HotKey>,
-    /// `global-hotkey id (u32) → HotkeyId`, shared with the listener thread to
-    /// resolve incoming events. Behind a `Mutex` because `register`/`unregister`
-    /// mutate it from the owning thread while the listener reads it.
-    id_map: Arc<Mutex<HashMap<u32, HotkeyId>>>,
+    /// `HotkeyId → Chord` shared with the monitor block (which reads it on the
+    /// main thread on every key-down). `register`/`unregister` mutate it.
+    chords: Arc<Mutex<HashMap<HotkeyId, Chord>>>,
     tx: broadcast::Sender<HotkeyEvent>,
-    listener_started: Arc<AtomicBool>,
+    /// Guards one-time monitor installation in [`Self::arm`].
+    installed: Arc<AtomicBool>,
 }
 
 impl MacosHotkeyBackend {
-    /// Construct the backend and the rebroadcast channel. Does not yet spawn the
-    /// listener thread — that starts lazily on the first [`HotkeyBackend::events`]
-    /// or first successful [`HotkeyBackend::register`], so a backend that is
-    /// built but never used spawns no thread.
+    /// Construct the backend and its rebroadcast channel. Does **not** install
+    /// the OS monitor — that happens in [`HotkeyBackend::arm`] on the main thread
+    /// once `NSApplication` exists.
     pub fn new() -> Result<Self> {
-        let manager = GlobalHotKeyManager::new()
-            .map_err(|e| AppError::Platform(format!("global-hotkey manager init failed: {e}")))?;
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAP);
         Ok(MacosHotkeyBackend {
-            manager,
-            registered: HashMap::new(),
-            id_map: Arc::new(Mutex::new(HashMap::new())),
+            chords: Arc::new(Mutex::new(HashMap::new())),
             tx,
-            listener_started: Arc::new(AtomicBool::new(false)),
+            installed: Arc::new(AtomicBool::new(false)),
         })
-    }
-
-    /// Spawn the crossbeam→broadcast forwarding thread exactly once.
-    ///
-    /// `global-hotkey` delivers every activation on a single process-global
-    /// channel; we read it with a blocking `recv()` and forward only `Pressed`
-    /// events whose id is in our map. The thread lives for the process lifetime
-    /// (the global receiver never closes), which matches the resident-app model.
-    fn ensure_listener(&self) {
-        if self.listener_started.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let id_map = Arc::clone(&self.id_map);
-        let tx = self.tx.clone();
-        std::thread::Builder::new()
-            .name("shama-hotkey-listener".into())
-            .spawn(move || {
-                let rx = GlobalHotKeyEvent::receiver();
-                // `recv()` only errors when the 'static global sender drops
-                // (never, in practice); that ends the loop + thread cleanly.
-                while let Ok(ev) = rx.recv() {
-                    // Press-to-toggle: forward exactly one event per key-down;
-                    // ignore the key-up (FR-G2.1).
-                    if ev.state != HotKeyState::Pressed {
-                        continue;
-                    }
-                    let id = id_map.lock().ok().and_then(|m| m.get(&ev.id).copied());
-                    if let Some(hid) = id {
-                        // A lagged/closed receiver just means no live subscriber;
-                        // drop silently.
-                        let _ = tx.send(HotkeyEvent { id: hid });
-                    }
-                }
-            })
-            .expect("spawn hotkey listener thread");
     }
 }
 
 impl HotkeyBackend for MacosHotkeyBackend {
     fn register(&mut self, id: HotkeyId, accel: Accelerator) -> Result<()> {
-        let hotkey = accelerator_to_hotkey(&accel)?;
-        // If this id was already bound to a different chord, drop the old one
-        // first so the manager/id-map don't leak a stale registration.
-        if let Some(prev) = self.registered.remove(&id) {
-            if prev != hotkey {
-                let _ = self.manager.unregister(prev);
-                if let Ok(mut m) = self.id_map.lock() {
-                    m.remove(&prev.id());
-                }
-            }
-        }
-        self.manager.register(hotkey).map_err(|e| {
-            // FR-G2.8: never panic; report the conflict/permission failure.
-            AppError::Platform(format!(
-                "failed to register hotkey {id:?} ({}): {e}",
-                accel.code
-            ))
-        })?;
-        if let Ok(mut m) = self.id_map.lock() {
-            m.insert(hotkey.id(), id);
-        }
-        self.registered.insert(id, hotkey);
-        self.ensure_listener();
+        let chord = accelerator_to_chord(&accel)?;
+        self.chords
+            .lock()
+            .map_err(|_| AppError::Platform("hotkey chord map poisoned".into()))?
+            .insert(id, chord);
         Ok(())
     }
 
     fn unregister(&mut self, id: HotkeyId) {
-        if let Some(hotkey) = self.registered.remove(&id) {
-            // Best-effort: a failed unregister is logged, not fatal.
-            if let Err(e) = self.manager.unregister(hotkey) {
-                tracing::warn!(?id, error = %e, "hotkey unregister failed");
-            }
-            if let Ok(mut m) = self.id_map.lock() {
-                m.remove(&hotkey.id());
-            }
+        if let Ok(mut m) = self.chords.lock() {
+            m.remove(&id);
         }
     }
 
     fn events(&self) -> broadcast::Receiver<HotkeyEvent> {
-        self.ensure_listener();
         self.tx.subscribe()
+    }
+
+    fn arm(&self) {
+        if self.installed.swap(true, Ordering::SeqCst) {
+            return; // already installed
+        }
+        let chords = Arc::clone(&self.chords);
+        let tx = self.tx.clone();
+        let block = RcBlock::new(move |event: NonNull<NSEvent>| {
+            // SAFETY: AppKit passes a valid, retained `NSEvent` for the duration
+            // of the handler call.
+            let event: &NSEvent = unsafe { event.as_ref() };
+            let keycode = event.keyCode(); // c_ushort == u16 on Apple targets
+            let flags = event.modifierFlags();
+            let ctrl = flags.contains(NSEventModifierFlags::Control);
+            let alt = flags.contains(NSEventModifierFlags::Option);
+            let shift = flags.contains(NSEventModifierFlags::Shift);
+            let meta = flags.contains(NSEventModifierFlags::Command);
+            let hit = chords.lock().ok().and_then(|m| {
+                m.iter()
+                    .find(|(_, c)| c.matches(keycode, ctrl, alt, shift, meta))
+                    .map(|(id, _)| *id)
+            });
+            if let Some(id) = hit {
+                tracing::debug!(?id, keycode, "NSEvent global monitor matched hotkey");
+                let _ = tx.send(HotkeyEvent { id });
+            }
+        });
+        // SAFETY/threading: must run on the main thread after NSApplication
+        // exists (the eframe app creator) so the monitor binds to the run loop
+        // winit pumps. Returns a token we intentionally leak: the monitor lives
+        // for the resident process lifetime (FR-G1) and the OS reclaims it at
+        // exit — leaking avoids storing a non-`Send` AppKit handle in this
+        // `Send` backend.
+        match NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block) {
+            Some(token) => {
+                std::mem::forget(token);
+                tracing::info!("installed NSEvent global hotkey monitor");
+            }
+            None => tracing::warn!(
+                "NSEvent global monitor not installed — grant Input Monitoring (System Settings → Privacy & Security → Input Monitoring) to enable global hotkeys"
+            ),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::Modifiers;
 
     #[test]
-    fn ctrl_alt_space_maps_to_control_alt_space() {
-        let accel = Accelerator::new(Modifiers::CTRL_ALT, "Space");
-        let hk = accelerator_to_hotkey(&accel).unwrap();
-        assert_eq!(hk.key, Code::Space);
-        assert!(hk.mods.contains(GhModifiers::CONTROL));
-        assert!(hk.mods.contains(GhModifiers::ALT));
-        assert!(!hk.mods.contains(GhModifiers::SHIFT));
-        assert!(!hk.mods.contains(GhModifiers::SUPER));
+    fn ctrl_alt_space_maps_to_chord() {
+        let c = accelerator_to_chord(&Accelerator::new(Modifiers::CTRL_ALT, "Space")).unwrap();
+        assert_eq!(c.keycode, 0x31); // kVK_Space
+        assert!(c.ctrl && c.alt);
+        assert!(!c.shift && !c.meta);
     }
 
     #[test]
-    fn meta_modifier_maps_to_super() {
-        let accel = Accelerator::new(
+    fn meta_keyr_maps_to_chord() {
+        let c = accelerator_to_chord(&Accelerator::new(
             Modifiers {
                 meta: true,
                 ..Modifiers::NONE
             },
             "KeyR",
-        );
-        let hk = accelerator_to_hotkey(&accel).unwrap();
-        assert_eq!(hk.key, Code::KeyR);
-        assert!(hk.mods.contains(GhModifiers::SUPER));
+        ))
+        .unwrap();
+        assert_eq!(c.keycode, 0x0F); // kVK_ANSI_R
+        assert!(c.meta && !c.ctrl && !c.alt && !c.shift);
     }
 
     #[test]
-    fn all_default_accelerators_parse() {
+    fn all_default_accelerators_map_to_ctrl_alt_chords() {
         for id in HotkeyId::ALL {
-            let accel = Accelerator::default_for(id);
-            let hk = accelerator_to_hotkey(&accel).expect("default accel must parse");
-            // Defaults are Ctrl+Alt+<key>.
-            assert!(hk.mods.contains(GhModifiers::CONTROL));
-            assert!(hk.mods.contains(GhModifiers::ALT));
+            let c = accelerator_to_chord(&Accelerator::default_for(id)).expect("default must map");
+            assert!(c.ctrl && c.alt, "defaults are Ctrl+Alt+<key>");
         }
     }
 
     #[test]
     fn unknown_code_token_is_platform_error() {
-        let accel = Accelerator::new(Modifiers::CTRL_ALT, "NotARealKey");
-        let err = accelerator_to_hotkey(&accel).unwrap_err();
+        let err = accelerator_to_chord(&Accelerator::new(Modifiers::CTRL_ALT, "NotARealKey"))
+            .unwrap_err();
         assert!(matches!(err, AppError::Platform(_)));
     }
 
     #[test]
-    fn empty_modifiers_map_to_empty() {
-        let m = modifiers_to_gh(Modifiers::NONE);
-        assert!(m.is_empty());
+    fn distinct_codes_map_to_distinct_keycodes() {
+        let space = code_to_macos_keycode("Space").unwrap();
+        let s = code_to_macos_keycode("KeyS").unwrap();
+        let r = code_to_macos_keycode("KeyR").unwrap();
+        let v = code_to_macos_keycode("KeyV").unwrap();
+        assert_eq!([space, s, r, v], [0x31, 0x01, 0x0F, 0x09]);
+        assert_ne!(space, s);
     }
 
     #[test]
-    fn distinct_ids_for_distinct_chords() {
-        // global-hotkey derives its u32 id from (mods, key); distinct chords
-        // must not collide in our id_map.
-        let a = accelerator_to_hotkey(&Accelerator::new(Modifiers::CTRL_ALT, "Space")).unwrap();
-        let b = accelerator_to_hotkey(&Accelerator::new(Modifiers::CTRL_ALT, "KeyS")).unwrap();
-        assert_ne!(a.id(), b.id());
+    fn chord_matches_requires_exact_modifiers() {
+        let c = accelerator_to_chord(&Accelerator::new(Modifiers::CTRL_ALT, "Space")).unwrap();
+        // exact ctrl+alt+space matches
+        assert!(c.matches(0x31, true, true, false, false));
+        // adding shift must NOT match (exact modifier set)
+        assert!(!c.matches(0x31, true, true, true, false));
+        // wrong key must not match
+        assert!(!c.matches(0x01, true, true, false, false));
+        // missing alt must not match
+        assert!(!c.matches(0x31, true, false, false, false));
     }
 }

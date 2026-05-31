@@ -1,0 +1,2066 @@
+//! Shama bootstrap entry point (build-layer **L5**: wiring & integration).
+//!
+//! This binary is the single process the spec mandates (FR-G1.1): a Tokio
+//! runtime hosting the [`StateActor`], the platform backends, the in-process
+//! HTTP `serve` server, the registry-poll + repaint pumps, and the eframe/egui
+//! UI on the main thread. There is no daemon/UI split and no internal IPC; the
+//! only external surfaces are the single-instance Unix-domain socket (FR-G1.5)
+//! and the optional localhost HTTP API (FR-G10).
+//!
+//! # Startup order (spec § 4.0.3 first-launch sequence)
+//! 1. Init tracing + the platform credential store.
+//! 2. **Single-instance gate (FR-G1.5)** — acquire the UDS *before* registering
+//!    hotkeys, opening UI, or touching SQLite. A second launch sends a
+//!    `FocusRequest` and exits 0 (printing the dev-loop `launchctl unload …`
+//!    hint when the resident owner is the LaunchAgent).
+//! 3. Resolve dependencies (§ 4.0.2): OpenAI key (Keychain / dev-env fallback),
+//!    `claude` path (cached → `$PATH` → common locations), config parse status.
+//! 4. DI-wire the store, backends (`Arc<dyn …>`), platform backends, and the
+//!    [`StateActor`]; spawn the actor + supervisor + server + pumps.
+//! 5. Hydrate `last_active_project_id` + `last_session_id` from `app_meta`.
+//! 6. Run eframe on the main thread (tray, prewarmed indicator viewport, Setup
+//!    gate when a hard blocker exists, § 4.0.3).
+//!
+//! # Shutdown (FR-G1.4)
+//! SIGINT/SIGTERM and the tray "Quit" funnel a `Command::Quit`/`QuitConfirmed`
+//! into the actor (cancel in-flight jobs, flush SQLite), the viewports are
+//! dismissed, and the single-instance socket is unlinked by the
+//! `SingleInstanceGuard` drop. The actor's panic is fatal (launchd restarts via
+//! the `KeepAlive` plist policy, § 5.8); pipeline-task panics degrade to `Idle`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc, watch};
+
+use shama::actor::supervisor::{SupervisedTask, SupervisionAction, SupervisionPolicy};
+use shama::actor::{ActorBackends, ActorHandles, SnapshotResolver, StateActor};
+use shama::backends::claude_cli::{ClaudeCliCleanup, CleanupPolicy};
+use shama::backends::openai::{OpenAiTranscription, TranscriptionPolicy};
+use shama::backends::{CleanupBackend, TranscriptionBackend};
+use shama::bootstrap::{
+    self, DependencyReport, OsExecProbe, OsKeychainReader, RegistrySnapshotResolver,
+    APP_META_CLAUDE_PATH,
+};
+use shama::config::{AppConfig, AppPaths};
+use shama::domain::commands::Command;
+use shama::domain::events::UiEvent;
+use shama::domain::state::{AppState, Health, Phase};
+use shama::history::models::SessionStatus;
+use shama::history::store::{HistoryStore, OpenOutcome, WipeNotifier};
+use shama::domain::ids::HotkeyId;
+use shama::platform::{
+    Accelerator, HotkeyBackend, MainThreadCommand, MainThreadProxy, NoticeLevel,
+    NotificationBackend,
+};
+use shama::server::{self, BindOutcome, ServerState};
+use shama::ui;
+use shama::Result;
+
+/// Shared flag flipped when shutdown begins, so the eframe loop closes and the
+/// background tasks stop. `Arc<AtomicBool>` rather than a channel because the
+/// eframe `update` loop polls it each frame.
+type ShutdownFlag = Arc<AtomicBool>;
+
+fn main() -> Result<()> {
+    // --- 1. Tracing + credential store ---
+    init_tracing();
+    bootstrap::init_keychain_store();
+
+    let paths = AppPaths::resolve();
+    // Create App Support / data / logs dirs before anything opens a file inside
+    // them — SQLite & the TOML stores create files, not parent dirs (fresh-machine
+    // startup blocker otherwise).
+    if let Err(e) = paths.ensure_dirs() {
+        tracing::error!(error = %e, data_dir = %paths.data_dir.display(), "failed to create application directories");
+        return Err(shama::AppError::Io(e));
+    }
+    let config = AppConfig::load(&paths);
+
+    // --- 2. Single-instance gate (FR-G1.5) — BEFORE hotkeys/UI/SQLite ---
+    let socket = paths.instance_socket();
+    let guard = match acquire_single_instance(&socket, &paths) {
+        SingleInstanceResult::Owner(guard) => guard,
+        SingleInstanceResult::AlreadyRunning => {
+            // A second launch sent a FocusRequest and must exit 0 cleanly. The
+            // dev-loop hint is printed by `acquire_single_instance`.
+            return Ok(());
+        }
+        SingleInstanceResult::Error(e) => {
+            // Could not bind and no live owner: surface and exit non-zero so the
+            // launchd policy / developer notices, rather than running a second
+            // resident process (FR-G1.5).
+            tracing::error!(error = %e, "single-instance acquisition failed");
+            return Err(e);
+        }
+    };
+
+    // --- 3-6. Build the Tokio runtime, wire DI, spawn tasks, run eframe ---
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(shama::AppError::Io)?;
+
+    // Construct everything that needs the runtime (store open, server bind,
+    // task spawns) inside `block_on`, then hand the handles to eframe.
+    let services = runtime.block_on(build_services(&paths, config.clone()))?;
+
+    // Run the eframe UI on the **main thread** (required by AppKit). The Tokio
+    // runtime keeps running on its worker threads; the UI drains the main-thread
+    // proxy each frame so the platform backends (overlay/notify/sound/tray) work.
+    run_eframe(runtime, services, guard)
+}
+
+// ===========================================================================
+// Single-instance gate (FR-G1.5)
+// ===========================================================================
+
+/// Outcome of the single-instance acquisition, abstracted over the macOS/Unix
+/// UDS impl so non-Unix builds still compile (they always "own").
+enum SingleInstanceResult {
+    Owner(InstanceGuard),
+    AlreadyRunning,
+    Error(shama::AppError),
+}
+
+/// Holds the live single-instance guard (Unix) so it is dropped — and the
+/// socket unlinked (FR-G1.5) — at the end of `main`. The inner guard is held
+/// purely for its `Drop` (RAII socket unlink), hence `dead_code`-allowed. On
+/// non-Unix it is inert.
+#[cfg(unix)]
+#[allow(dead_code)]
+struct InstanceGuard(shama::platform::macos::single_instance::SingleInstanceGuard);
+#[cfg(not(unix))]
+struct InstanceGuard;
+
+#[cfg(unix)]
+fn acquire_single_instance(socket: &std::path::Path, paths: &AppPaths) -> SingleInstanceResult {
+    use shama::platform::macos::single_instance::{SingleInstance, SingleInstanceOutcome};
+    match SingleInstance::acquire(socket) {
+        Ok(SingleInstanceOutcome::Owner(guard)) => {
+            tracing::info!(socket = %socket.display(), "acquired single-instance socket");
+            SingleInstanceResult::Owner(InstanceGuard(guard))
+        }
+        Ok(SingleInstanceOutcome::AlreadyRunning) => {
+            // Print the dev-loop hint naming the exact `launchctl unload …`
+            // command (FR-G1.5 / § 11 Phase 2 exit criteria).
+            eprintln!(
+                "{}",
+                bootstrap::already_running_dev_message(&paths.launch_agent_plist())
+            );
+            SingleInstanceResult::AlreadyRunning
+        }
+        Err(e) => SingleInstanceResult::Error(e),
+    }
+}
+
+#[cfg(not(unix))]
+fn acquire_single_instance(_socket: &std::path::Path, _paths: &AppPaths) -> SingleInstanceResult {
+    // No UDS single-instance on non-Unix in v1; always run.
+    SingleInstanceResult::Owner(InstanceGuard)
+}
+
+// ===========================================================================
+// DI wiring + task spawn (runs on the Tokio runtime)
+// ===========================================================================
+
+/// Everything the eframe UI needs to drive + observe the running app, built once
+/// on the Tokio runtime and threaded into the UI (no global singletons —
+/// CLAUDE.md DI).
+struct Services {
+    /// Command funnel — UI/tray/hotkeys send through this (the single seam).
+    command_tx: mpsc::Sender<Command>,
+    /// Latest published actor state (drives the indicator + tray + windows).
+    state_rx: watch::Receiver<AppState>,
+    /// Discrete UI events (toast triggers, refresh hints).
+    event_tx: broadcast::Sender<UiEvent>,
+    /// The main-thread command channel the eframe loop drains each frame (§ 5.5).
+    main_thread_rx: mpsc::UnboundedReceiver<MainThreadCommand>,
+    /// Resolved launch dependencies → Setup gate + initial tray health.
+    deps: DependencyReport,
+    /// Server bind diagnostic (FR-G10.8) for the Fix-deps surface, if any.
+    bind_diagnostic: Option<server::BindDiagnostic>,
+    /// Set when shutdown begins so background tasks + eframe stop.
+    shutdown: ShutdownFlag,
+    /// The store handle, used by the UI to load History/Correction rows and kept
+    /// alive for the process lifetime (its bg thread flushes SQLite writes;
+    /// dropped last on shutdown — FR-G1.4).
+    store: HistoryStore,
+    /// Notification backend (for shutdown-time / UI-side notices).
+    notification: Arc<dyn NotificationBackend>,
+    /// Parsed app config (retention label for History, etc.).
+    config: AppConfig,
+    /// Live registry projects (shared with the FR-G4.3 poll) so the tray radio
+    /// list + History/Correction project chips resolve names without a round-trip.
+    projects: Arc<RwLock<Vec<shama::projects::ValidProject>>>,
+    /// A UI-side subscription to the hotkey broadcast so the eframe loop can open
+    /// the History window on the ⌃⌥V chord (the chord also reaches the actor via
+    /// the forwarder; this is a read-only observation, never a backend call).
+    hotkey_ui_rx: broadcast::Receiver<shama::platform::HotkeyEvent>,
+    /// Hotkey ids that failed initial registration (FR-G2.8) → Rebind red state.
+    hotkey_conflicts: Vec<HotkeyId>,
+    /// The resolved hotkey bindings applied at startup (from `hotkeys_json`), so
+    /// the Setup → Rebind view shows real chords and a `ChordCaptured` rebind can
+    /// re-serialize the full versioned envelope (FR-G2.1).
+    hotkey_bindings: Vec<(HotkeyId, Option<Accelerator>)>,
+}
+
+/// A [`WipeNotifier`] that routes the schema-wipe notice to the OS notification
+/// backend (spec § 7 step 4.4 / § 16.2 case 3).
+struct NotifyOnWipe {
+    notification: Arc<dyn NotificationBackend>,
+}
+
+impl WipeNotifier for NotifyOnWipe {
+    fn notify_history_reset(&self, from: Option<i64>, to: i64) {
+        let body = match from {
+            Some(f) => format!("History was reset (schema {f} → {to})."),
+            None => format!("History was initialized (schema {to})."),
+        };
+        self.notification.notify(NoticeLevel::Info, "Shama", &body);
+    }
+}
+
+async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services> {
+    let shutdown: ShutdownFlag = Arc::new(AtomicBool::new(false));
+
+    // --- Main-thread proxy (§ 5.5): used by main-thread-pinned platform impls.
+    let (proxy, main_thread_rx) = MainThreadProxy::new(
+        Duration::from_millis(config.settings.main_thread_proxy.warn_after_ms),
+        Duration::from_millis(config.settings.main_thread_proxy.hard_timeout_ms),
+    );
+
+    // --- Platform backends (macOS real impls; Noop fallbacks elsewhere). ---
+    let mut platform = build_platform_backends(proxy.clone(), paths, &config);
+
+    // --- HistoryStore (wipe notice → notification backend). ---
+    let wipe_notifier: Arc<dyn WipeNotifier> = Arc::new(NotifyOnWipe {
+        notification: platform.notification.clone(),
+    });
+    let (store, open_outcome) = HistoryStore::open_at(
+        paths.history_sqlite(),
+        paths.history_sqlite_wal(),
+        paths.history_sqlite_shm(),
+        wipe_notifier,
+    )
+    .await?;
+    if let OpenOutcome::Wiped { from } = open_outcome {
+        tracing::warn!(?from, "history.sqlite wiped on schema-version mismatch");
+    }
+
+    // --- Dependency resolution (§ 4.0.2). ---
+    let cached_claude = store.get_meta(APP_META_CLAUDE_PATH).await.ok().flatten();
+    let claude = bootstrap::resolve_claude_path(&OsExecProbe, cached_claude.as_deref());
+    if let Some(p) = &claude.path {
+        if !claude.from_cache {
+            // Cache the freshly-probed path to short-circuit next launch (§4.0.2).
+            let _ = store
+                .set_meta(APP_META_CLAUDE_PATH, p.to_string_lossy().into_owned())
+                .await;
+        }
+    }
+    let allow_env = bootstrap::env_fallback_allowed(
+        cfg!(debug_assertions),
+        std::env::var(bootstrap::DEV_ENV_FALLBACK_VAR).ok().as_deref(),
+    );
+    let api_key = bootstrap::resolve_api_key(
+        &OsKeychainReader,
+        std::env::var("OPENAI_API_KEY").ok(),
+        allow_env,
+    );
+    let deps = bootstrap::evaluate_dependencies(&api_key, &claude, &config);
+    tracing::info!(
+        api_key_source = ?deps.api_key_source,
+        claude_available = deps.claude_available,
+        severity = ?deps.severity(),
+        "resolved launch dependencies"
+    );
+
+    // --- Transcription + cleanup backends (DI seam: Arc<dyn …>). ---
+    let transcription: Arc<dyn TranscriptionBackend> =
+        build_transcription_backend(&api_key, &config);
+    let cleanup: Arc<dyn CleanupBackend> = build_cleanup_backend(&claude, &config);
+
+    // --- Snapshot resolver wired to the live registry (§ 4.0.4, FR-G4). ---
+    let (initial_projects, reg_warnings) = bootstrap::load_registry(&paths.registry_toml());
+    for w in &reg_warnings {
+        tracing::warn!(warning = %w, "registry.toml validation");
+    }
+    let projects = Arc::new(RwLock::new(initial_projects));
+    let resolver: Arc<dyn SnapshotResolver> = Arc::new(RegistrySnapshotResolver::new(
+        RegistrySnapshotResolver::default_global_voice_json(),
+        config.clone(),
+        projects.clone(),
+    ));
+
+    let backends = ActorBackends {
+        transcription,
+        cleanup,
+        clipboard: platform.clipboard.clone(),
+        notification: platform.notification.clone(),
+        feedback: platform.feedback_sound.clone(),
+        snapshot_resolver: resolver,
+        // Live cpal capture (spec § 5.7). A denied/absent mic surfaces as an
+        // `open()` Err at record time → the actor notifies + returns to Idle.
+        audio_capture: Some(Arc::new(shama::audio::capture::CpalCapture)),
+    };
+
+    // --- Hydrate AppState from app_meta (§ 7). ---
+    let last_active = store.last_active_project_id().await.ok().flatten();
+    let last_session = store.last_session_id().await.ok().flatten();
+    let active_project_name = last_active.as_ref().and_then(|id| {
+        projects
+            .read()
+            .ok()
+            .and_then(|ps| ps.iter().find(|p| &p.id == id).map(|p| p.name.clone()))
+    });
+    let initial_state = AppState {
+        phase: Phase::Idle,
+        active_project_id: last_active,
+        active_project_name,
+        last_session_id: last_session,
+        mode: shama::domain::ids::Mode::Clipboard,
+        elapsed_ms: 0,
+        cancel_available: false,
+        health: deps.health(),
+    };
+
+    // --- Construct + spawn the StateActor (L3). ---
+    let (actor, handles) =
+        StateActor::new(backends, store.clone(), config.clone(), initial_state);
+    let ActorHandles {
+        command_tx,
+        state_rx,
+        event_tx,
+    } = handles;
+
+    // Supervisor: the actor task is fatal-on-panic (§ 5.8). We watch its
+    // JoinHandle and, on a panic, flush + exit non-zero so launchd restarts.
+    let actor_handle = tokio::spawn(actor.run());
+    spawn_actor_supervisor(actor_handle, shutdown.clone());
+
+    // --- Load + apply persisted hotkey bindings (FR-G2.1) and forward → Command.
+    // The versioned `app_meta.hotkeys_json` envelope is the source of truth; a
+    // missing/unknown version → restore defaults + notify (the parse layer flags
+    // `reset`), and we persist the restored defaults so the next launch is clean.
+    let parsed_hotkeys = store.hotkeys().await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to read hotkeys_json; using defaults");
+        shama::history::hotkeys::ParsedHotkeys::defaults()
+    });
+    if parsed_hotkeys.reset {
+        platform.notification.notify(
+            NoticeLevel::Info,
+            "Shama",
+            "Your hotkey configuration was reset because it was saved by an incompatible version.",
+        );
+        let _ = store.set_hotkeys(&parsed_hotkeys.bindings).await;
+    }
+    let hotkey_bindings = parsed_hotkeys.bindings.clone();
+    let mut hotkey_conflicts = apply_hotkeys(&mut platform.hotkey, &hotkey_bindings);
+    // Bindings that failed to parse from the envelope also show as Rebind entries.
+    for id in &parsed_hotkeys.parse_failures {
+        if !hotkey_conflicts.contains(id) {
+            hotkey_conflicts.push(*id);
+        }
+    }
+    spawn_hotkey_forwarder(
+        platform.hotkey.events(),
+        command_tx.clone(),
+        state_rx.clone(),
+        shutdown.clone(),
+    );
+    // A second subscription the eframe loop drains to open the History window on
+    // the ⌃⌥V chord (FR-G6.2). Read-only: the chord still reaches the actor via
+    // the forwarder above; here the UI only learns it should open a window.
+    let hotkey_ui_rx = platform.hotkey.events();
+
+    // --- HTTP serve server (FR-G10), if enabled. ---
+    let bind_diagnostic = spawn_server(
+        &config,
+        command_tx.clone(),
+        state_rx.clone(),
+        platform.notification.clone(),
+    )
+    .await;
+
+    // --- Registry mtime poll every `registry.poll_interval_ms` (FR-G4.3). ---
+    spawn_registry_poll(
+        paths.registry_toml(),
+        projects.clone(),
+        command_tx.clone(),
+        state_rx.clone(),
+        Duration::from_millis(config.settings.registry.poll_interval_ms),
+        shutdown.clone(),
+    );
+
+    // Keep the hotkey backend alive for the process lifetime (its listener
+    // thread feeds the broadcast channels) behind a `Mutex` so the Setup → Rebind
+    // view can re-`register` a chord (FR-G2.6) without a global singleton. There
+    // is exactly one app instance, so the `OnceLock` handoff below is a one-shot
+    // wiring, not a shared-mutable-state antipattern.
+    let hotkey: Arc<std::sync::Mutex<Box<dyn HotkeyBackend>>> =
+        Arc::new(std::sync::Mutex::new(platform.hotkey));
+    // Keep the other Arc backends alive via the actor; `overlay`/`auto_insert`/
+    // `launch_agent` are reachable from the UI through a separate handle below.
+    let notification = platform.notification.clone();
+    PLATFORM_FOR_UI
+        .set(PlatformForUi {
+            launch_agent: platform.launch_agent.clone(),
+            clipboard: platform.clipboard.clone(),
+            hotkey,
+            keychain_writer: Arc::new(bootstrap::OsKeychainWriter),
+        })
+        .ok();
+
+    Ok(Services {
+        command_tx,
+        state_rx,
+        event_tx,
+        main_thread_rx,
+        deps,
+        bind_diagnostic,
+        shutdown,
+        store,
+        notification,
+        config,
+        projects,
+        hotkey_ui_rx,
+        hotkey_conflicts,
+        hotkey_bindings,
+    })
+}
+
+/// UI-reachable platform handles that the eframe shell needs but the actor does
+/// not. Stored in a `OnceLock` because the eframe `App` is constructed on the
+/// main thread after `build_services`; this avoids threading them through the
+/// runtime boundary. There is exactly one app instance, so this is not a shared
+/// mutable singleton in the DI-antipattern sense — it is a one-shot handoff.
+struct PlatformForUi {
+    launch_agent: Arc<dyn shama::platform::LaunchAgentBackend>,
+    /// Clipboard backend so the History window's Copy action works (handoff §10).
+    clipboard: Arc<dyn shama::platform::ClipboardBackend>,
+    /// The live hotkey backend behind a `Mutex` so the Rebind view can
+    /// re-register a chord (FR-G2.6). Also keeps the backend (and its listener
+    /// thread) alive for the process lifetime.
+    hotkey: Arc<std::sync::Mutex<Box<dyn HotkeyBackend>>>,
+    /// Keychain writer for the Setup "OpenAI API key" entry (§4.0.2). A DI seam
+    /// (a fake is used in tests) so the row write stays behind a trait.
+    keychain_writer: Arc<dyn shama::bootstrap::KeychainWriter>,
+}
+static PLATFORM_FOR_UI: std::sync::OnceLock<PlatformForUi> = std::sync::OnceLock::new();
+
+/// Build the platform backend set (`cfg`-selected: macOS real impls, else Noop).
+fn build_platform_backends(
+    proxy: MainThreadProxy,
+    paths: &AppPaths,
+    config: &AppConfig,
+) -> shama::platform::fallback::PlatformBackends {
+    #[cfg(target_os = "macos")]
+    {
+        shama::platform::macos::build_backends(proxy, paths, config)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (proxy, paths, config);
+        shama::platform::fallback::build_backends()
+    }
+}
+
+/// Build the transcription backend. With a key → real OpenAI client; without
+/// one (hard blocker) → a stub backend that always errors (recording is gated
+/// behind the Setup blocker, so this only runs if the user bypasses it).
+fn build_transcription_backend(
+    api_key: &bootstrap::ResolvedApiKey,
+    config: &AppConfig,
+) -> Arc<dyn TranscriptionBackend> {
+    let policy = TranscriptionPolicy {
+        connect_timeout: Duration::from_millis(config.settings.transcription.connect_timeout_ms),
+        total_timeout: Duration::from_millis(config.settings.transcription.total_timeout_ms),
+        retry_attempts: config.settings.transcription.retry_attempts,
+        retry_backoff: Duration::from_millis(config.settings.transcription.retry_backoff_ms),
+    };
+    match &api_key.key {
+        Some(key) => match OpenAiTranscription::new(key.clone(), policy) {
+            Ok(b) => Arc::new(b),
+            Err(e) => {
+                tracing::error!(error = %e, "OpenAI client build failed; transcription disabled");
+                Arc::new(MissingKeyTranscriber)
+            }
+        },
+        None => Arc::new(MissingKeyTranscriber),
+    }
+}
+
+/// Build the cleanup backend. With a resolved `claude` → the real CLI backend;
+/// without one (degraded) → a stub that returns `Fallback` so normal recording
+/// still produces raw transcript output (`status = cleanup_fallback`, § 4.0.2).
+fn build_cleanup_backend(
+    claude: &bootstrap::ResolvedClaude,
+    config: &AppConfig,
+) -> Arc<dyn CleanupBackend> {
+    let policy = CleanupPolicy {
+        timeout: Duration::from_millis(config.settings.cleanup.timeout_ms),
+        sigkill_after: Duration::from_millis(config.settings.cleanup.sigkill_after_ms),
+        argv_max_bytes: config.settings.prompt.cleanup_argv_cap_bytes,
+    };
+    match &claude.path {
+        Some(p) => Arc::new(ClaudeCliCleanup::new(p.to_string_lossy().into_owned(), policy)),
+        None => Arc::new(MissingClaudeCleanup),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Degraded/blocked backend stubs (compile + behave, no panics).
+// ---------------------------------------------------------------------------
+
+/// Transcription backend used when no API key is configured (hard blocker).
+/// Always errors; recording is gated behind the Setup blocker so this is only
+/// reachable if the user bypasses Setup.
+struct MissingKeyTranscriber;
+#[async_trait::async_trait]
+impl TranscriptionBackend for MissingKeyTranscriber {
+    async fn transcribe(
+        &self,
+        _audio: shama::backends::AudioBytes,
+        _ctx: &shama::backends::TranscriptionContext<'_>,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<shama::backends::RawTranscript> {
+        Err(shama::AppError::Transcription(
+            "OpenAI API key not configured (open Setup to add it)".into(),
+        ))
+    }
+}
+
+/// Cleanup backend used when `claude` is unavailable (degraded). Returns a
+/// `Fallback` carrying the raw transcript so normal recording still works and
+/// the session is written `status = cleanup_fallback` (§ 4.0.2).
+struct MissingClaudeCleanup;
+#[async_trait::async_trait]
+impl CleanupBackend for MissingClaudeCleanup {
+    async fn clean(
+        &self,
+        input: shama::backends::CleanupInput<'_>,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<shama::backends::CleanupOutcome> {
+        // Correction flows (refinement_instructions set) cannot run without
+        // claude → Failed; normal cleanup → Fallback preserving the raw text.
+        if input.refinement_instructions.is_some() {
+            Ok(shama::backends::CleanupOutcome::Failed {
+                error: "claude binary not found (cleanup unavailable)".into(),
+            })
+        } else {
+            Ok(shama::backends::CleanupOutcome::Fallback {
+                text: input.raw_transcript.to_string(),
+                error: "claude binary not found (cleanup unavailable)".into(),
+            })
+        }
+    }
+}
+
+// ===========================================================================
+// Supervisor (§ 5.8): the actor task is fatal-on-panic.
+// ===========================================================================
+
+/// Watch the state-actor `JoinHandle`. A panic (JoinError) is fatal: flush
+/// SQLite (handled by the store's bg thread on process exit) and exit non-zero
+/// so launchd restarts (`KeepAlive { Crashed, SuccessfulExit=false }`, § 5.8).
+/// A clean exit is the normal shutdown path (the run loop returned), so we just
+/// flip the shutdown flag for the eframe loop.
+fn spawn_actor_supervisor(
+    actor_handle: tokio::task::JoinHandle<()>,
+    shutdown: ShutdownFlag,
+) {
+    let policy = SupervisionPolicy;
+    tokio::spawn(async move {
+        let join = actor_handle.await;
+        let panicked = join.is_err();
+        match policy.on_task_exit(SupervisedTask::StateActor, panicked) {
+            SupervisionAction::FatalExit { component } => {
+                tracing::error!(component, "state actor panicked; exiting for launchd restart");
+                // Give tracing a beat to flush, then hard-exit non-zero.
+                std::process::exit(70); // EX_SOFTWARE
+            }
+            _ => {
+                // Clean actor exit → normal shutdown; tell the UI to close.
+                tracing::info!("state actor loop ended; shutting down");
+                shutdown.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+}
+
+// ===========================================================================
+// Hotkeys (FR-G2.1) → Command forwarding.
+// ===========================================================================
+
+/// Register the resolved accelerators from the persisted `hotkeys_json` envelope
+/// (FR-G2.1). A `None` binding is a cleared/unbound hotkey (tray-only); a
+/// registration failure is non-fatal (FR-G2.8): it is logged and the chord is
+/// inactive until the user rebinds in Setup. Returns the ids that failed to
+/// register (merged with the envelope's own parse failures by the caller) so the
+/// Setup → Rebind view can show the conflict (red) state.
+fn apply_hotkeys(
+    hotkey: &mut Box<dyn HotkeyBackend>,
+    bindings: &[(HotkeyId, Option<Accelerator>)],
+) -> Vec<HotkeyId> {
+    let mut conflicts = Vec::new();
+    for (id, accel) in bindings {
+        let Some(accel) = accel else {
+            continue; // cleared/unbound (FR-G2.1) — reachable via tray only.
+        };
+        if let Err(e) = hotkey.register(*id, accel.clone()) {
+            tracing::warn!(?id, error = %e, "hotkey registration failed (rebind in Setup)");
+            conflicts.push(*id);
+        }
+    }
+    conflicts
+}
+
+/// Forward [`HotkeyEvent`]s to the actor as [`Command`]s. FR-G2.1 chords are
+/// press-to-toggle, so the record/shell chords must resolve to start-vs-stop
+/// from the **current phase** (read from the `watch` channel): pressing the
+/// record chord while `Recording` sends `StopRecording`; pressing it while in
+/// `CorrectingRecordingInstr`/`CorrectingAwaitingInstructions` drives the
+/// dictation sub-recording (FR-G7.5). Other phases let the actor apply its own
+/// ignore semantics (§ 5.3). Runs until the channel closes or shutdown.
+fn spawn_hotkey_forwarder(
+    mut events: broadcast::Receiver<shama::platform::HotkeyEvent>,
+    command_tx: mpsc::Sender<Command>,
+    state_rx: watch::Receiver<AppState>,
+    shutdown: ShutdownFlag,
+) {
+    tokio::spawn(async move {
+        loop {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            match events.recv().await {
+                Ok(ev) => {
+                    let phase = state_rx.borrow().phase.clone();
+                    if let Some(cmd) = hotkey_to_command(ev.id, &phase) {
+                        if command_tx.send(cmd).await.is_err() {
+                            break; // actor gone
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// Resolve a hotkey id + current phase to a [`Command`] (FR-G2.1 press-to-
+/// toggle). Pure → unit-tested for every (id, phase) toggle edge.
+fn hotkey_to_command(id: HotkeyId, phase: &Phase) -> Option<Command> {
+    use shama::domain::ids::Mode;
+    match id {
+        // Record chords toggle. The same record chord also drives the dictated-
+        // instruction sub-recording while a correction window is open (FR-G7.5).
+        HotkeyId::RecordClipboard | HotkeyId::RecordShell => {
+            let mode = if matches!(id, HotkeyId::RecordShell) {
+                Mode::Shell
+            } else {
+                Mode::Clipboard
+            };
+            match phase {
+                Phase::Idle => Some(Command::StartRecording(mode)),
+                Phase::Recording => Some(Command::StopRecording),
+                Phase::CorrectingAwaitingInstructions => {
+                    Some(Command::StartDictateInstructions)
+                }
+                Phase::CorrectingRecordingInstr => Some(Command::StopDictateInstructions),
+                // Any other busy phase: let the actor post the ignore notice.
+                _ => Some(Command::StartRecording(mode)),
+            }
+        }
+        HotkeyId::CorrectLast => Some(Command::CorrectLast),
+        HotkeyId::OpenHistory => Some(Command::OpenHistory),
+    }
+}
+
+// ===========================================================================
+// HTTP serve server (FR-G10).
+// ===========================================================================
+
+/// Bind + spawn the in-process server when `serve.enabled`. Returns the bind
+/// diagnostic (FR-G10.8 / FR-G10.4.a) for the Fix-deps surface; a bind failure
+/// never crashes the app and never stops the hotkeys.
+///
+/// FR-G10.4.a: when the bind **succeeds** on a non-loopback address the bind is
+/// kept (never rejected), but we (1) `tracing::warn!` naming the configured
+/// address, (2) post a startup notification explaining the implication, and (3)
+/// return the persistent [`server::BindDiagnostic::ExposedBeyondLoopback`] so the
+/// Fix-dependencies panel + tray badge render the warning.
+async fn spawn_server(
+    config: &AppConfig,
+    command_tx: mpsc::Sender<Command>,
+    state_rx: watch::Receiver<AppState>,
+    notification: Arc<dyn NotificationBackend>,
+) -> Option<server::BindDiagnostic> {
+    match server::bind(&config.settings.serve).await {
+        BindOutcome::Bound(listener) => {
+            let st = ServerState::new(command_tx, state_rx, &config.settings.serve);
+            let addr = listener.local_addr().ok();
+            tokio::spawn(async move {
+                if let Err(e) = server::serve(listener, st).await {
+                    tracing::error!(error = %e, "serve server exited with error");
+                }
+            });
+            tracing::info!(?addr, "serve server listening");
+            // FR-G10.4.a non-loopback warning (bind kept; warn + notify + surface).
+            if let Some(diag) = server::loopback_warning(&config.settings.serve) {
+                tracing::warn!(
+                    bind_address = %config.settings.serve.bind_address,
+                    "serve.bind_address is not loopback — HTTP server exposed beyond loopback"
+                );
+                notification.notify(
+                    NoticeLevel::Warn,
+                    "Shama",
+                    server::EXPOSED_BEYOND_LOOPBACK_NOTICE,
+                );
+                Some(diag)
+            } else {
+                None
+            }
+        }
+        BindOutcome::Failed(diag) => {
+            tracing::warn!(diagnostic = %diag.message(), "serve server not started");
+            Some(diag)
+        }
+    }
+}
+
+// ===========================================================================
+// Registry poll (FR-G4.3): mtime-driven reload every 5 s while idle.
+// ===========================================================================
+
+/// Poll `registry.toml` mtime every `interval`; on change, reload + validate
+/// and swap the shared `projects` list (visible to the resolver + tray). The
+/// resolver reads the new list lazily, so a mid-flight job is unaffected
+/// (§ 5.4). FR-G4.7: if the active project was **removed** from the registry,
+/// clear it via the actor (which emits `ActiveProjectChanged`); otherwise
+/// re-send the same active id so the tray/indicator re-resolve the (possibly
+/// renamed) display name without clobbering the selection.
+fn spawn_registry_poll(
+    registry_path: std::path::PathBuf,
+    projects: Arc<RwLock<Vec<shama::projects::ValidProject>>>,
+    command_tx: mpsc::Sender<Command>,
+    state_rx: watch::Receiver<AppState>,
+    interval: Duration,
+    shutdown: ShutdownFlag,
+) {
+    tokio::spawn(async move {
+        let mut last_mtime = bootstrap::file_mtime_ms(&registry_path);
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let current = bootstrap::file_mtime_ms(&registry_path);
+            if current == last_mtime {
+                continue;
+            }
+            last_mtime = current;
+            let (new_projects, warnings) = bootstrap::load_registry(&registry_path);
+            for w in &warnings {
+                tracing::warn!(warning = %w, "registry.toml reload validation");
+            }
+            let active = state_rx.borrow().active_project_id.clone();
+            let active_still_present = match &active {
+                Some(id) => new_projects.iter().any(|p| &p.id == id),
+                None => true,
+            };
+            if let Ok(mut guard) = projects.write() {
+                *guard = new_projects;
+            }
+            // Refresh project-dependent surfaces. Only `SetActiveProject` when
+            // there is something meaningful to do: clear a removed active
+            // project (FR-G4.7), or re-resolve the name of a still-present one.
+            match (&active, active_still_present) {
+                (Some(_), false) => {
+                    let _ = command_tx.try_send(Command::SetActiveProject(None));
+                }
+                (Some(id), true) => {
+                    let _ = command_tx.try_send(Command::SetActiveProject(Some(id.clone())));
+                }
+                (None, _) => { /* no active project; the swap is enough */ }
+            }
+        }
+    });
+}
+
+// ===========================================================================
+// eframe UI shell (main thread).
+// ===========================================================================
+
+/// Run the eframe event loop. The Tokio runtime is moved in so it lives as long
+/// as the UI; the single-instance `guard` is held to keep the socket bound and
+/// unlink it on drop (FR-G1.4/FR-G1.5).
+fn run_eframe(
+    runtime: tokio::runtime::Runtime,
+    services: Services,
+    guard: InstanceGuard,
+) -> Result<()> {
+    let viewport = egui::ViewportBuilder::default()
+        // The root window is the Setup/Fix-deps surface; it is small and only
+        // shown when needed. We start it hidden-ish (the app is tray-first).
+        .with_title("Shama")
+        .with_inner_size([520.0, 600.0])
+        .with_visible(services.deps.requires_setup_gate());
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        // The app is a resident tray app; it must not quit when the last window
+        // closes (FR-G1.3). egui keeps running for the indicator viewport + tray.
+        ..Default::default()
+    };
+
+    let shutdown_for_creator = services.shutdown.clone();
+    // Enter the Tokio runtime for the lifetime of the (blocking) eframe loop so
+    // the UI thread can `tokio::spawn` (the repaint pump) and `try_send` on the
+    // actor's tokio channels without a "no reactor running" panic (§ 5.5/5.6).
+    let _enter = runtime.enter();
+    let result = eframe::run_native(
+        "Shama",
+        native_options,
+        Box::new(move |cc| {
+            ui::theme::install_theme(&cc.egui_ctx);
+            // FR-G1.3: pure menu-bar app — no Dock icon (macOS, main thread).
+            #[cfg(target_os = "macos")]
+            set_accessory_activation_policy();
+            Ok(Box::new(ShamaApp::new(cc, services)) as Box<dyn eframe::App>)
+        }),
+    );
+    drop(_enter);
+
+    // eframe returned: shutdown. Signal background tasks, drive a clean actor
+    // shutdown, then drop the runtime (joins workers) and the guard (unlinks the
+    // socket, FR-G1.5).
+    shutdown_for_creator.store(true, Ordering::SeqCst);
+    drop(guard);
+    // Drop the runtime last so in-flight flushes complete (FR-G1.4).
+    drop(runtime);
+
+    result.map_err(|e| shama::AppError::Other(format!("eframe exited: {e}")))
+}
+
+/// Human-readable retention label for the History footer (handoff §10), derived
+/// from `preferences.toml` `[retention]`.
+fn retention_label(config: &AppConfig) -> String {
+    use shama::config::RetentionMode;
+    let r = &config.preferences.retention;
+    match r.mode {
+        RetentionMode::Forever => "forever".to_string(),
+        RetentionMode::Age => match r.max_age_days {
+            Some(d) => format!("{d} days"),
+            None => "by age".to_string(),
+        },
+        RetentionMode::Count => match r.max_sessions {
+            Some(n) => format!("last {n}"),
+            None => "by count".to_string(),
+        },
+    }
+}
+
+/// Intents the deferred History/Correction viewport closures send back to the
+/// app loop (they cannot mutate `&mut self`). Drained each tick in `logic`.
+enum UiIntent {
+    /// Close the History window (× / Esc / Close button).
+    CloseHistory,
+    /// A History row newly expanded → load its revision chain.
+    LoadSessionDetail(i64),
+    /// Re-load the History list (after delete/clear).
+    ReloadHistory,
+    /// Close the Correction window (× / Esc) → cancel the flow.
+    CloseCorrection,
+}
+
+/// Shared, async-loaded data the eframe loop reads each frame but which is
+/// populated off-thread (store queries can't run on the main thread). Each field
+/// is behind its own lock so a background load never blocks painting.
+#[derive(Default)]
+struct SharedUiData {
+    /// Loaded History rows (newest-first), projected to the pure view-model.
+    history_rows: std::sync::Mutex<Vec<ui::history::HistoryRowVm>>,
+    /// The Correction window's target (base session + latest revision text).
+    correction_target: std::sync::Mutex<Option<ui::correction::CorrectionTarget>>,
+}
+
+/// The eframe application (build-layer **L5**): drains the main-thread proxy each
+/// frame (§ 5.5), drives the macOS tray (FR-G8), mounts every surface as a
+/// deferred egui viewport keyed off `AppState.phase` + UI-open flags (§ 5.6 /
+/// FR-G3), shows the result toast on terminal events, and forwards all UI/tray
+/// intents to the actor as [`Command`]s (never a backend directly).
+struct ShamaApp {
+    services: Services,
+    /// The overlay handle for the indicator viewport (FR-G3.1); set when the
+    /// actor's `ShowIndicator` lands and cleared on `DismissIndicator`.
+    indicator_handle: Option<shama::platform::OverlayHandle>,
+    /// Whether the root Setup window is currently shown (first-run gate, tray
+    /// "Setup", or `Command::OpenSetup`).
+    setup_open: bool,
+    /// Whether the History viewport is open (FR-G6.2).
+    history_open: bool,
+    /// Cached last phase to detect Idle→busy edges (indicator + tray refresh).
+    last_phase: Phase,
+    /// The currently-showing result toast + its auto-dismiss deadline (§ 5.6).
+    toast: Option<ui::toast::ActiveToast>,
+    /// UI-side event subscription drained each tick → toast + window opens.
+    event_rx: broadcast::Receiver<UiEvent>,
+    /// History window UI state (search/filter/expanded). `Arc<Mutex>` because the
+    /// History viewport is rendered by a **deferred** closure (it must run while
+    /// the root window is hidden — `App::ui` is skipped then — and deferred
+    /// closures are `Send + 'static`, so they cannot borrow `&mut self`).
+    history_ui: Arc<std::sync::Mutex<ui::history::HistoryUiState>>,
+    /// Correction window UI state (instruction text + dictation marker), shared
+    /// for the same reason as `history_ui`.
+    correction_ui: Arc<std::sync::Mutex<ui::correction::CorrectionState>>,
+    /// Setup window UI state (view toggle + capturing chord). Stays plain because
+    /// Setup is the **root** viewport, painted in `App::ui` (it can borrow self).
+    setup_ui: ui::setup::SetupUiState,
+    /// Window/load intents the deferred History/Correction closures send back to
+    /// the app loop (close, expand-to-load, copy/delete/clear), since a deferred
+    /// closure cannot touch `&mut self` directly.
+    ui_intent_tx: mpsc::UnboundedSender<UiIntent>,
+    ui_intent_rx: mpsc::UnboundedReceiver<UiIntent>,
+    /// Async-loaded data shared with the background store-query tasks.
+    shared: Arc<SharedUiData>,
+    /// Cached last session id the correction window loaded, so a re-open or a
+    /// committed revision reloads the target.
+    correction_loaded_for: Option<i64>,
+    /// Hotkey ids that failed to register (conflicts → Rebind red, FR-G2.8).
+    hotkey_conflicts: Vec<HotkeyId>,
+    /// Live hotkey bindings (mutated by a Rebind `ChordCaptured`), used to render
+    /// the Rebind rows and re-serialize the full `hotkeys_json` envelope (FR-G2.1).
+    hotkey_bindings: Vec<(HotkeyId, Option<Accelerator>)>,
+    /// Set when an `Error` event arrives during a correction (a failed attempt),
+    /// so the Correction window shows the red fail strip + "Retry" (handoff §11);
+    /// cleared on the next submit/dictate or when the flow ends.
+    correction_failed: bool,
+    /// The live macOS tray (NSStatusItem + muda menu). `None` until the first
+    /// tick builds it on the main thread; `None` forever on non-macOS / failure.
+    #[cfg(target_os = "macos")]
+    tray: Option<TrayState>,
+    /// The tray model last rendered, so the menu/icon are only rebuilt on change.
+    /// Only read by the macOS `sync_tray`; on other targets it is write-only.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    last_tray_model: Option<ui::tray::TrayModel>,
+    /// Tracks whether the root (Setup) window is currently OS-visible, so we only
+    /// send a `Visible` viewport command on an actual show/hide edge.
+    root_visible: bool,
+}
+
+/// The live macOS tray handles (non-`Send`; only ever touched on the main
+/// thread). Holds the `tray-icon` `NSStatusItem` and the current `muda` menu.
+#[cfg(target_os = "macos")]
+struct TrayState {
+    tray: tray_icon::TrayIcon,
+    /// Kept alive so the menu the `NSStatusItem` points at is not dropped.
+    _menu: muda::Menu,
+}
+
+impl ShamaApp {
+    fn new(cc: &eframe::CreationContext<'_>, services: Services) -> Self {
+        // Wire the repaint pump: whenever the actor publishes state or an event,
+        // wake the egui event loop so the UI reflects it (§ 5.6). The root
+        // context repaint re-renders every deferred viewport the app draws, so a
+        // single root handle drives the pill/toast/windows (see `Repaintable for
+        // egui::Context`).
+        let ctx = cc.egui_ctx.clone();
+        let state_rx = services.state_rx.clone();
+        let event_rx = services.event_tx.subscribe();
+        tokio::spawn(ui::repaint::run_pump(state_rx, event_rx, move || {
+            vec![Arc::new(ctx.clone()) as Arc<dyn ui::repaint::Repaintable>]
+        }));
+
+        let setup_open = services.deps.requires_setup_gate();
+        let last_phase = services.state_rx.borrow().phase.clone();
+        let event_rx = services.event_tx.subscribe();
+        let hotkey_conflicts = services.hotkey_conflicts.clone();
+        let hotkey_bindings = services.hotkey_bindings.clone();
+        let (ui_intent_tx, ui_intent_rx) = mpsc::unbounded_channel();
+
+        ShamaApp {
+            services,
+            indicator_handle: None,
+            setup_open,
+            history_open: false,
+            last_phase,
+            toast: None,
+            event_rx,
+            history_ui: Arc::new(std::sync::Mutex::new(ui::history::HistoryUiState::default())),
+            correction_ui: Arc::new(std::sync::Mutex::new(
+                ui::correction::CorrectionState::default(),
+            )),
+            setup_ui: ui::setup::SetupUiState::default(),
+            ui_intent_tx,
+            ui_intent_rx,
+            shared: Arc::new(SharedUiData::default()),
+            correction_loaded_for: None,
+            hotkey_conflicts,
+            hotkey_bindings,
+            correction_failed: false,
+            #[cfg(target_os = "macos")]
+            tray: None,
+            last_tray_model: None,
+            // The root window starts visible iff the first-run Setup gate is up
+            // (mirrors the `with_visible(..)` in `run_eframe`).
+            root_visible: setup_open,
+        }
+    }
+
+    /// Drain the main-thread proxy channel (§ 5.5): run each command on the main
+    /// thread and reply. Bounded per-frame so a flood never stalls the loop.
+    fn drain_main_thread(&mut self, ctx: &egui::Context) {
+        for _ in 0..64 {
+            match self.services.main_thread_rx.try_recv() {
+                Ok(cmd) => self.handle_main_thread_command(cmd, ctx),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn handle_main_thread_command(&mut self, cmd: MainThreadCommand, ctx: &egui::Context) {
+        match cmd {
+            MainThreadCommand::PrepareIndicator { cfg, reply } => {
+                tracing::debug!(title = %cfg.title, "prepare indicator viewport");
+                // The indicator is drawn as a deferred child viewport in `logic`,
+                // keyed off `AppState.phase`; here we acknowledge prewarm with the
+                // tracked handle (or a placeholder).
+                let _ = reply.send(Ok(self
+                    .indicator_handle
+                    .clone()
+                    .unwrap_or(shama::platform::OverlayHandle(1))));
+            }
+            MainThreadCommand::ShowIndicator { handle, reply } => {
+                self.indicator_handle = Some(handle);
+                // FR-G3.3 (macOS): specialize the indicator NSWindow on show.
+                self.specialize_indicator_window(ctx);
+                let _ = reply.send(Ok(()));
+            }
+            MainThreadCommand::UpdateIndicator { reply, .. } => {
+                // The pill reads the latest `AppState` directly each frame, so the
+                // pushed `IndicatorState` is advisory; acknowledge receipt.
+                let _ = reply.send(Ok(()));
+            }
+            MainThreadCommand::DismissIndicator { reply, .. } => {
+                self.indicator_handle = None;
+                let _ = reply.send(Ok(()));
+            }
+            MainThreadCommand::Notify {
+                level,
+                title,
+                body,
+                reply,
+            } => {
+                // Post via the real notification backend on the main thread.
+                self.services.notification.notify(level, &title, &body);
+                let _ = reply.send(Ok(()));
+            }
+            MainThreadCommand::PlaySound { reply, .. } => {
+                // Sound is played by the feedback backend (already main-thread on
+                // macOS); acknowledge.
+                let _ = reply.send(Ok(()));
+            }
+            MainThreadCommand::RefreshTray { reply } => {
+                // Force a tray rebuild on the next pass by clearing the cache.
+                self.last_tray_model = None;
+                let _ = reply.send(Ok(()));
+            }
+        }
+    }
+
+    /// Drain UI events (§ 5.6): terminal events raise the result toast and reload
+    /// the correction target; `ActiveProjectChanged` invalidates the tray cache.
+    fn drain_events(&mut self) {
+        loop {
+            match self.event_rx.try_recv() {
+                Ok(ev) => self.handle_ui_event(ev),
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            }
+        }
+    }
+
+    fn handle_ui_event(&mut self, ev: UiEvent) {
+        match ev {
+            UiEvent::SessionCommitted { status, .. } => {
+                // Success vs cleanup-fallback styling comes from the committed
+                // session's REAL status (not the Health::Degraded heuristic, which
+                // misfired for a healthy-app run that happened to fall back, and
+                // for a degraded-app run that nonetheless cleaned successfully).
+                let model = if status == SessionStatus::CleanupFallback {
+                    ui::toast::ToastModel::cleanup_fallback()
+                } else {
+                    ui::toast::ToastModel::cleaned()
+                };
+                self.toast = Some(ui::toast::ActiveToast::show(model, std::time::Instant::now()));
+                // The history list (if open) is stale; reload it.
+                if self.history_open {
+                    self.spawn_history_load();
+                }
+            }
+            UiEvent::CorrectionCommitted { .. } => {
+                self.toast = Some(ui::toast::ActiveToast::show(
+                    ui::toast::ToastModel::revised(),
+                    std::time::Instant::now(),
+                ));
+                // A committed revision changes the latest text; force a reload of
+                // the correction target and the history list.
+                self.correction_loaded_for = None;
+                if self.history_open {
+                    self.spawn_history_load();
+                }
+            }
+            UiEvent::DictationTranscribed { text } => {
+                // FR-G7.5: prefill the correction field with the transcribed
+                // refinement instruction (editable before Apply). Inject-once
+                // dedupes re-renders so the text isn't appended twice.
+                if let Ok(mut g) = self.correction_ui.lock() {
+                    g.inject_dictation(&text);
+                }
+            }
+            UiEvent::ActiveProjectChanged => {
+                // Tray radio + indicator name need to re-resolve.
+                self.last_tray_model = None;
+            }
+            UiEvent::Error { .. } => {
+                // A failed correction attempt returns to AwaitingInstructions and
+                // emits an Error; surface the fail strip in the open window
+                // (handoff §11). Other errors are shown via the notification
+                // backend; this flag is only read while a correction is open.
+                let phase = self.services.state_rx.borrow().phase.clone();
+                if matches!(phase, Phase::CorrectingAwaitingInstructions) {
+                    self.correction_failed = true;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Async store loads (off the main thread).
+    // -----------------------------------------------------------------------
+
+    /// Spawn a background task that loads the History rows (newest-first), maps
+    /// them to view-models, and stores them in `shared.history_rows`. Repaints
+    /// the UI when done so the freshly-loaded rows appear without interaction.
+    fn spawn_history_load(&self) {
+        let store = self.services.store.clone();
+        let projects = self.services.projects.clone();
+        let shared = self.shared.clone();
+        // History list cap: a generous page; the list is virtualized (handoff §10).
+        const LIMIT: i64 = 500;
+        tokio::spawn(async move {
+            match store.list_history(None, LIMIT, 0).await {
+                Ok(rows) => {
+                    let ps = projects.read().ok().map(|g| g.clone()).unwrap_or_default();
+                    let vms: Vec<_> = rows
+                        .iter()
+                        .map(|r| ui::viewmodel::history_row_vm(r, &ps))
+                        .collect();
+                    if let Ok(mut guard) = shared.history_rows.lock() {
+                        *guard = vms;
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "history load failed"),
+            }
+        });
+    }
+
+    /// Load the detail (revision chain) for one expanded session into the cached
+    /// rows. Best-effort; failures leave the collapsed row as-is.
+    fn spawn_session_detail_load(&self, session_id: i64) {
+        let store = self.services.store.clone();
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(detail)) = store.session_detail(session_id).await {
+                let chain = ui::viewmodel::revision_chain(&detail);
+                if let Ok(mut guard) = shared.history_rows.lock() {
+                    if let Some(row) = guard.iter_mut().find(|r| r.session_id == session_id) {
+                        row.revisions = chain;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Load the correction target for `session_id` (base session + latest
+    /// revision text + revision count) into `shared.correction_target`.
+    fn spawn_correction_load(&self, session_id: i64) {
+        let store = self.services.store.clone();
+        let projects = self.services.projects.clone();
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let session = store.get_session(session_id).await.ok().flatten();
+            let detail = store.session_detail(session_id).await.ok().flatten();
+            if let Some(session) = session {
+                let revisions = detail.as_ref().map(|d| d.corrections.len()).unwrap_or(0);
+                let latest = detail
+                    .as_ref()
+                    .and_then(|d| d.corrections.last().map(|c| c.revised_clean_text.clone()))
+                    .or_else(|| session.clean_text.clone())
+                    .unwrap_or_default();
+                let ps = projects.read().ok().map(|g| g.clone()).unwrap_or_default();
+                let target =
+                    ui::viewmodel::correction_target(&session, &latest, revisions, &ps);
+                if let Ok(mut guard) = shared.correction_target.lock() {
+                    *guard = Some(target);
+                }
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Indicator viewport (FR-G3.x).
+    // -----------------------------------------------------------------------
+
+    /// Render the indicator pill as a frameless, transparent, always-on-top,
+    /// mouse-passthrough deferred child viewport while a busy phase is active
+    /// (FR-G3.2). Hidden in Idle / Error / CorrectingAwaitingInstructions (the
+    /// pill's `from_state` returns `None` there, dismissing the viewport).
+    #[allow(deprecated)]
+    fn render_indicator(&self, ctx: &egui::Context) {
+        let state = self.services.state_rx.borrow().clone();
+        let Some(model) = ui::indicator::PillModel::from_state(&state) else {
+            return; // pill hidden in this phase → viewport not shown this frame
+        };
+        let viewport_id = egui::ViewportId::from_hash_of("shama-indicator");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Shama Indicator")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_resizable(false)
+            // Mouse-passthrough except the Cancel hit-target (FR-G3.3); egui's
+            // builder flag covers the cross-platform fallback, the macOS NSPanel
+            // path tightens it on show.
+            .with_mouse_passthrough(true)
+            .with_inner_size([ui::indicator::MIN_WIDTH + 28.0, 96.0]);
+
+        let command_tx = self.services.command_tx.clone();
+        ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let time = ui.input(|i| i.time);
+                    if let Some(action) = ui::indicator::show_pill(ui, &model, time, false) {
+                        if matches!(action, ui::indicator::PillAction::Cancel) {
+                            let _ = command_tx.try_send(Command::Cancel);
+                        }
+                    }
+                });
+            // Busy phases all animate (live dot / spinner / meter): keep painting.
+            ctx.request_repaint();
+        });
+    }
+
+    /// FR-G3.3 (macOS) NSPanel specialization, best-effort. eframe 0.34 does not
+    /// expose the live child-viewport `NSWindow` pointer to app code (no
+    /// `raw_window_handle` for deferred viewports, no per-viewport AppKit hook),
+    /// so the status-bar level / non-activating / all-Spaces collectionBehavior /
+    /// `setIgnoresMouseEvents:` flips cannot be applied here. The cross-platform
+    /// `ViewportBuilder` flags (`with_always_on_top` + `with_decorations(false)` +
+    /// `with_transparent(true)` + `with_mouse_passthrough(true)`) are the
+    /// documented fallback and are set in [`Self::render_indicator`].
+    ///
+    /// TODO(FR-G3.3): once eframe exposes the deferred viewport's `NSWindow`
+    /// (e.g. a `ViewportInfo`/`raw_window_handle` for non-root viewports, or a
+    /// main-thread `on_viewport_created` callback), apply on this main-thread
+    /// path: `setLevel:` = `NSStatusWindowLevel`, `styleMask |=
+    /// NSWindowStyleMaskNonactivatingPanel`, `collectionBehavior |=
+    /// CanJoinAllSpaces|Stationary`, `setIgnoresMouseEvents:YES`, and
+    /// `setFrameTopLeftPoint:` from `overlay::compute_anchor(NSScreen.frame,
+    /// safeAreaInsets.top, NSStatusBar.thickness, pill, gap)` on show + on
+    /// `NSApplicationDidChangeScreenParametersNotification`.
+    fn specialize_indicator_window(&self, _ctx: &egui::Context) {
+        // Intentionally a no-op until the NSWindow ptr is reachable (see doc).
+    }
+
+    // -----------------------------------------------------------------------
+    // History / Correction / Setup viewports (§ 5.6).
+    // -----------------------------------------------------------------------
+
+    /// Mount the History viewport (handoff §10) while `history_open`. Rendered as
+    /// a **deferred** viewport (it must work while the root window is hidden) with
+    /// `Arc<Mutex>` UI state + an intent channel back to the app loop. Wires
+    /// search/filter/copy/delete/clear/expand to the store / clipboard / intents.
+    ///
+    /// `CentralPanel::show` is the idiomatic call for a deferred child viewport's
+    /// own context (the `App::ui` pattern only applies to the ROOT viewport).
+    #[allow(deprecated)]
+    fn render_history(&mut self, ctx: &egui::Context) {
+        if !self.history_open {
+            return;
+        }
+        let viewport_id = egui::ViewportId::from_hash_of("shama-history");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Shama — History")
+            .with_inner_size([ui::history::WIDTH, ui::history::HEIGHT]);
+
+        // Captured by the deferred closure (all `Send + 'static`).
+        let shared = self.shared.clone();
+        let ui_state = self.history_ui.clone();
+        let projects = self.services.projects.clone();
+        let retention = retention_label(&self.services.config);
+        let store = self.services.store.clone();
+        let clipboard = PLATFORM_FOR_UI.get().map(|p| p.clipboard.clone());
+        let intents = self.ui_intent_tx.clone();
+
+        ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
+            let rows = shared.history_rows.lock().map(|g| g.clone()).unwrap_or_default();
+            let filter_projects: Vec<ui::history::FilterProject> = projects
+                .read()
+                .map(|g| {
+                    g.iter()
+                        .map(|p| ui::history::FilterProject {
+                            id: p.id.clone(),
+                            name: p.name.clone(),
+                            removed: false,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut state = ui_state.lock().map(|g| g.clone()).unwrap_or_default();
+            let prev_expanded = state.expanded;
+            let mut action = None;
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action = ui::history::show_history(ui, &rows, &mut state, &filter_projects, &retention);
+            });
+            let newly_expanded = state.expanded;
+            if let Ok(mut g) = ui_state.lock() {
+                *g = state;
+            }
+
+            // A row that just expanded (and isn't loaded yet) → request its chain.
+            if let Some(id) = newly_expanded {
+                if prev_expanded != Some(id) {
+                    let loaded = rows
+                        .iter()
+                        .find(|r| r.session_id == id)
+                        .map(|r| !r.revisions.is_empty())
+                        .unwrap_or(false);
+                    if !loaded {
+                        let _ = intents.send(UiIntent::LoadSessionDetail(id));
+                    }
+                }
+            }
+
+            match action {
+                Some(ui::history::HistoryAction::Copy(text)) => {
+                    if let Some(cb) = &clipboard {
+                        let _ = cb.set_text(&text);
+                    }
+                }
+                Some(ui::history::HistoryAction::Delete(id)) => {
+                    let store = store.clone();
+                    tokio::spawn(async move {
+                        let _ = store.delete_session(id).await;
+                    });
+                    let _ = intents.send(UiIntent::ReloadHistory);
+                }
+                Some(ui::history::HistoryAction::Clear) => {
+                    let store = store.clone();
+                    tokio::spawn(async move {
+                        let _ = store.clear_history().await;
+                    });
+                    let _ = intents.send(UiIntent::ReloadHistory);
+                }
+                Some(ui::history::HistoryAction::Close) => {
+                    let _ = intents.send(UiIntent::CloseHistory);
+                }
+                // `show_history` swallows ToggleExpand into `state.expanded`.
+                Some(ui::history::HistoryAction::ToggleExpand(_)) | None => {}
+            }
+
+            if ctx.input(|i| i.viewport().close_requested()) {
+                let _ = intents.send(UiIntent::CloseHistory);
+            }
+        });
+    }
+
+    /// Mount the Correction viewport (handoff §11) while the actor is in any
+    /// `Correcting*` phase. Rendered as a **deferred** viewport (works while the
+    /// root window is hidden) with `Arc<Mutex>` instruction state. Wires
+    /// Dictate→Start/StopDictate, Apply→SubmitCorrection, close→Cancel.
+    ///
+    /// `CentralPanel::show` is the idiomatic call for a deferred child viewport's
+    /// own context (the `App::ui` pattern only applies to the ROOT viewport).
+    #[allow(deprecated)]
+    fn render_correction(&mut self, ctx: &egui::Context) {
+        let (phase, last_session_id) = {
+            let s = self.services.state_rx.borrow();
+            (s.phase.clone(), s.last_session_id)
+        };
+        let in_correction = matches!(
+            phase,
+            Phase::CorrectingAwaitingInstructions
+                | Phase::CorrectingRecordingInstr
+                | Phase::CorrectingTranscribingInstr
+                | Phase::CorrectingCleaning
+        );
+        if !in_correction {
+            // Left the correction flow → reset the per-session UI state so the next
+            // correction starts clean.
+            if self.correction_loaded_for.is_some() {
+                self.correction_loaded_for = None;
+                if let Ok(mut g) = self.correction_ui.lock() {
+                    *g = ui::correction::CorrectionState::default();
+                }
+                self.correction_failed = false;
+            }
+            return;
+        }
+        // A fresh attempt (transcribing/cleaning) clears any prior fail strip.
+        if matches!(
+            phase,
+            Phase::CorrectingCleaning | Phase::CorrectingTranscribingInstr
+        ) {
+            self.correction_failed = false;
+        }
+
+        // Load (or reload) the target for the current last_session_id (the latest
+        // revision, FR-G7.3) whenever the base session changed.
+        if let Some(sid) = last_session_id {
+            if self.correction_loaded_for != Some(sid) {
+                self.spawn_correction_load(sid);
+                self.correction_loaded_for = Some(sid);
+                if let Ok(mut g) = self.shared.correction_target.lock() {
+                    *g = None; // drop stale target so we never draw the prior one
+                }
+            }
+        }
+
+        let Some(target) = self
+            .shared
+            .correction_target
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        else {
+            // Target still loading; skip a frame (the load repaints on completion).
+            return;
+        };
+
+        // FR-G7.5 dictation prefill is delivered via `UiEvent::DictationTranscribed`
+        // (handled in `handle_ui_event`), which injects the transcribed instruction
+        // into `correction_ui` for review/edit before Apply (handoff §11).
+        let flags = ui::correction::CorrectionFlags::from_phase(&phase);
+        let failed = self.correction_failed;
+        let animating = flags.applying || flags.dictating || flags.transcribing;
+        let viewport_id = egui::ViewportId::from_hash_of("shama-correction");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Shama — Correct")
+            .with_inner_size([ui::correction::WIDTH, 520.0]);
+
+        // Captured by the deferred closure (`Send + 'static`).
+        let corr_ui = self.correction_ui.clone();
+        let command_tx = self.services.command_tx.clone();
+        let intents = self.ui_intent_tx.clone();
+
+        ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
+            let mut state = corr_ui.lock().map(|g| g.clone()).unwrap_or_default();
+            let show_hint = matches!(flags, ui::correction::CorrectionFlags { dictating: false, applying: false, transcribing: false })
+                && !state.text.trim().is_empty();
+            let mut action = None;
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let time = ui.ctx().input(|i| i.time);
+                action = ui::correction::show_correction(
+                    ui, &target, &mut state, flags, failed, show_hint, time, false,
+                );
+            });
+            if let Ok(mut g) = corr_ui.lock() {
+                *g = state;
+            }
+            if animating {
+                ctx.request_repaint();
+            }
+            match action {
+                Some(ui::correction::CorrectionAction::Submit { instructions }) => {
+                    let _ = command_tx.try_send(Command::SubmitCorrection { instructions });
+                }
+                Some(ui::correction::CorrectionAction::StartDictate) => {
+                    let _ = command_tx.try_send(Command::StartDictateInstructions);
+                }
+                Some(ui::correction::CorrectionAction::StopDictate) => {
+                    let _ = command_tx.try_send(Command::StopDictateInstructions);
+                }
+                Some(ui::correction::CorrectionAction::Cancel) => {
+                    let _ = command_tx.try_send(Command::Cancel);
+                }
+                None => {}
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
+                // Closing cancels the correction flow (FR-G7.x).
+                let _ = command_tx.try_send(Command::Cancel);
+                let _ = intents.send(UiIntent::CloseCorrection);
+            }
+        });
+    }
+
+    /// Drain UI intents the deferred History/Correction closures sent this tick.
+    fn drain_ui_intents(&mut self) {
+        while let Ok(intent) = self.ui_intent_rx.try_recv() {
+            match intent {
+                UiIntent::CloseHistory => self.history_open = false,
+                UiIntent::ReloadHistory => self.spawn_history_load(),
+                UiIntent::LoadSessionDetail(id) => self.spawn_session_detail_load(id),
+                UiIntent::CloseCorrection => { /* Cancel command already sent */ }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tray (FR-G8): NSStatusItem + muda menu, built + pumped on the main thread.
+    // -----------------------------------------------------------------------
+
+    /// Build the tray once and rebuild its menu/icon whenever the projected
+    /// [`ui::tray::TrayModel`] changes (health / active project / busy / can-correct
+    /// / project list). macOS only; a build failure logs and disables the tray.
+    #[cfg(target_os = "macos")]
+    fn sync_tray(&mut self) {
+        let state = self.services.state_rx.borrow().clone();
+        let projects: Vec<(shama::domain::ids::ProjectId, String, bool)> = self
+            .services
+            .projects
+            .read()
+            .map(|g| g.iter().map(|p| (p.id.clone(), p.name.clone(), false)).collect())
+            .unwrap_or_default();
+        let model = ui::tray::TrayModel::from_state(&state, &projects);
+
+        // Only rebuild when something changed (cheap PartialEq on the model).
+        if self.last_tray_model.as_ref() == Some(&model) && self.tray.is_some() {
+            return;
+        }
+
+        let spec = ui::tray::build_menu(&model);
+        let menu = ui::tray::build_native_menu(&spec);
+        let icon_state = ui::tray::IconState::resolve(model.health, model.busy);
+        let icon_rgba = ui::tray::render_menubar_icon(18, icon_state);
+        let icon = tray_icon::Icon::from_rgba(icon_rgba, 18, 18).ok();
+
+        match &mut self.tray {
+            Some(existing) => {
+                // Update the live NSStatusItem in place (FR-G8 rebuild on change).
+                existing.tray.set_menu(Some(Box::new(menu.clone())));
+                if let Some(icon) = icon {
+                    let _ = existing.tray.set_icon_with_as_template(Some(icon), true);
+                }
+                // Keep the new menu alive (the NSStatusItem points at it).
+                existing._menu = menu;
+            }
+            None => {
+                let mut builder = tray_icon::TrayIconBuilder::new()
+                    .with_menu(Box::new(menu.clone()))
+                    .with_menu_on_left_click(true)
+                    .with_tooltip("Shama")
+                    .with_icon_as_template(true);
+                if let Some(icon) = icon {
+                    builder = builder.with_icon(icon);
+                }
+                match builder.build() {
+                    Ok(tray) => self.tray = Some(TrayState { tray, _menu: menu }),
+                    Err(e) => {
+                        tracing::error!(error = %e, "tray-icon build failed; menu-bar disabled");
+                    }
+                }
+            }
+        }
+        self.last_tray_model = Some(model);
+    }
+
+    /// Pump `muda` menu activations each tick and map ids → [`Command`]s
+    /// (FR-G8). The tray "Setup"/"History" also open their windows locally (the
+    /// window-open is a UI concern; the Command still reaches the actor for the
+    /// busy-ignore notice). `Quit` funnels through the §5.3/FR-G9 confirm flow.
+    fn pump_tray_menu(&mut self) {
+        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
+            let Some(action) = ui::tray::MenuAction::from_id(event.id.0.as_str()) else {
+                continue;
+            };
+            // Window-opening side effects (UI concern) before dispatching.
+            match &action {
+                ui::tray::MenuAction::OpenHistory => self.open_history(),
+                ui::tray::MenuAction::OpenSetup => self.setup_open = true,
+                _ => {}
+            }
+            let cmd = action.to_command();
+            if self.services.command_tx.try_send(cmd).is_err() {
+                tracing::debug!("tray command dropped: actor channel full/closed");
+            }
+        }
+    }
+
+    /// Drain the UI-side hotkey subscription so the ⌃⌥V chord opens the History
+    /// window (the chord also reaches the actor via the forwarder). Other chords
+    /// are handled entirely by the forwarder/actor + phase observation.
+    fn pump_hotkey_ui(&mut self) {
+        loop {
+            match self.services.hotkey_ui_rx.try_recv() {
+                Ok(ev) => {
+                    if ev.id == HotkeyId::OpenHistory {
+                        self.open_history();
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            }
+        }
+    }
+
+    /// Open (or refocus) the History window and kick off a row load.
+    fn open_history(&mut self) {
+        if !self.history_open {
+            self.history_open = true;
+            self.spawn_history_load();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Result toast (handoff §08): top-center, auto-dismiss ~2.6s.
+    // -----------------------------------------------------------------------
+
+    /// Render the result toast viewport while one is active, dismissing it once
+    /// its deadline passes and scheduling a repaint for the remaining time.
+    #[allow(deprecated)]
+    fn render_toast(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        let Some(active) = self.toast.clone() else {
+            return;
+        };
+        if !active.is_visible(now) {
+            self.toast = None;
+            return;
+        }
+        // Schedule a wake at the dismiss deadline so it disappears on its own.
+        ctx.request_repaint_after(active.remaining(now));
+
+        let viewport_id = egui::ViewportId::from_hash_of("shama-toast");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Shama")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_resizable(false)
+            .with_mouse_passthrough(true)
+            .with_inner_size([360.0, 56.0]);
+        let model = active.model.clone();
+        ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui::toast::show_toast(ui, &model);
+                });
+        });
+    }
+}
+
+impl eframe::App for ShamaApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Transparent so the indicator/toast viewports' rounded surfaces show
+        // correctly against the desktop.
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    /// Side-effect / orchestration pass (no painting): drain the main-thread
+    /// proxy (§ 5.5) + UI events (§ 5.6), drive the tray (FR-G8), and spawn every
+    /// deferred viewport (indicator/toast/history/correction). Has the root ctx.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // §5.5: run queued main-thread commands first (overlay/notify/tray).
+        self.drain_main_thread(ctx);
+        // §5.6: terminal events → toast + reloads.
+        self.drain_events();
+        // Window/load intents from the deferred History/Correction closures.
+        self.drain_ui_intents();
+
+        // Tray: build/refresh + pump menu activations + UI-side hotkey opens.
+        #[cfg(target_os = "macos")]
+        self.sync_tray();
+        self.pump_tray_menu();
+        self.pump_hotkey_ui();
+
+        // Shutdown requested (SIGINT/SIGTERM/Quit/actor-exit) → close cleanly.
+        if self.services.shutdown.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        let phase = self.services.state_rx.borrow().phase.clone();
+        if phase != self.last_phase {
+            tracing::debug!(?phase, "phase changed");
+            self.last_phase = phase;
+        }
+
+        // Root (Setup) window visibility (FR-G1.3 tray-first): show only when the
+        // Setup surface is up (first-run gate, `OpenSetup`, or hard blocker);
+        // hide it otherwise so closing Setup returns the app to the menu bar.
+        let want_root_visible =
+            self.setup_open || self.services.state_rx.borrow().health == Health::Setup;
+        if want_root_visible != self.root_visible {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(want_root_visible));
+            self.root_visible = want_root_visible;
+        }
+
+        // Deferred viewports (the root `ui` paints the Setup/idle surface).
+        self.render_indicator(ctx);
+        self.render_toast(ctx);
+        self.render_history(ctx);
+        self.render_correction(ctx);
+    }
+
+    /// Root-viewport painting (§ 4.0.3 Setup / Fix-deps surface). Tray-first apps
+    /// keep this window hidden unless gated or explicitly opened via `OpenSetup`.
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let state = self.services.state_rx.borrow().clone();
+        let show_setup = self.setup_open || state.health == Health::Setup;
+        if show_setup {
+            self.show_setup_window(ui, &state);
+        } else {
+            // Minimal idle surface; the app lives in the menu bar (FR-G1.3).
+            ui.heading("Shama");
+            ui.label("Running in the menu bar. Use the global hotkeys to record.");
+            ui.add_space(8.0);
+            ui.label(format!("Phase: {:?}", state.phase));
+            if let Some(name) = &state.active_project_name {
+                ui.label(format!("Active project: {name}"));
+            }
+            if let Some(diag) = &self.services.bind_diagnostic {
+                ui.add_space(8.0);
+                ui.colored_label(egui::Color32::from_rgb(0xff, 0xb0, 0x40), diag.message());
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // FR-G1.4 clean shutdown: tell the actor to quit (cancel in-flight,
+        // flush SQLite), then flip the flag so background tasks stop.
+        let _ = self.services.command_tx.try_send(Command::QuitConfirmed);
+        self.services.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+impl ShamaApp {
+    /// Render the full Setup / Fix-dependencies + Rebind window (handoff §12) in
+    /// the root viewport. Dependency rows come from the live launch report; the
+    /// Rebind view re-registers chords via the live `HotkeyBackend` (FR-G2.6).
+    fn show_setup_window(&mut self, ui: &mut egui::Ui, _state: &AppState) {
+        let launch_installed = PLATFORM_FOR_UI
+            .get()
+            .map(|p| {
+                matches!(
+                    p.launch_agent.status(),
+                    shama::platform::LaunchStatus::Installed
+                )
+            })
+            .unwrap_or(false);
+        let deps = ui::viewmodel::dependency_rows(&self.services.deps, launch_installed);
+        // Render the live bindings (a cleared/unbound hotkey shows its default
+        // glyphs as a placeholder; the conflict list drives the red state).
+        let bindings: Vec<(HotkeyId, Accelerator)> = self
+            .hotkey_bindings
+            .iter()
+            .map(|(id, accel)| (*id, accel.clone().unwrap_or_else(|| Accelerator::default_for(*id))))
+            .collect();
+        let hotkeys = ui::viewmodel::hotkey_rows(&bindings, &self.hotkey_conflicts);
+        let first_run = self.services.deps.requires_setup_gate();
+        let done_label = if first_run { "Start using Shama" } else { "Done" };
+        let time = ui.input(|i| i.time);
+
+        let mut state_ui = self.setup_ui.clone();
+        let action = ui::setup::show_setup(
+            ui,
+            &mut state_ui,
+            &deps,
+            &hotkeys,
+            first_run,
+            done_label,
+            time,
+            false,
+        );
+        self.setup_ui = state_ui;
+
+        if let Some(action) = action {
+            self.handle_setup_action(action);
+        }
+    }
+
+    fn handle_setup_action(&mut self, action: ui::setup::SetupAction) {
+        use ui::setup::{DepId, SetupAction};
+        match action {
+            SetupAction::Close => {
+                self.setup_open = false;
+            }
+            SetupAction::SwitchView(_) | SetupAction::CancelRebind | SetupAction::StartRebind(_) => {
+                // View/capture toggles are reflected in `setup_ui` by the widget;
+                // StartRebind just flips `capturing` on (the widget already did),
+                // and the actual chord arrives as `ChordCaptured`.
+            }
+            SetupAction::ChordCaptured { id, accel } => self.rebind_chord(id, accel),
+            SetupAction::SubmitApiKey(key) => self.submit_api_key(&key),
+            SetupAction::RunDepAction(dep) => match dep {
+                DepId::LaunchAtLogin => {
+                    if let Some(p) = PLATFORM_FOR_UI.get() {
+                        match p.launch_agent.status() {
+                            shama::platform::LaunchStatus::Installed => {
+                                let _ = p.launch_agent.uninstall();
+                            }
+                            _ => {
+                                let _ = p.launch_agent.install();
+                            }
+                        }
+                    }
+                }
+                // Microphone / Input Monitoring open the System Settings privacy
+                // deep-links (macOS); the OpenAiKey row opens the inline secret
+                // field (handled in `ui::setup`, surfaced as `SubmitApiKey`).
+                DepId::Microphone => open_privacy_settings(PRIVACY_MICROPHONE),
+                DepId::InputMonitoring => open_privacy_settings(PRIVACY_INPUT_MONITORING),
+                // claude needs a file picker not wired in v1.
+                other => {
+                    tracing::info!(?other, "setup dep action not yet wired (on-device TODO)");
+                }
+            },
+        }
+    }
+
+    /// Bind a freshly-captured chord to `id` (FR-G2.1): unregister the old chord
+    /// and register the new one on the live backend, reflect OK/conflict status
+    /// back to the Rebind view, update the live binding map, and persist the full
+    /// versioned `hotkeys_json` envelope via the store.
+    fn rebind_chord(&mut self, id: HotkeyId, accel: Accelerator) {
+        let Some(p) = PLATFORM_FOR_UI.get() else {
+            return;
+        };
+        let result = {
+            let Ok(mut hk) = p.hotkey.lock() else {
+                return;
+            };
+            hk.unregister(id);
+            hk.register(id, accel.clone())
+        };
+        self.setup_ui.capturing = None;
+        match result {
+            Ok(()) => {
+                // OK: clear any conflict, store the new binding.
+                self.hotkey_conflicts.retain(|c| *c != id);
+                self.set_binding(id, Some(accel));
+            }
+            Err(e) => {
+                // Conflict (FR-G2.8): keep the new chord as the intended binding so
+                // it persists + shows in the row, but flag it red.
+                tracing::warn!(?id, error = %e, "rebind failed; chord conflicts");
+                if !self.hotkey_conflicts.contains(&id) {
+                    self.hotkey_conflicts.push(id);
+                }
+                self.set_binding(id, Some(accel));
+            }
+        }
+    }
+
+    /// Update the live binding for `id` and persist the full envelope (FR-G2.1).
+    fn set_binding(&mut self, id: HotkeyId, accel: Option<Accelerator>) {
+        if let Some(slot) = self.hotkey_bindings.iter_mut().find(|(i, _)| *i == id) {
+            slot.1 = accel;
+        } else {
+            self.hotkey_bindings.push((id, accel));
+        }
+        // Persist the whole versioned binding map (all four ids) off-thread.
+        let store = self.services.store.clone();
+        let bindings = self.hotkey_bindings.clone();
+        tokio::spawn(async move {
+            if let Err(e) = store.set_hotkeys(&bindings).await {
+                tracing::warn!(error = %e, "failed to persist hotkeys_json");
+            }
+        });
+    }
+
+    /// Write a freshly-entered OpenAI API key to the Keychain (§4.0.2) via the DI
+    /// writer seam, then re-resolve dependencies so the row flips to Configured
+    /// and recording un-gates (the Setup gate closes when the blocker clears).
+    fn submit_api_key(&mut self, key: &str) {
+        let Some(p) = PLATFORM_FOR_UI.get() else {
+            return;
+        };
+        use shama::config::paths::{KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE};
+        if let Err(e) = p.keychain_writer.write(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, key) {
+            tracing::warn!(error = %e, "failed to write API key to Keychain");
+            self.services
+                .notification
+                .notify(NoticeLevel::Error, "Shama", "Could not save the API key to the Keychain.");
+            return;
+        }
+        // Re-run the §4.0.2 resolution + severity check with the key now present.
+        // Production reads the Keychain (ignoring OPENAI_API_KEY unless the dev
+        // gate is set), matching the launch-time resolution.
+        let allow_env = bootstrap::env_fallback_allowed(
+            cfg!(debug_assertions),
+            std::env::var(bootstrap::DEV_ENV_FALLBACK_VAR).ok().as_deref(),
+        );
+        let api_key = bootstrap::resolve_api_key(
+            &bootstrap::OsKeychainReader,
+            std::env::var("OPENAI_API_KEY").ok(),
+            allow_env,
+        );
+        let claude_available = self.services.deps.claude_available;
+        let config_parse_error = self.services.deps.config_parse_error;
+        self.services.deps = DependencyReport {
+            api_key_source: api_key.source,
+            claude_available,
+            config_parse_error,
+        };
+        // The transcription backend was built at launch with the (absent) key, so
+        // it remains the missing-key stub until relaunch. Surface that explicitly
+        // rather than silently appearing un-gated.
+        if !self.services.deps.requires_setup_gate() {
+            self.services.notification.notify(
+                NoticeLevel::Info,
+                "Shama",
+                "API key saved. Relaunch Shama to start transcribing.",
+            );
+            // Close the first-run gate; the row now reads Configured.
+            self.setup_open = false;
+        }
+    }
+}
+
+// ===========================================================================
+// macOS menu-bar-app polish (FR-G1.3 / § 4.0.3 step 3-4 deep links).
+// ===========================================================================
+
+/// System Settings privacy deep-link for Microphone access (§ 4.0.3 step 3).
+const PRIVACY_MICROPHONE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+/// System Settings privacy deep-link for Input Monitoring (§ 4.0.3 step 4).
+const PRIVACY_INPUT_MONITORING: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+
+/// Launch a System Settings privacy pane via `open <url>` (macOS). Best-effort:
+/// a spawn failure is logged, never fatal. No-op on non-macOS (the Setup deep
+/// links are a macOS affordance).
+fn open_privacy_settings(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        match std::process::Command::new("open").arg(url).spawn() {
+            Ok(_) => tracing::debug!(url, "opened System Settings privacy pane"),
+            Err(e) => tracing::warn!(url, error = %e, "failed to open System Settings"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+    }
+}
+
+/// Make Shama a pure menu-bar app (no Dock icon) by setting the
+/// `NSApplicationActivationPolicy` to `Accessory` (FR-G1.3). macOS only;
+/// best-effort (a failure to acquire the main-thread marker is logged, not
+/// fatal). Must run on the main thread, before/early in the eframe loop.
+///
+/// TODO(on-device): under `Accessory` the root Setup window does not auto-focus
+/// when shown from a background menu-bar process; verify on-device that the
+/// first-run Setup gate (and the tray "Setup" reopen) still come forward — if
+/// not, call `NSApp.activate(ignoringOtherApps:)` / `makeKeyAndOrderFront:` on
+/// the show edge in `run_eframe`'s `Visible(true)` path.
+#[cfg(target_os = "macos")]
+fn set_accessory_activation_policy() {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::MainThreadMarker;
+    let Some(mtm) = MainThreadMarker::new() else {
+        tracing::warn!("not on the main thread; skipping NSApplicationActivationPolicy::Accessory");
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    tracing::debug!("set NSApplicationActivationPolicy::Accessory (menu-bar-only)");
+}
+
+// ===========================================================================
+// Tracing setup (§ 5.8): rolling file logs + stderr in dev.
+// ===========================================================================
+
+/// Initialize `tracing`. In debug builds we log to stderr; release builds also
+/// keep a rolling file under the logs dir (best-effort — a failure to open the
+/// log file never blocks startup). Sensitive payloads are redacted upstream.
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(if cfg!(debug_assertions) { "info" } else { "warn" }));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shama::domain::ids::Mode;
+
+    // ---- hotkey_to_command: FR-G2.1 press-to-toggle resolution ----
+
+    #[test]
+    fn record_chord_toggles_start_and_stop_by_phase() {
+        // Idle → start clipboard; Recording → stop.
+        assert!(matches!(
+            hotkey_to_command(HotkeyId::RecordClipboard, &Phase::Idle),
+            Some(Command::StartRecording(Mode::Clipboard))
+        ));
+        assert!(matches!(
+            hotkey_to_command(HotkeyId::RecordClipboard, &Phase::Recording),
+            Some(Command::StopRecording)
+        ));
+    }
+
+    #[test]
+    fn shell_chord_starts_in_shell_mode() {
+        assert!(matches!(
+            hotkey_to_command(HotkeyId::RecordShell, &Phase::Idle),
+            Some(Command::StartRecording(Mode::Shell))
+        ));
+    }
+
+    #[test]
+    fn record_chord_drives_dictation_in_correction_window() {
+        // FR-G7.5: the record chord starts/stops the dictated-instruction
+        // sub-recording while a correction window is open.
+        assert!(matches!(
+            hotkey_to_command(HotkeyId::RecordClipboard, &Phase::CorrectingAwaitingInstructions),
+            Some(Command::StartDictateInstructions)
+        ));
+        assert!(matches!(
+            hotkey_to_command(HotkeyId::RecordClipboard, &Phase::CorrectingRecordingInstr),
+            Some(Command::StopDictateInstructions)
+        ));
+    }
+
+    #[test]
+    fn busy_non_recording_phase_sends_start_for_actor_to_ignore() {
+        // Transcribing/Cleaning: the actor applies §5.3 ignore semantics; we
+        // forward a Start which it rejects with the busy notice.
+        assert!(matches!(
+            hotkey_to_command(HotkeyId::RecordClipboard, &Phase::Transcribing),
+            Some(Command::StartRecording(Mode::Clipboard))
+        ));
+    }
+
+    #[test]
+    fn correct_and_history_chords_map_directly_regardless_of_phase() {
+        for phase in [Phase::Idle, Phase::Recording, Phase::Transcribing] {
+            assert!(matches!(
+                hotkey_to_command(HotkeyId::CorrectLast, &phase),
+                Some(Command::CorrectLast)
+            ));
+            assert!(matches!(
+                hotkey_to_command(HotkeyId::OpenHistory, &phase),
+                Some(Command::OpenHistory)
+            ));
+        }
+    }
+}

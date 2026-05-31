@@ -1,0 +1,348 @@
+/* ============================================================
+   CC Design System — Colors, Type, Tokens
+   ============================================================
+   Mirrors src/app/globals.css :root from the production CC app.
+   Import this file plus fonts/fonts.css in any HTML built against
+   the CC brand. Reference tokens via var(--*) — never hard-code.
+   ============================================================ */
+
+@import url("./fonts/fonts.css");
+
+:root {
+  /* ---- Background elevation (6 levels, low → high) ---- */
+  --bg-void:     #06090f;  /* page background only */
+  --bg-base:     #0b1019;  /* recessed: inputs, code blocks, idle cards */
+  --bg-surface:  #111825;  /* default surfaces: cards, panels, modals */
+  --bg-raised:   #172033;  /* tooltips, branch chips, active card surface */
+  --bg-elevated: #1a2740;  /* hover on items in surfaces */
+  --bg-hover:    #1c2841;  /* hover on surface-level elements */
+
+  /* ---- Borders (4 intensities) ---- */
+  --border-dim:     #141d2e;
+  --border-subtle:  #1a2338;
+  --border-default: #243048;
+  --border-strong:  #2e3d5c;  /* hover/focus only — never at rest */
+
+  /* ---- Accent: Cyan (primary brand) ---- */
+  --cyan:             #00e5ff;
+  --cyan-dim:         #00b8cc;
+  --cyan-glow:        rgba(0, 229, 255, 0.15);
+  --cyan-glow-strong: rgba(0, 229, 255, 0.30);
+  --cyan-glow-text:   rgba(0, 229, 255, 0.60);
+
+  /* ---- Accent: Amber (warning, user-authored) ---- */
+  --amber:      #ffb300;
+  --amber-dim:  #cc8f00;
+  --amber-glow: rgba(255, 179, 0, 0.15);
+
+  /* ---- Accent: Green (ready, success, additions) ---- */
+  --green:      #00e676;
+  --green-dim:  #00b85c;
+  --green-glow: rgba(0, 230, 118, 0.15);
+
+  /* ---- Accent: Violet (Codex agent identity — pairs with cyan) ---- */
+  --violet:             #c77dff;
+  --violet-dim:         #b15fff;
+  --violet-glow:        rgba(199, 125, 255, 0.15);
+  --violet-glow-strong: rgba(199, 125, 255, 0.30);
+
+  /* ---- Accent: Blue (rare; reserved) ---- */
+  --blue:       #448aff;
+  --blue-dim:   #2979ff;
+  --blue-glow:  rgba(68, 138, 255, 0.15);
+
+  /* ---- Accent: Red (danger, errors, deletions) ---- */
+  --red:        #ff3d5a;
+  --red-dim:    #cc3148;
+  --red-glow:   rgba(255, 61, 90, 0.12);
+  --red-text:   #e8506c;  /* WCAG-AA red for body text on dark bg */
+
+  /* ---- Text (4 levels) ---- */
+  --text-primary:   #dce2f0;
+  --text-secondary: #7b899f;
+  --text-tertiary:  #738699;
+  --text-inverse:   #06090f;
+
+  /* ---- Typography (semantic aliases) ---- */
+  --font-display: "Anybody", system-ui, sans-serif;
+  --font-body:    "Manrope", system-ui, sans-serif;
+  --font-mono:    "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* ---- Spacing scale (8 steps; tighter from --space-md up vs. classic scale) ---- */
+  --space-2xs: 2px;
+  --space-xs:  4px;
+  --space-sm:  8px;
+  --space-md:  12px;
+  --space-lg:  16px;
+  --space-xl:  24px;
+  --space-2xl: 32px;
+  --space-3xl: 48px;
+
+  /* ---- Semantic spacing ---- */
+  --space-section:        var(--space-xl);  /* between major sections */
+  --space-header-content: var(--space-sm);  /* header → its content */
+  --space-item:           var(--space-xs);  /* between list items */
+
+  /* ---- Sizing floors (accessibility minimums) ---- */
+  --font-size-floor:  0.7rem;   /* ≈ 11.2px */
+  --icon-size-min:    20px;
+  --icon-btn-min:     24px;
+  --touch-target-min: 44px;
+
+  /* ---- Radii (only 3) ---- */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+
+  /* ---- Layout constants ---- */
+  --topbar-height: 48px;
+}
+
+/* ============================================================
+   Base
+   ============================================================ */
+
+html { font-size: 15px; -webkit-font-smoothing: antialiased; }
+
+body {
+  background: var(--bg-void);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-weight: 400;
+  line-height: 1.5;
+  margin: 0;
+}
+
+/* ============================================================
+   Atmospheric overlays (drop on body for the CC look)
+   Apply by adding class .cc-atmosphere to <body>.
+   ============================================================ */
+
+.cc-atmosphere::before {
+  content: "";
+  position: fixed; inset: 0; z-index: 9999; pointer-events: none;
+  opacity: 0.025;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='256' height='256'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='256' height='256' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
+  background-size: 256px 256px;
+}
+.cc-atmosphere::after {
+  content: "";
+  position: fixed; inset: 0; z-index: 9998; pointer-events: none;
+  background: repeating-linear-gradient(
+    transparent 0px, transparent 2px,
+    rgba(0,0,0,0.03) 2px, rgba(0,0,0,0.03) 4px
+  );
+}
+
+/* ============================================================
+   Typography recipes (semantic helpers)
+   ============================================================ */
+
+.cc-page-title {
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 2.4rem;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  color: var(--text-primary);
+}
+.cc-page-title .accent {
+  color: var(--cyan);
+  text-shadow: 0 0 30px var(--cyan-glow-text);
+}
+
+.cc-page-subtitle {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.cc-logo {
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 1.1rem;
+  letter-spacing: -0.02em;
+  color: var(--cyan);
+  text-shadow: 0 0 20px var(--cyan-glow-text);
+}
+
+.cc-modal-title {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1.2rem;
+  color: var(--text-primary);
+}
+
+.cc-empty-title {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1.1rem;
+  color: var(--text-secondary);
+}
+
+.cc-section-label {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-secondary);
+}
+
+.cc-meta-label {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-tertiary);
+}
+
+.cc-button-text {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  font-size: 0.78rem;
+}
+
+.cc-prose {
+  font-family: var(--font-body);
+  font-weight: 400;
+  font-size: 0.9rem;
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+
+.cc-inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--cyan);
+  background: var(--bg-raised);
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+}
+
+.cc-code-block {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  line-height: 1.55;
+  color: var(--text-primary);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: var(--space-md);
+}
+
+.cc-diff {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.7;
+}
+
+/* ============================================================
+   Utility classes
+   ============================================================ */
+
+.font-display { font-family: var(--font-display); }
+.font-body    { font-family: var(--font-body); }
+.font-mono    { font-family: var(--font-mono); }
+
+.text-primary   { color: var(--text-primary); }
+.text-secondary { color: var(--text-secondary); }
+.text-tertiary  { color: var(--text-tertiary); }
+.text-cyan      { color: var(--cyan); }
+.text-amber     { color: var(--amber); }
+.text-green     { color: var(--green); }
+.text-red       { color: var(--red-text); }
+.text-violet    { color: var(--violet); }
+
+/* ============================================================
+   Rainbow effect — semantic marker for max-class reasoning effort
+   ============================================================
+   Used by `xhigh` and `max` reasoning levels (ReasoningLevelSelector)
+   and on any message metadata authored at those levels. Sits OUTSIDE
+   the normal palette on purpose: cyan/amber/green/violet are agent
+   and status colors, the rainbow is a non-semantic-color signal that
+   reads as "exceeds the scale." Always animated (3s linear infinite);
+   if `prefers-reduced-motion` is set the gradient remains but holds
+   still.
+
+   Two surfaces:
+   • `.cc-rainbow-text` — gradient-clipped text (700 weight)
+   • `.cc-rainbow-border` — gradient border + soft violet/blue halo
+     glow. Backgrounds in the surface color so it reads as a chip on
+     a dark panel.
+
+   Stops are tuned to land cleanly on `--bg-surface`. Do not edit
+   without checking the chip on every panel background.
+   ============================================================ */
+
+:root {
+  --rainbow-gradient: linear-gradient(
+    90deg,
+    #ff6b6b,
+    #ffa500,
+    #ffd93d,
+    #6bcb77,
+    #4d96ff,
+    #9b59b6,
+    #ff6b6b
+  );
+  --rainbow-tint: linear-gradient(
+    90deg,
+    rgba(255, 107, 107, 0.14),
+    rgba(255, 165, 0, 0.12),
+    rgba(255, 217, 61, 0.10),
+    rgba(107, 203, 119, 0.12),
+    rgba(77, 150, 255, 0.14),
+    rgba(155, 89, 182, 0.13),
+    rgba(255, 107, 107, 0.14)
+  );
+  --rainbow-glow:        rgba(155, 89, 182, 0.15);
+  --rainbow-glow-strong: rgba(155, 89, 182, 0.25);
+  --rainbow-glow-blue:   rgba(77, 150, 255, 0.08);
+}
+
+@keyframes cc-rainbow-shift {
+  0%   { background-position:   0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+
+@keyframes cc-rainbow-border-shift {
+  0%   { background-position:   0% 50%, 0 0,   0% 50%; }
+  100% { background-position: 200% 50%, 0 0, 200% 50%; }
+}
+
+.cc-rainbow-text {
+  background: var(--rainbow-gradient);
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  color: transparent;
+  font-weight: 700;
+  animation: cc-rainbow-shift 3s linear infinite;
+}
+
+.cc-rainbow-border {
+  border: 1px solid transparent;
+  background:
+    var(--rainbow-tint) padding-box,
+    linear-gradient(var(--bg-surface), var(--bg-surface)) padding-box,
+    var(--rainbow-gradient) border-box;
+  background-size: 200% auto, 100% 100%, 200% auto;
+  animation: cc-rainbow-border-shift 3s linear infinite;
+  box-shadow:
+    0 0 8px var(--rainbow-glow),
+    0 0 20px var(--rainbow-glow-blue);
+}
+.cc-rainbow-border:hover {
+  box-shadow:
+    0 0 12px var(--rainbow-glow-strong),
+    0 0 24px rgba(77, 150, 255, 0.15);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-rainbow-text,
+  .cc-rainbow-border { animation: none; }
+}

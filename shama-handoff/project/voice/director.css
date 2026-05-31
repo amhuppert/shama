@@ -1,0 +1,52 @@
+/* Prototype controller — clearly not part of the product. */
+.director {
+  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 200;
+  display: flex; align-items: stretch; gap: 0;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 18px 50px -10px rgba(0,0,0,0.8), 0 0 0 1px rgba(0,0,0,0.3);
+  font-family: var(--font-mono);
+  max-width: calc(100vw - 28px);
+  overflow: hidden;
+}
+.dir-brand {
+  display: flex; flex-direction: column; justify-content: center; gap: 1px;
+  padding: 8px 14px; background: rgba(0,229,255,0.04); border-right: 1px solid var(--border-dim);
+}
+.dir-brand .dn { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 0.78rem; color: var(--text-primary); }
+.dir-brand .dn .ic { color: var(--accent); }
+.dir-brand .dl { font-size: 0.56rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-tertiary); }
+
+.dir-group { display: flex; flex-direction: column; gap: 4px; padding: 7px 12px; border-right: 1px solid var(--border-dim); }
+.dir-group:last-child { border-right: none; }
+.dir-group .gl { font-size: 0.54rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-tertiary); }
+.dir-row { display: flex; align-items: center; gap: 5px; }
+
+.dir-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-family: var(--font-mono); font-size: 0.7rem; color: var(--text-secondary);
+  background: var(--bg-raised); border: 1px solid var(--border-default); border-radius: 6px;
+  padding: 5px 9px; transition: all 0.13s ease; white-space: nowrap;
+}
+.dir-btn:hover { background: var(--bg-elevated); color: var(--text-primary); border-color: var(--border-strong); }
+.dir-btn.active { background: rgba(0,229,255,0.12); color: var(--accent); border-color: rgba(0,229,255,0.4); }
+.dir-btn .ic { width: 13px; height: 13px; }
+.dir-btn .k { font-size: 0.58rem; color: var(--text-tertiary); margin-left: 2px; }
+
+.dir-seg { display: inline-flex; background: var(--bg-base); border: 1px solid var(--border-default); border-radius: 6px; padding: 2px; gap: 2px; }
+.dir-seg button {
+  font-family: var(--font-mono); font-size: 0.68rem; color: var(--text-secondary);
+  background: transparent; border: none; border-radius: 4px; padding: 4px 9px; transition: all 0.13s ease;
+}
+.dir-seg button.on { color: var(--text-inverse); font-weight: 600; }
+.dir-seg button.on.ready { background: var(--green); }
+.dir-seg button.on.deg { background: var(--amber); }
+.dir-seg button.on.con { background: var(--red); }
+
+.dir-select {
+  font-family: var(--font-mono); font-size: 0.68rem; color: var(--text-primary);
+  background: var(--bg-base); border: 1px solid var(--border-default); border-radius: 6px; padding: 4px 8px;
+}
+.dir-check { display: inline-flex; align-items: center; gap: 6px; font-size: 0.64rem; color: var(--text-tertiary); cursor: pointer; }
+.dir-check input { accent-color: var(--accent); }

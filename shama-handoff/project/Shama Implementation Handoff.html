@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Shama — Implementation Handoff</title>
+<link rel="stylesheet" href="assets/cc/colors_and_type.css" />
+<link rel="stylesheet" href="handoff/handoff.css" />
+</head>
+<body class="cc-atmosphere">
+<div class="hd-wrap">
+
+<!-- ===================== NAV ===================== -->
+<nav class="hd-nav">
+  <div class="brand">
+    <span class="mark"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><rect x="2.4" y="9" width="2.7" height="6" rx="1.35"/><rect x="7" y="5.5" width="2.7" height="13" rx="1.35"/><rect x="11.65" y="3" width="2.7" height="18" rx="1.35"/><rect x="16.3" y="5.5" width="2.7" height="13" rx="1.35"/><rect x="20.9" y="9" width="2.7" height="6" rx="1.35"/></svg></span>
+    <span class="nm">Shama</span>
+  </div>
+  <div class="grp">Overview</div>
+  <a href="#summary">Summary</a>
+  <a href="#principles">Design principles</a>
+  <a href="#constraints">Framework constraints</a>
+  <div class="grp">Foundations</div>
+  <a href="#color">Color</a>
+  <a href="#type">Typography</a>
+  <a href="#shape">Shape, depth &amp; motion</a>
+  <div class="grp">Surfaces</div>
+  <a href="#tray-icon">Menu-bar icon</a>
+  <a href="#pill">Indicator pill</a>
+  <a href="#toast">Result toast</a>
+  <a href="#tray-menu">Tray menu</a>
+  <a href="#history">History</a>
+  <a href="#correction">Correction</a>
+  <a href="#setup">Setup &amp; Rebind</a>
+  <div class="grp">System</div>
+  <a href="#states">State machine</a>
+  <a href="#hotkeys">Hotkeys</a>
+  <a href="#primitives">Shared primitives</a>
+  <a href="#egui">egui mapping</a>
+  <a href="#windows">Windows &amp; assets</a>
+</nav>
+
+<!-- ===================== MAIN ===================== -->
+<main class="hd-main">
+
+  <header class="hd-hero">
+    <h1><span class="a">Shama</span> — Implementation Handoff</h1>
+    <p>Visual &amp; interaction specification for the Shama voice-to-text GUI. Shama is an always-running background utility that responds to global hotkeys and shows the smallest possible UI to do its job, then disappears. This document is the single source of truth for what to build: it describes the UX, enumerates every surface and component, and pins down the exact styles. Values map 1:1 to the prototype (<code>Voice GUI.html</code>).</p>
+    <div class="hd-facts">
+      <span class="hd-fact"><b>Platform</b> macOS (design target)</span>
+      <span class="hd-fact"><b>Framework</b> egui / eframe (Rust)</span>
+      <span class="hd-fact"><b>Design system</b> Command Center (dark)</span>
+      <span class="hd-fact"><b>Root font size</b> 15px (1rem)</span>
+      <span class="hd-fact"><b>Theme</b> Dark only</span>
+    </div>
+  </header>
+
+  <!-- ===== SUMMARY ===== -->
+  <section id="summary">
+    <h2><span class="n">00</span>Summary</h2>
+    <p class="lede">Shama lives in the macOS menu bar. The user triggers it with a global hotkey from inside whatever app they're working in, dictates, and the cleaned-up text lands on their clipboard. Direct interaction is rare and brief; the design's job is to stay invisible until summoned and to communicate state at a glance.</p>
+
+    <h3>The surfaces, in order of how often they're seen</h3>
+    <table class="tbl">
+      <thead><tr><th>Surface</th><th>Trigger</th><th>Role</th><th>Renderer</th></tr></thead>
+      <tbody>
+        <tr><td>Menu-bar icon</td><td>Always present</td><td>Status at a glance; click for menu</td><td>Native (NSStatusItem)</td></tr>
+        <tr><td>Indicator pill</td><td>Recording / processing</td><td>Phase, elapsed, project, cancel</td><td>egui window</td></tr>
+        <tr><td>Result toast</td><td>On completion</td><td>Confirms copy to clipboard</td><td>egui window</td></tr>
+        <tr><td>Tray menu</td><td>Click menu-bar icon</td><td>Switch project, open surfaces, quit</td><td>Native menu (recommended)</td></tr>
+        <tr><td>History</td><td><span class="kbd">⌃⌥V</span></td><td>Browse / search / copy past results</td><td>egui window</td></tr>
+        <tr><td>Correction</td><td><span class="kbd">⌃⌥R</span></td><td>Refine the last result</td><td>egui window</td></tr>
+        <tr><td>Setup &amp; Rebind</td><td>First run / menu</td><td>Permissions, deps, hotkeys</td><td>egui window</td></tr>
+      </tbody>
+    </table>
+    <div class="note cyan">
+      <span class="ic"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 8v5" stroke-linecap="round"/><path d="M12 16.2v.2" stroke-linecap="round"/></svg></span>
+      <span>The <b>prototype controller</b> bar at the bottom of <code>Voice GUI.html</code> and the <b>Design notes</b> panel are demonstration scaffolding — they are <b>not</b> part of the product and should not be built.</span>
+    </div>
+  </section>
+
+  <!-- ===== PRINCIPLES ===== -->
+  <section id="principles">
+    <h2><span class="n">01</span>Design principles</h2>
+    <ul>
+      <li><strong>Out of the way by default.</strong> No persistent window, no dock icon required. The only always-on element is the monochrome menu-bar glyph. Surfaces appear on a hotkey and dismiss themselves. Nothing ever steals focus from the app the user is dictating into.</li>
+      <li><strong>Glanceable state.</strong> The user is looking at another application. State must be readable in a fraction of a second from the pill and the menu-bar tint — color and motion do the talking, not text the user has to read.</li>
+      <li><strong>Color is semantic, never decorative.</strong> Cyan = live/active. Amber = degraded. Red = error/conflict/destructive. Violet = shell mode. Green = success. A color never appears for flavor.</li>
+      <li><strong>Honest about failure.</strong> Every failure state has a designed face (cleanup-fallback, transcribe-failed, cancelled, degraded, hotkey-conflict). The correction flow preserves the user's words on failure and offers retry.</li>
+      <li><strong>Each surface is exactly as big as its job.</strong> The pill is tiny; the tray menu is compact; History is the densest surface. No chrome for its own sake.</li>
+    </ul>
+  </section>
+
+  <!-- ===== CONSTRAINTS ===== -->
+  <section id="constraints">
+    <h2><span class="n">02</span>Framework constraints (egui)</h2>
+    <p class="lede">egui is an immediate-mode GUI. The visual language was designed to fall <em>inside</em> what egui paints natively, so there is no gap between mock and build. Hold to this list.</p>
+    <div class="cols">
+      <div>
+        <h4>egui paints these — use freely</h4>
+        <ul>
+          <li>Solid fills from the 6-step elevation scale (<code>Frame.fill</code>)</li>
+          <li>1px borders (<code>Stroke</code>), bumped to <code>--border-strong</code> on hover only</li>
+          <li>Three corner radii: 4 / 6 / 10px (<code>Rounding</code>) + pill (height/2)</li>
+          <li>Feathered shadows including a colored cyan glow (<code>epaint::Shadow</code>)</li>
+          <li>Custom fonts at any size (<code>FontDefinitions</code>)</li>
+          <li>Cheap primitives: dots, rects, arcs, the level-meter bars (<code>Painter</code>)</li>
+          <li>A faint noise texture overlay (a tiled <code>TextureHandle</code>)</li>
+        </ul>
+      </div>
+      <div>
+        <h4>egui does NOT do — avoid on app surfaces</h4>
+        <ul>
+          <li><strong>Backdrop blur / frosted glass.</strong> The frosted menu bar in the prototype is simulated macOS chrome — it is the OS, not Shama. App windows are solid <code>--bg-surface</code>.</li>
+          <li><strong>Rich multi-stop gradients</strong> as fills. The only gradients allowed are the feathered shadow/glow, which egui produces as a shadow, not a paint gradient.</li>
+          <li><strong>CSS-style per-glyph effects.</strong> Text is flat color + optional shadow.</li>
+        </ul>
+        <div class="note amber" style="margin-top:14px;">
+          <span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--amber)" stroke-width="1.6" stroke-linejoin="round"><path d="M12 4l9 16H3z"/><path d="M12 10v4" stroke-linecap="round"/><path d="M12 17.2v.2" stroke-linecap="round"/></svg></span>
+          <span>If a value isn't in this doc, derive it from the token scale — never introduce a new hex, radius, or font.</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== COLOR ===== -->
+  <section id="color">
+    <h2><span class="n">03</span>Color</h2>
+    <p class="lede">Dark-first, never pure black. Six elevation levels carry depth; four border intensities carry separation; five semantic accents carry meaning. All values mirror the Command Center tokens.</p>
+
+    <h4>Elevation (backgrounds)</h4>
+    <div class="sw-grid">
+      <div class="sw"><div class="chip" style="background:#06090f"></div><div class="meta"><div class="nm">bg-void</div><div class="hex">#06090f</div><div class="use">Desktop only; never an app surface</div></div></div>
+      <div class="sw"><div class="chip" style="background:#0b1019"></div><div class="meta"><div class="nm">bg-base</div><div class="hex">#0b1019</div><div class="use">Recessed: inputs, text wells, idle rows</div></div></div>
+      <div class="sw"><div class="chip" style="background:#111825"></div><div class="meta"><div class="nm">bg-surface</div><div class="hex">#111825</div><div class="use">Default: every window, pill, menu</div></div></div>
+      <div class="sw"><div class="chip" style="background:#172033"></div><div class="meta"><div class="nm">bg-raised</div><div class="hex">#172033</div><div class="use">Buttons, chips, keycaps</div></div></div>
+      <div class="sw"><div class="chip" style="background:#1a2740"></div><div class="meta"><div class="nm">bg-elevated</div><div class="hex">#1a2740</div><div class="use">Hover on menu/list items</div></div></div>
+      <div class="sw"><div class="chip" style="background:#1c2841"></div><div class="meta"><div class="nm">bg-hover</div><div class="hex">#1c2841</div><div class="use">Hover on surface-level controls</div></div></div>
+    </div>
+
+    <h4>Borders — rest uses dim→default; <code>strong</code> is hover/focus only</h4>
+    <div class="sw-grid">
+      <div class="sw"><div class="chip" style="background:#141d2e"></div><div class="meta"><div class="nm">border-dim</div><div class="hex">#141d2e</div><div class="use">Internal dividers</div></div></div>
+      <div class="sw"><div class="chip" style="background:#1a2338"></div><div class="meta"><div class="nm">border-subtle</div><div class="hex">#1a2338</div><div class="use">Quiet card / row edges</div></div></div>
+      <div class="sw"><div class="chip" style="background:#243048"></div><div class="meta"><div class="nm">border-default</div><div class="hex">#243048</div><div class="use">Standard control borders</div></div></div>
+      <div class="sw"><div class="chip" style="background:#2e3d5c"></div><div class="meta"><div class="nm">border-strong</div><div class="hex">#2e3d5c</div><div class="use">Hover / focus only</div></div></div>
+    </div>
+
+    <h4>Semantic accents</h4>
+    <div class="sw-grid">
+      <div class="sw"><div class="chip" style="background:#00e5ff"></div><div class="meta"><div class="nm">cyan — live / primary</div><div class="hex">#00e5ff</div><div class="use">Recording, active project radio, focus, primary buttons</div></div></div>
+      <div class="sw"><div class="chip" style="background:#ffb300"></div><div class="meta"><div class="nm">amber — degraded</div><div class="hex">#ffb300</div><div class="use">Cleanup unavailable, fallback, warnings</div></div></div>
+      <div class="sw"><div class="chip" style="background:#00e676"></div><div class="meta"><div class="nm">green — success</div><div class="hex">#00e676</div><div class="use">Copied/ready confirmation, OK status</div></div></div>
+      <div class="sw"><div class="chip" style="background:#ff3d5a"></div><div class="meta"><div class="nm">red — error / danger</div><div class="hex">#ff3d5a / text #e8506c</div><div class="use">Conflict, failed, destructive. Use #e8506c for body text.</div></div></div>
+      <div class="sw"><div class="chip" style="background:#c77dff"></div><div class="meta"><div class="nm">violet — shell mode</div><div class="hex">#c77dff</div><div class="use">Shell-command capture badge only</div></div></div>
+    </div>
+
+    <h4>Text &amp; glow</h4>
+    <div class="sw-grid">
+      <div class="sw"><div class="chip" style="background:#dce2f0"></div><div class="meta"><div class="nm">text-primary</div><div class="hex">#dce2f0</div><div class="use">Titles, key values</div></div></div>
+      <div class="sw"><div class="chip" style="background:#7b899f"></div><div class="meta"><div class="nm">text-secondary</div><div class="hex">#7b899f</div><div class="use">Body, supporting copy</div></div></div>
+      <div class="sw"><div class="chip" style="background:#738699"></div><div class="meta"><div class="nm">text-tertiary</div><div class="hex">#738699</div><div class="use">Labels, timestamps, hints</div></div></div>
+      <div class="sw"><div class="chip" style="background:linear-gradient(90deg,#111825,rgba(0,229,255,0.55))"></div><div class="meta"><div class="nm">glow-text</div><div class="hex">rgba(0,229,255,.55)</div><div class="use">Cyan text-shadow / icon glow</div></div></div>
+    </div>
+    <p>The cyan accent has three glow strengths used as shadow color: <code>--glow-idle rgba(0,229,255,0.06)</code>, <code>--glow-live rgba(0,229,255,0.22)</code>, <code>--glow-text rgba(0,229,255,0.55)</code>. Glow always reads brighter when a surface is "live."</p>
+  </section>
+
+  <!-- ===== TYPE ===== -->
+  <section id="type">
+    <h2><span class="n">04</span>Typography</h2>
+    <p class="lede">Three families, three roles, no exceptions. Mono carries the entire instrument-panel chrome; display sets titles; body is reserved for transcript prose only. Root size is 15px — all rem below resolve against it.</p>
+    <table class="tbl">
+      <thead><tr><th>Family</th><th>Role</th><th>Weights</th><th>Where</th></tr></thead>
+      <tbody>
+        <tr><td>Geist Mono</td><td>Mono — chrome</td><td>300–700</td><td>Everything: phase labels, timer, project names, commands, buttons, status, keycaps, history rows</td></tr>
+        <tr><td>Anybody</td><td>Display</td><td>700 / 800</td><td>Window titles, the Shama wordmark, Setup hero, empty-state titles. Tracking −0.02 to −0.03em</td></tr>
+        <tr><td>Manrope</td><td>Body</td><td>400</td><td>Transcript prose only — the cleaned text and raw text in History &amp; Correction. 0.9rem / 1.65</td></tr>
+      </tbody>
+    </table>
+
+    <h4>Type ramp (computed px at 15px root)</h4>
+    <div style="border-top:1px solid var(--border-dim);margin-top:6px;">
+      <div class="ramp-row"><span class="ex" style="font-family:var(--font-display);font-weight:800;font-size:2.5rem;letter-spacing:-0.03em;">Hero title</span><span class="sp">Anybody 800 · 2.5rem / 37.5px</span></div>
+      <div class="ramp-row"><span class="ex" style="font-family:var(--font-display);font-weight:700;font-size:0.98rem;">Window title</span><span class="sp">Anybody 700 · 0.98rem / 14.7px</span></div>
+      <div class="ex ramp-row"><span class="ex" style="font-family:var(--font-mono);font-weight:600;font-size:0.78rem;">Phase label / button</span><span class="sp">Geist Mono 600 · 0.78rem / 11.7px</span></div>
+      <div class="ramp-row"><span class="ex" style="font-family:var(--font-body);font-size:0.86rem;line-height:1.6;">Transcript prose body</span><span class="sp">Manrope 400 · 0.86rem / 12.9px</span></div>
+      <div class="ramp-row"><span class="ex" style="font-family:var(--font-mono);font-weight:600;font-size:0.66rem;text-transform:uppercase;letter-spacing:0.1em;color:var(--text-tertiary)">Section label</span><span class="sp">Geist Mono 600 · 0.66rem / 9.9px · UPPER · +0.1em</span></div>
+      <div class="ramp-row"><span class="ex" style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-tertiary)">Timestamp / hint (floor)</span><span class="sp">Geist Mono · 0.7rem / 10.5px (floor)</span></div>
+    </div>
+    <p>Timer uses <code>font-variant-numeric: tabular-nums</code> so the pill doesn't reflow as digits change. In egui, enable <code>FontTweak</code>/use the mono font which is already tabular.</p>
+  </section>
+
+  <!-- ===== SHAPE / DEPTH / MOTION ===== -->
+  <section id="shape">
+    <h2><span class="n">05</span>Shape, depth &amp; motion</h2>
+    <div class="cols">
+      <div>
+        <h4>Radii (only these)</h4>
+        <table class="tbl">
+          <tbody>
+            <tr><td>radius-sm</td><td><code>4px</code></td><td>chips, menu items, code wells</td></tr>
+            <tr><td>radius-md</td><td><code>6px</code></td><td>buttons, inputs, keycaps</td></tr>
+            <tr><td>radius-lg</td><td><code>10px</code></td><td>windows, pill, cards</td></tr>
+            <tr><td>pill</td><td><code>height/2</code></td><td>status dots, the cancel button</td></tr>
+          </tbody>
+        </table>
+        <h4>Spacing scale</h4>
+        <p style="margin:0;"><code>2 · 4 · 8 · 12 · 16 · 24 · 32 · 48</code> px. Use steps, never arbitrary values. Window padding 16–22px; control gaps 7–11px.</p>
+      </div>
+      <div>
+        <h4>Shadows (egui epaint::Shadow)</h4>
+        <table class="tbl">
+          <tbody>
+            <tr><td>window</td><td colspan="2"><code>0 18 50 -12 rgba(0,0,0,.65)</code> + <code>0 4 14 -6 rgba(0,0,0,.5)</code></td></tr>
+            <tr><td>pill / popover</td><td colspan="2"><code>0 10 30 -8 rgba(0,0,0,.6)</code></td></tr>
+            <tr><td>menu (pop)</td><td colspan="2"><code>0 14 36 -10 rgba(0,0,0,.6)</code></td></tr>
+            <tr><td>live glow</td><td colspan="2"><code>0 0 24 -4 rgba(0,229,255,.22)</code> added when recording</td></tr>
+          </tbody>
+        </table>
+        <h4>Motion (fast, restrained, ease)</h4>
+        <ul style="margin-top:4px;">
+          <li><strong>Interactions</strong> (hover/press/focus): 0.15s ease.</li>
+          <li><strong>Entrances</strong> (pill, menus, windows): fade + 8px slide-up, 0.18–0.2s.</li>
+          <li><strong>Record dot pulse:</strong> 1.6s ease-in-out (opacity 1→0.45, scale 1→0.82).</li>
+          <li><strong>Processing spinner:</strong> 0.8s linear rotation, 2px ring, cyan top.</li>
+          <li><strong>Level meter bars:</strong> live 0.6–1.2s stagger; processing 1.1s low wave.</li>
+        </ul>
+        <p style="margin:6px 0 0;">No spring, no bounce, no parallax. Honor <code>prefers-reduced-motion</code> by holding pulses/spinners still.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== TRAY ICON ===== -->
+  <section id="tray-icon">
+    <h2><span class="n">06</span>Menu-bar icon</h2>
+    <div class="spec">
+      <div class="hdr"><span class="ic"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8.6" y="2.4" width="6.8" height="11.4" rx="3.4"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v2.8"/><path d="M8.6 20.8h6.8"/></svg></span><h3>Microphone glyph</h3><span class="tag">native · NSStatusItem</span></div>
+      <p class="dim">~17×17px, 1.7px stroke, outlined (hollow capsule head + cradle + stem + foot) so it reads at rest without a hover frame.</p>
+      <p>The icon is a <strong>monochrome template</strong> in the macOS sense — it inherits the menu-bar's foreground color in light/dark menu bars. Shama tints it only to signal state:</p>
+      <div class="dotline"><span class="d" style="background:#dce2f0"></span> <b style="color:var(--text-primary)">Idle</b> — template foreground (~95% white on dark bar)</div>
+      <div class="dotline"><span class="d" style="background:var(--cyan);box-shadow:0 0 6px var(--cyan-glow-text)"></span> <b style="color:var(--text-primary)">Recording / processing</b> — cyan, soft 3px glow</div>
+      <div class="dotline"><span class="d" style="background:var(--amber)"></span> <b style="color:var(--text-primary)">Degraded</b> — foreground glyph + small amber dot badge (top-right)</div>
+      <div class="dotline"><span class="d" style="background:var(--red)"></span> <b style="color:var(--text-primary)">Hotkey conflict</b> — foreground glyph + small red dot badge</div>
+      <p style="margin-top:12px;">Badge dot ≈7px with a 1.5px void-colored ring so it reads over a busy menu bar. Click toggles the tray menu.</p>
+    </div>
+  </section>
+
+  <!-- ===== PILL ===== -->
+  <section id="pill">
+    <h2><span class="n">07</span>Indicator pill <span style="font-size:0.8rem;color:var(--text-tertiary);font-weight:400;font-family:var(--font-mono)">— the hero surface</span></h2>
+    <p class="lede">A small frameless, always-on-top, click-through-except-controls window anchored top-center, below the notch. It is the only thing on screen while the user dictates, so it must read instantly and never cover their work. The committed layout is the <strong>Card</strong>: a 3-row stack — header, full-width level meter, footer.</p>
+
+    <div class="cols wide">
+      <div>
+        <h4>Anatomy</h4>
+        <ul>
+          <li><strong>Row 1 — header:</strong> phase glyph · phase label · (spacer) · elapsed timer · cancel button.</li>
+          <li><strong>Row 2 — meter:</strong> a full-width bar level meter (28 bars).</li>
+          <li><strong>Row 3 — footer:</strong> folder icon · active project name (always shown) · shell badge when in shell mode.</li>
+        </ul>
+        <h4>Container</h4>
+        <table class="tbl"><tbody>
+          <tr><td>fill</td><td><code>--bg-surface #111825</code></td></tr>
+          <tr><td>border</td><td><code>1px --border-default</code> → live <code>rgba(0,229,255,.35)</code></td></tr>
+          <tr><td>radius</td><td><code>10px</code></td></tr>
+          <tr><td>padding</td><td><code>11px 13px 12px</code></td></tr>
+          <tr><td>min-width</td><td><code>232px</code> · row gap <code>8px</code></td></tr>
+          <tr><td>shadow</td><td>pill shadow; live adds <code>0 0 24px -4px --glow-live</code></td></tr>
+          <tr><td>noise</td><td>3% overlay texture</td></tr>
+        </tbody></table>
+      </div>
+      <div>
+        <h4>Tokens by element</h4>
+        <table class="tbl"><tbody>
+          <tr><td>phase label</td><td>mono 600 · 0.78rem · text-primary</td></tr>
+          <tr><td>elapsed</td><td>mono 500 · 0.78rem · cyan when live, text-secondary when processing · tabular</td></tr>
+          <tr><td>project</td><td>mono · 0.7rem · text-tertiary · ellipsis</td></tr>
+          <tr><td>shell badge</td><td>mono 600 · 0.66rem · violet · terminal icon</td></tr>
+          <tr><td>record dot</td><td>8px cyan, glow, pulse 1.6s</td></tr>
+          <tr><td>spinner</td><td>14px ring, 2px, cyan top, spin 0.8s</td></tr>
+          <tr><td>meter bar</td><td>2px radius, cyan, live 5px glow; processing bars = text-tertiary, low wave</td></tr>
+          <tr><td>cancel btn</td><td>22px circle, ghost → hover red tint <code>rgba(255,61,90,.12)</code></td></tr>
+        </tbody></table>
+      </div>
+    </div>
+
+    <h4>Phase → presentation</h4>
+    <table class="tbl">
+      <thead><tr><th>Phase</th><th>Glyph</th><th>Meter</th><th>Timer color</th><th>Label</th></tr></thead>
+      <tbody>
+        <tr><td>Recording</td><td>pulsing cyan dot</td><td>live (cyan, reactive)</td><td>cyan</td><td>"Recording"</td></tr>
+        <tr><td>Transcribing</td><td>spinner</td><td>processing (grey wave)</td><td>text-secondary</td><td>"Transcribing"</td></tr>
+        <tr><td>Cleaning</td><td>spinner</td><td>processing</td><td>text-secondary</td><td>"Cleaning"</td></tr>
+        <tr><td>Refining</td><td>spinner (or dot if re-dictating)</td><td>processing / live</td><td>per state</td><td>"Refining"</td></tr>
+      </tbody>
+    </table>
+    <p><strong>Shell mode</strong> shows the violet <code>shell</code> badge in the footer. <strong>No project</strong> shows <code>(no project)</code> in text-tertiary — the slot is never empty. <strong>Cancel</strong> (the × or <span class="kbd">Esc</span>) aborts immediately and the window dismisses.</p>
+  </section>
+
+  <!-- ===== TOAST ===== -->
+  <section id="toast">
+    <h2><span class="n">08</span>Result toast</h2>
+    <div class="spec">
+      <div class="hdr"><span class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.2 4.2L19 6"/></svg></span><h3>Copied confirmation</h3><span class="tag">egui · auto-dismiss</span></div>
+      <p class="dim">Replaces the pill on completion, same top-center anchor. Pill radius, <code>--bg-surface</code> fill, 8px 15px padding, pill shadow. Auto-dismisses ~2.6s.</p>
+      <ul>
+        <li><strong>Success:</strong> green check + green text on a <code>rgba(0,230,118,.35)</code> border — e.g. "Cleaned · copied to clipboard" or "Revised · copied to clipboard".</li>
+        <li><strong>Cleanup fallback:</strong> amber warn icon + amber text + <code>rgba(255,179,0,.35)</code> border — "Raw transcript · copied (cleanup unavailable)".</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ===== TRAY MENU ===== -->
+  <section id="tray-menu">
+    <h2><span class="n">09</span>Tray menu</h2>
+    <p class="lede">Opens from the menu-bar icon. 268px wide. On macOS, prefer a <strong>native menu</strong> (e.g. <code>muda</code>) for true platform feel; if rendered as a custom egui popup, use the spec below. Either way the content and order are fixed.</p>
+    <div class="cols">
+      <div>
+        <h4>Structure (top → bottom)</h4>
+        <ul>
+          <li><strong>Header:</strong> wordmark + waveform mark + live status pill (dot + label: Ready / Cleanup unavailable / Hotkey conflict / Setup needed).</li>
+          <li><strong>Health banner</strong> (only when degraded/conflict): amber or red tinted strip with one-line cause + fix pointer.</li>
+          <li><strong>Active project</strong> — section label, then a radio list: "None (global config)" + one row per non-removed project. Selected = cyan filled radio.</li>
+          <li><strong>Actions:</strong> Correct last result <span class="kbd">⌃⌥R</span>, Open history <span class="kbd">⌃⌥V</span>, Setup &amp; permissions…</li>
+          <li><strong>Quit Shama</strong> <span class="kbd">⌘Q</span> — red text item.</li>
+        </ul>
+      </div>
+      <div>
+        <h4>Tokens</h4>
+        <table class="tbl"><tbody>
+          <tr><td>panel</td><td>bg-surface · 1px border-default · radius-md · pop shadow · 6px pad</td></tr>
+          <tr><td>item</td><td>mono 0.78rem · 7px 10px · radius-sm · hover bg-elevated</td></tr>
+          <tr><td>item icon</td><td>16px · text-secondary</td></tr>
+          <tr><td>radio</td><td>15px ring; on = cyan border + 7px cyan dot w/ glow</td></tr>
+          <tr><td>keycap hint</td><td>per-key caps (see Primitives), right-aligned</td></tr>
+          <tr><td>label</td><td>mono 600 · 0.66rem · UPPER · +0.1em · text-tertiary</td></tr>
+          <tr><td>danger item</td><td>red-text; hover bg <code>rgba(255,61,90,.10)</code></td></tr>
+        </tbody></table>
+      </div>
+    </div>
+    <p>Disabled actions (e.g. Correct when there's no correctable session, or any action while busy) drop to 40% opacity and show <code>—</code> in place of the shortcut.</p>
+  </section>
+
+  <!-- ===== HISTORY ===== -->
+  <section id="history">
+    <h2><span class="n">10</span>History</h2>
+    <p class="lede">The densest surface. A 620×560 window listing past sessions newest-first; rows expand in place. Open with <span class="kbd">⌃⌥V</span> or from the menu.</p>
+    <div class="cols">
+      <div>
+        <h4>Window</h4>
+        <ul>
+          <li><strong>Header:</strong> clock icon · "History" (display 700) · session count · close ×.</li>
+          <li><strong>Toolbar:</strong> search field (mono, magnifier inset, searches transcripts + instructions + revisions) and a project filter button → radio popover (All / (no project) / each project incl. removed).</li>
+          <li><strong>List:</strong> rows, 6px gutter, scrolls. Virtualize for long histories.</li>
+          <li><strong>Footer:</strong> lock icon · retention policy · storage path (<code>~/Library/Application Support/Shama/history.sqlite</code>) · "Clear history" (danger).</li>
+        </ul>
+      </div>
+      <div>
+        <h4>Row — collapsed</h4>
+        <ul>
+          <li>Top line: timestamp (text-tertiary) · project chip · mode badge (shell/serve) · spacer · status word (color-coded) · copy + expand buttons.</li>
+          <li>Preview: 1–2 lines. Prose rows use Manrope; command rows (shell/serve) use mono.</li>
+        </ul>
+        <h4>Status colors</h4>
+        <div class="dotline"><span class="d" style="background:var(--green)"></span> ok — green</div>
+        <div class="dotline"><span class="d" style="background:var(--amber)"></span> fallback — amber</div>
+        <div class="dotline"><span class="d" style="background:var(--red)"></span> failed — red-text</div>
+        <div class="dotline"><span class="d" style="background:var(--text-tertiary)"></span> cancelled — text-tertiary</div>
+      </div>
+    </div>
+    <h4>Row — expanded</h4>
+    <p>Reveals, in order: <strong>Latest revision</strong> (text well + copy), <strong>Revision history</strong> (a vertical chain — "original" then each typed/dictated correction with its italic instruction and resulting text; the latest marked with a cyan left-border + "latest" chip), <strong>Raw transcription</strong> (mono well), and a <strong>diagnostic/failure</strong> well for fallback/failed rows. Meta line: <code>session #id · duration · mode</code> and a Delete button. Text wells = <code>--bg-base</code>, 1px <code>--border-subtle</code>, radius-md.</p>
+  </section>
+
+  <!-- ===== CORRECTION ===== -->
+  <section id="correction">
+    <h2><span class="n">11</span>Correction</h2>
+    <p class="lede">A 460px window to refine the last result. Opens with <span class="kbd">⌃⌥R</span>. Re-runs cleanup on the original transcript with the user's extra instruction; corrections stack on the latest revision (multi-step).</p>
+    <div class="cols">
+      <div>
+        <h4>Contents</h4>
+        <ul>
+          <li><strong>Target row:</strong> timestamp · project chip · shell badge — confirms which result is being corrected.</li>
+          <li><strong>Current text:</strong> read-only prose well showing the latest revision (labelled <code>rev N</code> if already corrected).</li>
+          <li><strong>Instructions:</strong> a multiline mono field (≈76px min) with placeholder examples.</li>
+          <li><strong>Dictate button:</strong> toggles voice entry of the instruction; while live it's a primary button reading "Stop dictating". Transcribed text is injected for the user to edit before applying ("transcribed — edit before applying").</li>
+          <li><strong>Footer:</strong> explanatory hint · Cancel · primary "Apply correction".</li>
+        </ul>
+      </div>
+      <div>
+        <h4>States</h4>
+        <ul>
+          <li><strong>Applying:</strong> primary button shows an inverse spinner + "Applying…"; field locks.</li>
+          <li><strong>Failed:</strong> red strip — "Cleanup failed — clipboard and history are unchanged. Edit the instructions and try again." The instruction text is preserved; the button becomes "Retry".</li>
+          <li><strong>Success:</strong> window closes, a success toast appears, the revision is appended to the chain.</li>
+        </ul>
+        <div class="note cyan"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="1.6" stroke-linecap="round"><path d="M20 6L9 17l-5-5"/></svg></span><span>Never discard the user's words on failure — that's the core promise of this surface.</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== SETUP ===== -->
+  <section id="setup">
+    <h2><span class="n">12</span>Setup &amp; Rebind</h2>
+    <p class="lede">A 540px window with two views toggled from the footer: <strong>Dependencies</strong> (default) and <strong>Hotkeys</strong>. Used at first run and whenever something needs fixing.</p>
+    <div class="cols">
+      <div>
+        <h4>Dependencies view</h4>
+        <ul>
+          <li><strong>First-run hero</strong> (first launch only): waveform mark, "Welcome to Shama" (display 800), one-line pitch with the <span class="kbd">⌃</span><span class="kbd">⌥</span><span class="kbd">Space</span> keycaps inline.</li>
+          <li><strong>Dependency rows:</strong> Microphone access, Input Monitoring, OpenAI API key (Keychain), claude CLI (cleanup), Notifications, Launch at login. Each: status icon tile · name + description · status word · action button.</li>
+          <li><strong>Row states:</strong> ok (green tile, check), blocker (red tile + tinted bg + primary action), degraded (amber tile + tinted bg).</li>
+          <li><strong>Disclosure:</strong> a plain-text-storage privacy note (lock icon) — transcripts are saved unencrypted; the API key alone lives in Keychain.</li>
+          <li><strong>Footer:</strong> view toggle · "N items need attention" or "All set" · primary "Start using Shama" / "Done".</li>
+        </ul>
+      </div>
+      <div>
+        <h4>Hotkeys (Rebind) view</h4>
+        <ul>
+          <li>One row per binding: Record (clipboard), Record (shell command), Correct last result, Open history.</li>
+          <li>Each row: name · status line (OK · registered / Failed: chord already in use) · keycaps · "Re-record" button.</li>
+          <li><strong>Capturing:</strong> caps switch to a pulsing cyan "…", status reads "Press a new chord…".</li>
+          <li><strong>Conflict:</strong> failed row gets a red border and red status; the matching menu/tray state turns red.</li>
+        </ul>
+        <h4>Keycaps</h4>
+        <p style="margin-top:4px;">30px tall, min-width 30px (wider for word keys like "Space"), <code>--bg-raised</code> fill, 1px border with a 2px bottom edge, radius 6px, mono 600 · 0.84rem, flex-centered both axes.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== STATES ===== -->
+  <section id="states">
+    <h2><span class="n">13</span>State machine</h2>
+    <p class="lede">One global state drives the pill, the menu-bar tint, and what's interactive. Recording is press-to-toggle (no push-to-talk).</p>
+
+    <h4>Capture flow</h4>
+    <div class="flow">
+      <div class="fstep"><span class="num">1</span><div class="body"><div class="t">Idle</div><div class="d">No pill. Menu-bar glyph = foreground (or amber/red if health degraded/conflict).</div></div></div>
+      <div class="fstep"><span class="num">2</span><div class="body"><div class="t">Recording</div><div class="d">Hotkey starts capture. Pill appears (fade + slide-up); glyph → cyan. Elapsed ticks. Press hotkey again or × / Esc to stop or cancel.</div></div></div>
+      <div class="fstep"><span class="num">3</span><div class="body"><div class="t">Transcribing → Cleaning</div><div class="d">Spinner, processing meter. If the claude CLI is missing (degraded) cleaning is skipped and the raw transcript is used.</div></div></div>
+      <div class="fstep"><span class="num">4</span><div class="body"><div class="t">Done</div><div class="d">Text copied to clipboard, pill dismisses, success (or amber-fallback) toast shows ~2.6s. Session written to History.</div></div></div>
+    </div>
+
+    <h4>Health states (independent of capture)</h4>
+    <table class="tbl">
+      <thead><tr><th>State</th><th>Menu-bar</th><th>Tray menu</th><th>Effect</th></tr></thead>
+      <tbody>
+        <tr><td>Ready</td><td>foreground glyph</td><td>green "Ready"</td><td>full function</td></tr>
+        <tr><td>Degraded</td><td>amber dot badge</td><td>amber banner</td><td>recording works; cleanup skipped → raw transcript (amber fallback)</td></tr>
+        <tr><td>Conflict</td><td>red dot badge</td><td>red banner</td><td>a hotkey failed to register; point to Setup → Rebind</td></tr>
+      </tbody>
+    </table>
+    <h4>Failure faces</h4>
+    <ul>
+      <li><strong>cleanup_fallback</strong> (amber): cleanup unavailable, raw transcript copied + stored with a diagnostic.</li>
+      <li><strong>transcribe_failed</strong> (red): transcription error; nothing copied; stored with failure reason.</li>
+      <li><strong>cancelled</strong> (grey): user aborted; nothing copied.</li>
+    </ul>
+  </section>
+
+  <!-- ===== HOTKEYS ===== -->
+  <section id="hotkeys">
+    <h2><span class="n">14</span>Global hotkeys</h2>
+    <table class="tbl">
+      <thead><tr><th>Action</th><th>Default chord</th><th>Behavior</th></tr></thead>
+      <tbody>
+        <tr><td>Record (clipboard)</td><td><span class="kbd">⌃</span> <span class="kbd">⌥</span> <span class="kbd">Space</span></td><td>Toggle capture → cleaned text to clipboard</td></tr>
+        <tr><td>Record (shell command)</td><td><span class="kbd">⌃</span> <span class="kbd">⌥</span> <span class="kbd">S</span></td><td>Capture intended as a shell command (violet badge)</td></tr>
+        <tr><td>Correct last result</td><td><span class="kbd">⌃</span> <span class="kbd">⌥</span> <span class="kbd">R</span></td><td>Open Correction on the most recent session</td></tr>
+        <tr><td>Open history</td><td><span class="kbd">⌃</span> <span class="kbd">⌥</span> <span class="kbd">V</span></td><td>Open History window</td></tr>
+        <tr><td>Cancel / dismiss</td><td><span class="kbd">Esc</span></td><td>Abort capture, or close the focused surface</td></tr>
+      </tbody>
+    </table>
+    <p>All four primary bindings are always present and rebindable in Setup → Hotkeys. A binding that fails to register puts the app into the <strong>conflict</strong> health state.</p>
+  </section>
+
+  <!-- ===== PRIMITIVES ===== -->
+  <section id="primitives">
+    <h2><span class="n">15</span>Shared primitives</h2>
+    <div class="cols">
+      <div>
+        <h4>Buttons</h4>
+        <table class="tbl"><tbody>
+          <tr><td>default</td><td>bg-raised · 1px border-default · radius-md · mono 500 · 0.78rem · pad 7/13 · hover → bg-elevated + border-strong</td></tr>
+          <tr><td>primary</td><td>cyan fill · text-inverse · 600 · cyan glow ring + shadow</td></tr>
+          <tr><td>ghost</td><td>transparent · text-secondary · hover bg-raised</td></tr>
+          <tr><td>danger</td><td>red-text · hover bg <code>rgba(255,61,90,.10)</code> + red-dim border</td></tr>
+          <tr><td>icon-only</td><td>28px square · ghost · 17px icon · hover bg-raised</td></tr>
+          <tr><td>small</td><td>pad 4/9 · 0.72rem</td></tr>
+        </tbody></table>
+        <h4>Status dots</h4>
+        <div class="dotline"><span class="d" style="background:var(--cyan);box-shadow:0 0 8px var(--cyan-glow-text)"></span> live — cyan + glow + pulse</div>
+        <div class="dotline"><span class="d" style="background:var(--green)"></span> green · <span class="d" style="background:var(--amber)"></span> amber · <span class="d" style="background:var(--red)"></span> red · <span class="d" style="background:var(--text-tertiary)"></span> idle</div>
+      </div>
+      <div>
+        <h4>Inputs</h4>
+        <p style="margin:0 0 10px;">bg-base · 1px border-default · radius-md · mono 0.8rem · pad 8/11. Focus = cyan border + 3px <code>--glow-idle</code> ring. Never remove the focus ring.</p>
+        <h4>Chips</h4>
+        <p style="margin:0 0 10px;">Pill radius · bg-raised · 1px border-default · mono 500 · 0.68rem · pad 2/8. Variants tint border+bg+text in cyan / amber / green / red / violet at ~6% bg, ~30% border. Removed-project chips use a dashed border + text-tertiary.</p>
+        <h4>Keycaps</h4>
+        <p style="margin:0;">bg-raised · 1px border-default w/ 2px bottom edge · radius 5–6px · mono 600. Menu hints ~22px; rebind/hero caps 30px. Always render each modifier and the key as a <em>separate</em> cap with a 4–6px gap — never a run like "⌃⌥R".</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== EGUI MAPPING ===== -->
+  <section id="egui">
+    <h2><span class="n">16</span>egui implementation mapping</h2>
+    <table class="tbl">
+      <thead><tr><th>Design concept</th><th>egui / eframe</th></tr></thead>
+      <tbody>
+        <tr><td>Elevation fill</td><td><code>egui::Frame { fill: Color32::from_rgb(...) }</code> — build a palette of <code>Color32</code> consts from the hex table.</td></tr>
+        <tr><td>1px border</td><td><code>Stroke::new(1.0, border_color)</code> on the Frame; swap to <code>border-strong</code> on <code>response.hovered()</code>.</td></tr>
+        <tr><td>Radius</td><td><code>Rounding::same(4.0 | 6.0 | 10.0)</code>; pill = <code>height/2</code>.</td></tr>
+        <tr><td>Shadow &amp; glow</td><td><code>epaint::Shadow { offset, blur, spread, color }</code>. The live cyan glow is a second Shadow with a cyan Color32 at α≈0.22.</td></tr>
+        <tr><td>Fonts</td><td>Register Geist Mono / Anybody / Manrope via <code>FontDefinitions</code>; address sizes with <code>FontId::new(px, family)</code> (px = rem×15).</td></tr>
+        <tr><td>Level meter</td><td>Custom <code>Painter::rect_filled</code> per bar; animate height from a smoothed amplitude (live) or a sine wave (processing). Call <code>ctx.request_repaint()</code> each frame.</td></tr>
+        <tr><td>Spinner</td><td><code>egui::Spinner</code> or a custom arc; 0.8s rotation via <code>ctx.input(|i| i.time)</code>.</td></tr>
+        <tr><td>Pulse</td><td>Drive opacity/scale from <code>sin(time)</code>; gate on <code>prefers-reduced-motion</code> equivalent (a setting).</td></tr>
+        <tr><td>Noise overlay</td><td>Upload a small tiled noise <code>TextureHandle</code>; paint at α≈0.03 over the surface.</td></tr>
+        <tr><td>Pill window</td><td>Separate <code>eframe</code> viewport: <code>with_decorations(false)</code>, <code>with_transparent(true)</code>, <code>with_always_on_top()</code>, <code>with_mouse_passthrough(true)</code> except over the cancel hit-rect. Position top-center below the notch (respect safe-area / <code>NSScreen.safeAreaInsets</code>).</td></tr>
+        <tr><td>Menu-bar icon &amp; menu</td><td><code>tray-icon</code> crate for the <code>NSStatusItem</code> template image (provide the mic as a template PNG/PDF set); <code>muda</code> for the native dropdown. These are <em>not</em> egui.</td></tr>
+        <tr><td>Windows</td><td>History / Correction / Setup are normal egui viewports; center on screen, solid <code>--bg-surface</code>, window shadow. No transparency/blur.</td></tr>
+      </tbody>
+    </table>
+    <div class="note cyan"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 8v5" stroke-linecap="round"/><path d="M12 16.2v.2" stroke-linecap="round"/></svg></span><span>Define one <code>Theme</code> struct holding every <code>Color32</code>, <code>Rounding</code>, <code>FontId</code>, and <code>Shadow</code> from this doc, and a couple of <code>Frame</code> presets (window, pill, menu-item). Build all surfaces from it so the tokens stay single-sourced.</span></div>
+  </section>
+
+  <!-- ===== WINDOWS / ASSETS ===== -->
+  <section id="windows">
+    <h2><span class="n">17</span>Window sizes &amp; assets</h2>
+    <div class="cols">
+      <div>
+        <h4>Sizes &amp; positioning</h4>
+        <table class="tbl"><tbody>
+          <tr><td>Indicator pill</td><td>min-width 232px · top-center, below notch</td></tr>
+          <tr><td>Result toast</td><td>auto · same anchor as pill</td></tr>
+          <tr><td>Tray menu</td><td>268px · under menu-bar icon (top-right)</td></tr>
+          <tr><td>History</td><td>620 × 560px · centered</td></tr>
+          <tr><td>Correction</td><td>460px wide · centered</td></tr>
+          <tr><td>Setup / Rebind</td><td>540px wide · centered</td></tr>
+        </tbody></table>
+      </div>
+      <div>
+        <h4>Assets</h4>
+        <ul>
+          <li><strong>Brand mark:</strong> 5-bar waveform (filled bars: 6/13/18/13/6 height units, 2.7 wide, 1.35 radius, 4.6 pitch). Used in tray header, Setup hero, wordmark lockups.</li>
+          <li><strong>Menu-bar template:</strong> outlined microphone (see §06) exported as a macOS template image set (1×/2×) so the OS handles light/dark tinting.</li>
+          <li><strong>Icons:</strong> 1.5px-stroke inline set, <code>currentColor</code>, square cap / miter join, 24px viewBox — matches the Command Center icon contract. Provide as SVG → egui shapes or a packed atlas.</li>
+          <li><strong>Sounds:</strong> existing <code>start.wav</code> / <code>stop.wav</code> / <code>ready.wav</code> cues carry over.</li>
+        </ul>
+      </div>
+    </div>
+    <p style="margin-top:18px;color:var(--text-tertiary);font-size:0.74rem;">Reference implementation: <code>Voice GUI.html</code> (interactive prototype). All measurements above are pulled from it; when in doubt, inspect the prototype.</p>
+  </section>
+
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,107 @@
+/* macOS desktop scene. Wallpaper + menu bar use blur/gradients because
+   they are simulated OS chrome — NOT egui-drawn app surfaces. */
+
+.desktop {
+  position: absolute; inset: 0; overflow: hidden;
+  background:
+    radial-gradient(120% 90% at 78% 8%, #1c2c4a 0%, rgba(28,44,74,0) 55%),
+    radial-gradient(90% 80% at 12% 96%, #14233f 0%, rgba(20,35,63,0) 50%),
+    linear-gradient(165deg, #0a1422 0%, #0c1626 45%, #0a0f1c 100%);
+  font-family: var(--font-mono);
+}
+/* soft aurora blobs in wallpaper */
+.desktop::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background:
+    radial-gradient(40% 30% at 70% 30%, rgba(0,229,255,0.07), transparent 70%),
+    radial-gradient(35% 28% at 25% 60%, rgba(120,90,255,0.06), transparent 70%);
+  filter: blur(8px);
+}
+
+/* ---------- menu bar ---------- */
+.menubar {
+  position: absolute; top: 0; left: 0; right: 0; height: 26px; z-index: 60;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 12px;
+  background: rgba(10,16,26,0.55);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+  font-size: 0.72rem; color: rgba(220,226,240,0.9);
+}
+.menubar .mb-left { display: flex; align-items: center; gap: 17px; }
+.menubar .mb-right { display: flex; align-items: center; gap: 14px; }
+.menubar .mb-app { font-weight: 700; }
+.menubar .mb-item { color: rgba(220,226,240,0.82); }
+.menubar .mb-logo { font-size: 0.84rem; }
+.menubar .mb-clock { font-variant-numeric: tabular-nums; }
+
+/* notch */
+.notch {
+  position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  width: 150px; height: 26px; background: #000; z-index: 70;
+  border-bottom-left-radius: 11px; border-bottom-right-radius: 11px;
+}
+
+/* tray icon in menu bar */
+.tray-icon {
+  position: relative; display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 18px; padding: 0;
+  background: transparent; border: none; -webkit-appearance: none; appearance: none;
+  border-radius: 4px; color: rgba(230,235,246,0.95);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.tray-icon:hover, .tray-icon.open { background: rgba(255,255,255,0.12); color: #fff; }
+.tray-icon.rec { color: var(--accent); filter: drop-shadow(0 0 3px var(--glow-text)); }
+.tray-icon.degraded { color: var(--amber); }
+.tray-icon.conflict { color: var(--red); }
+.tray-icon svg { flex: none; display: block; }
+.tray-icon .tray-badge {
+  position: absolute; top: -2px; right: -2px; width: 7px; height: 7px; border-radius: 50%;
+  border: 1.5px solid rgba(10,16,26,0.9);
+}
+.tray-icon .tray-badge.amber { background: var(--amber); }
+.tray-icon .tray-badge.red { background: var(--red); }
+
+/* ---------- background "focused app" (editor) ---------- */
+.editor {
+  position: absolute; left: 50%; top: 54%; transform: translate(-50%, -50%);
+  width: min(720px, 70vw); height: min(440px, 62vh);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 30px 80px -20px rgba(0,0,0,0.7);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.editor .ed-bar {
+  height: 38px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 13px;
+  border-bottom: 1px solid var(--border-dim); background: var(--bg-surface);
+}
+.editor .traffic { display: flex; gap: 7px; }
+.editor .traffic i { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+.editor .traffic .r { background: #ff5f57; } .editor .traffic .y { background: #febc2e; } .editor .traffic .g { background: #28c840; }
+.editor .ed-title { font-size: 0.72rem; color: var(--text-tertiary); margin-left: 6px; }
+.editor .ed-body { flex: 1; padding: 22px 26px; overflow: hidden; }
+.editor .ed-body p {
+  font-family: var(--font-body); font-size: 0.95rem; line-height: 1.7; color: var(--text-secondary);
+  margin: 0 0 14px; max-width: 60ch;
+}
+.editor .caret { display: inline-block; width: 2px; height: 1.05em; background: var(--accent); vertical-align: text-bottom; margin-left: 1px; animation: vx-caret 1.05s step-end infinite; }
+@keyframes vx-caret { 50% { opacity: 0; } }
+.editor .ins { color: var(--text-primary); background: rgba(0,229,255,0.08); border-radius: 3px; padding: 0 2px; animation: vx-fade 0.4s ease; }
+
+/* indicator anchor — top center, below notch */
+.indicator-anchor {
+  position: absolute; top: 34px; left: 50%; transform: translateX(-50%); z-index: 80;
+  animation: vx-fade-up 0.18s ease both;
+}
+
+/* clipboard toast */
+.cliptoast {
+  position: absolute; top: 34px; left: 50%; transform: translateX(-50%); z-index: 80;
+  display: inline-flex; align-items: center; gap: 8px;
+  background: var(--bg-surface); border: 1px solid rgba(0,230,118,0.35);
+  border-radius: 9999px; padding: 8px 15px; box-shadow: var(--shadow-pill);
+  font-size: 0.75rem; color: var(--green);
+  animation: vx-fade-up 0.2s ease both;
+}

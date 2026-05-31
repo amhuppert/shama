@@ -1,0 +1,65 @@
+[package]
+name = "shama"
+version = "0.1.0"
+edition = "2021"
+description = "Shama — voice transcription GUI (OpenAI transcribe + Claude CLI cleanup)"
+default-run = "shama"
+
+[[bin]]
+name = "shama"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[dependencies]
+anyhow = "1.0.102"
+arboard = "3.6.1"
+async-trait = "0.1.89"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "multipart", "tokio"] }
+cpal = "0.17.3"
+dirs = "6.0.0"
+eframe = { version = "0.34.3", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui = "0.34.3"
+global-hotkey = "0.8.0"
+hound = "3.5.1"
+image = "0.25.10"
+keyring = "4.0.1"
+keyring-core = "1.0.0"
+libc = "0.2.186"
+muda = "0.19.2"
+notify-rust = "4.17.0"
+rand = "0.10.1"
+rubato = "3.0.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+tempfile = "3.27.0"
+thiserror = "2.0.18"
+tokio = { version = "1.52.3", features = ["full"] }
+tokio-rusqlite = "0.7.0"
+tokio-util = "0.7.18"
+toml = "1.1.2"
+tower = "0.5.3"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = "0.3.23"
+tray-icon = "0.24.0"
+uuid = { version = "1.23.2", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+objc2 = "0.6.4"
+objc2-app-kit = "0.3.2"
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioServices"] }
+objc2-core-foundation = "0.3.2"
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSThread", "NSGeometry"] }
+
+[dev-dependencies]
+rustfft = "6.4.1"
+approx = "0.5.1"
+tokio = { version = "1", features = ["full", "test-util"] }

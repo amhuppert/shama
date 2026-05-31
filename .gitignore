@@ -1,0 +1,10 @@
+target/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+
+# orchestration scaffolding (not part of the app)
+.shama-*.js
+# redundant with the extracted shama-handoff/ directory
+Shama-handoff.zip

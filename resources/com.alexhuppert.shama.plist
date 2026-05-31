@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Shama LaunchAgent template (FR-G1.2 / § 5.8).
+
+  Installed to ~/Library/LaunchAgents/com.alexhuppert.shama.plist by the Setup
+  flow (platform::macos::launch_agent::MacosLaunchAgentBackend::install), which
+  renders the same XML at runtime with the resolved executable path substituted
+  for __PROGRAM__ (see render_plist). This checked-in file is the human-readable
+  reference + packaging template; the installer is the source of truth.
+
+  Policy (locked):
+    - Label                : com.alexhuppert.shama  (locked at Phase 2 exit gate,
+                             FR-G1.2; treated as an externally-observable name).
+    - RunAtLoad            : true  — start at login.
+    - KeepAlive.Crashed    : true  — relaunch after a crash / fatal exit (§ 5.8
+                             actor-panic policy: process::exit(70)).
+    - KeepAlive.SuccessfulExit : false — a clean Quit (exit 0) stays DOWN; we do
+                             NOT relaunch a user-requested shutdown (FR-G1.4).
+    - ProcessType          : Interactive — UI-facing agent (tray + viewports).
+
+  Dev loop: to hand the single-instance socket (FR-G1.5) to a `cargo run` build,
+  unload the resident LaunchAgent first:
+
+      launchctl unload ~/Library/LaunchAgents/com.alexhuppert.shama.plist
+
+  (The running binary prints this exact command when a second launch detects the
+  LaunchAgent already owns the socket — see bootstrap::already_running_dev_message.)
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.alexhuppert.shama</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__PROGRAM__</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>Crashed</key>
+		<true/>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

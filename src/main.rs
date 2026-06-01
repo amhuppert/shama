@@ -938,6 +938,10 @@ struct ShamaApp {
     ui_intent_rx: mpsc::UnboundedReceiver<UiIntent>,
     /// Async-loaded data shared with the background store-query tasks.
     shared: Arc<SharedUiData>,
+    /// Root egui context handle, so background store-query tasks (history reload /
+    /// session-detail load) can `request_repaint()` when they finish and the
+    /// freshly-loaded rows appear without waiting for the next user interaction.
+    egui_ctx: egui::Context,
     /// Cached last session id the correction window loaded, so a re-open or a
     /// committed revision reloads the target.
     correction_loaded_for: Option<i64>,
@@ -1024,6 +1028,7 @@ impl ShamaApp {
             ui_intent_tx,
             ui_intent_rx,
             shared: Arc::new(SharedUiData::default()),
+            egui_ctx: cc.egui_ctx.clone(),
             correction_loaded_for: None,
             hotkey_conflicts,
             hotkey_bindings,
@@ -1180,6 +1185,7 @@ impl ShamaApp {
         let store = self.services.store.clone();
         let projects = self.services.projects.clone();
         let shared = self.shared.clone();
+        let ctx = self.egui_ctx.clone();
         // History list cap: a generous page; the list is virtualized (handoff §10).
         const LIMIT: i64 = 500;
         tokio::spawn(async move {
@@ -1193,6 +1199,9 @@ impl ShamaApp {
                     if let Ok(mut guard) = shared.history_rows.lock() {
                         *guard = vms;
                     }
+                    // Wake the UI so the reloaded rows render without waiting for
+                    // the next interaction (delete/clear/refresh).
+                    ctx.request_repaint();
                 }
                 Err(e) => tracing::warn!(error = %e, "history load failed"),
             }
@@ -1204,6 +1213,7 @@ impl ShamaApp {
     fn spawn_session_detail_load(&self, session_id: i64) {
         let store = self.services.store.clone();
         let shared = self.shared.clone();
+        let ctx = self.egui_ctx.clone();
         tokio::spawn(async move {
             if let Ok(Some(detail)) = store.session_detail(session_id).await {
                 let chain = ui::viewmodel::revision_chain(&detail);
@@ -1212,6 +1222,8 @@ impl ShamaApp {
                         row.revisions = chain;
                     }
                 }
+                // Wake the UI so the loaded revision chain renders immediately.
+                ctx.request_repaint();
             }
         });
     }
@@ -1366,6 +1378,10 @@ impl ShamaApp {
         let store = self.services.store.clone();
         let clipboard = PLATFORM_FOR_UI.get().map(|p| p.clipboard.clone());
         let intents = self.ui_intent_tx.clone();
+        // Root context, so a delete/clear background task can wake `logic()` to
+        // drain the `ReloadHistory` intent after the write commits (the egui loop
+        // may be idle by the time the async write finishes).
+        let repaint_ctx = self.egui_ctx.clone();
 
         ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
             let rows = shared.history_rows.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1414,18 +1430,27 @@ impl ShamaApp {
                     }
                 }
                 Some(ui::history::HistoryAction::Delete(id)) => {
+                    // Reload only AFTER the delete commits — sending the intent
+                    // synchronously would race the spawned delete and re-query the
+                    // pre-delete rows (stale UI until reopen).
                     let store = store.clone();
+                    let intents = intents.clone();
+                    let rc = repaint_ctx.clone();
                     tokio::spawn(async move {
                         let _ = store.delete_session(id).await;
+                        let _ = intents.send(UiIntent::ReloadHistory);
+                        rc.request_repaint(); // wake logic() to drain the reload
                     });
-                    let _ = intents.send(UiIntent::ReloadHistory);
                 }
                 Some(ui::history::HistoryAction::Clear) => {
                     let store = store.clone();
+                    let intents = intents.clone();
+                    let rc = repaint_ctx.clone();
                     tokio::spawn(async move {
                         let _ = store.clear_history().await;
+                        let _ = intents.send(UiIntent::ReloadHistory);
+                        rc.request_repaint(); // wake logic() to drain the reload
                     });
-                    let _ = intents.send(UiIntent::ReloadHistory);
                 }
                 Some(ui::history::HistoryAction::Close) => {
                     let _ = intents.send(UiIntent::CloseHistory);

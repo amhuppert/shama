@@ -803,6 +803,12 @@ fn spawn_registry_poll(
 /// Run the eframe event loop. The Tokio runtime is moved in so it lives as long
 /// as the UI; the single-instance `guard` is held to keep the socket bound and
 /// unlink it on drop (FR-G1.4/FR-G1.5).
+/// Title set on the indicator's deferred viewport. macOS specialization
+/// (FR-G3.3) locates the live `NSWindow` by matching this exact title in
+/// `NSApp.windows` — a deterministic, app-controlled key (not size/order
+/// guessing), since eframe 0.34 doesn't surface a deferred viewport's handle.
+const INDICATOR_WINDOW_TITLE: &str = "Shama Indicator";
+
 fn run_eframe(
     runtime: tokio::runtime::Runtime,
     services: Services,
@@ -955,6 +961,10 @@ struct ShamaApp {
     /// Tracks whether the root (Setup) window is currently OS-visible, so we only
     /// send a `Visible` viewport command on an actual show/hide edge.
     root_visible: bool,
+    /// Latches once the indicator `NSWindow` has been specialized into a status
+    /// panel for the current show (FR-G3.3). Reset when the pill hides so the
+    /// freshly-recreated window is re-specialized on the next show.
+    indicator_specialized: bool,
 }
 
 /// The live macOS tray handles (non-`Send`; only ever touched on the main
@@ -1024,6 +1034,7 @@ impl ShamaApp {
             // The root window starts visible iff the first-run Setup gate is up
             // (mirrors the `with_visible(..)` in `run_eframe`).
             root_visible: setup_open,
+            indicator_specialized: false,
         }
     }
 
@@ -1039,7 +1050,7 @@ impl ShamaApp {
         }
     }
 
-    fn handle_main_thread_command(&mut self, cmd: MainThreadCommand, ctx: &egui::Context) {
+    fn handle_main_thread_command(&mut self, cmd: MainThreadCommand, _ctx: &egui::Context) {
         match cmd {
             MainThreadCommand::PrepareIndicator { cfg, reply } => {
                 tracing::debug!(title = %cfg.title, "prepare indicator viewport");
@@ -1053,8 +1064,9 @@ impl ShamaApp {
             }
             MainThreadCommand::ShowIndicator { handle, reply } => {
                 self.indicator_handle = Some(handle);
-                // FR-G3.3 (macOS): specialize the indicator NSWindow on show.
-                self.specialize_indicator_window(ctx);
+                // NSWindow specialization (FR-G3.3) is driven from `logic` once the
+                // deferred indicator window actually exists (it isn't created until
+                // a frame after `render_indicator` shows it), not here on show.
                 let _ = reply.send(Ok(()));
             }
             MainThreadCommand::UpdateIndicator { reply, .. } => {
@@ -1246,7 +1258,7 @@ impl ShamaApp {
         };
         let viewport_id = egui::ViewportId::from_hash_of("shama-indicator");
         let builder = egui::ViewportBuilder::default()
-            .with_title("Shama Indicator")
+            .with_title(INDICATOR_WINDOW_TITLE)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -1274,26 +1286,54 @@ impl ShamaApp {
         });
     }
 
-    /// FR-G3.3 (macOS) NSPanel specialization, best-effort. eframe 0.34 does not
-    /// expose the live child-viewport `NSWindow` pointer to app code (no
-    /// `raw_window_handle` for deferred viewports, no per-viewport AppKit hook),
-    /// so the status-bar level / non-activating / all-Spaces collectionBehavior /
-    /// `setIgnoresMouseEvents:` flips cannot be applied here. The cross-platform
-    /// `ViewportBuilder` flags (`with_always_on_top` + `with_decorations(false)` +
-    /// `with_transparent(true)` + `with_mouse_passthrough(true)`) are the
-    /// documented fallback and are set in [`Self::render_indicator`].
+    /// FR-G3.3 (macOS) status-panel specialization, best-effort and idempotent.
     ///
-    /// TODO(FR-G3.3): once eframe exposes the deferred viewport's `NSWindow`
-    /// (e.g. a `ViewportInfo`/`raw_window_handle` for non-root viewports, or a
-    /// main-thread `on_viewport_created` callback), apply on this main-thread
-    /// path: `setLevel:` = `NSStatusWindowLevel`, `styleMask |=
-    /// NSWindowStyleMaskNonactivatingPanel`, `collectionBehavior |=
-    /// CanJoinAllSpaces|Stationary`, `setIgnoresMouseEvents:YES`, and
-    /// `setFrameTopLeftPoint:` from `overlay::compute_anchor(NSScreen.frame,
-    /// safeAreaInsets.top, NSStatusBar.thickness, pill, gap)` on show + on
-    /// `NSApplicationDidChangeScreenParametersNotification`.
-    fn specialize_indicator_window(&self, _ctx: &egui::Context) {
-        // Intentionally a no-op until the NSWindow ptr is reachable (see doc).
+    /// eframe 0.34 doesn't surface a *deferred* viewport's `NSWindow` to app code,
+    /// so instead of a handle we locate the indicator window by its unique title
+    /// ([`INDICATOR_WINDOW_TITLE`]) in `NSApp.windows` — a deterministic key we
+    /// set ourselves — and apply the AppKit traits the `ViewportBuilder` flags
+    /// can't: **status-bar window level** (floats over fullscreen apps) and
+    /// **`CanJoinAllSpaces` collection behavior** (visible on every Space). We
+    /// also (re)assert click-through. Click-through means the Cancel control is
+    /// not clickable; cancel is via Esc / the record hotkey, matching the
+    /// pre-existing `with_mouse_passthrough` behavior.
+    ///
+    /// Returns `true` once the window was found and specialized; the caller
+    /// (`logic`) latches that so it stops re-scanning until the pill next hides.
+    /// Must run on the main thread. True non-activating behavior is an `NSPanel`
+    /// *class* trait (winit makes an `NSWindow`); it is approximated by the app's
+    /// `Accessory` activation policy. `setFrameTopLeftPoint:` notch anchoring
+    /// (`overlay::compute_anchor`) is a follow-up.
+    #[cfg(target_os = "macos")]
+    fn specialize_indicator_window(&self) -> bool {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSStatusWindowLevel, NSWindowCollectionBehavior};
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false; // not on the main thread (shouldn't happen from `logic`)
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        for w in app.windows().iter() {
+            if w.title().to_string() == INDICATOR_WINDOW_TITLE {
+                w.setLevel(NSStatusWindowLevel);
+                w.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::Stationary
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary,
+                );
+                w.setIgnoresMouseEvents(true);
+                tracing::debug!(
+                    "specialized indicator NSWindow: status level + all-Spaces + click-through"
+                );
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn specialize_indicator_window(&self) -> bool {
+        false
     }
 
     // -----------------------------------------------------------------------
@@ -1724,6 +1764,21 @@ impl eframe::App for ShamaApp {
 
         // Deferred viewports (the root `ui` paints the Setup/idle surface).
         self.render_indicator(ctx);
+        // FR-G3.3 (macOS): raise the indicator window to status-bar level +
+        // all-Spaces once it exists. The deferred window is created a frame after
+        // `render_indicator` first shows it, so retry each frame until found, then
+        // latch; reset when the pill hides (the window is torn down + recreated).
+        let pill_active = {
+            let st = self.services.state_rx.borrow();
+            ui::indicator::PillModel::from_state(&st).is_some()
+        };
+        if pill_active {
+            if !self.indicator_specialized && self.specialize_indicator_window() {
+                self.indicator_specialized = true;
+            }
+        } else {
+            self.indicator_specialized = false;
+        }
         self.render_toast(ctx);
         self.render_history(ctx);
         self.render_correction(ctx);

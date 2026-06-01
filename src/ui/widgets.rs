@@ -530,7 +530,10 @@ pub fn ghost_icon_button(ui: &mut Ui, glyph: super::icons::Glyph) -> Response {
 /// Draw a horizontal strip of keycaps for an accelerator string (e.g. `"⌃⌥R"`),
 /// splitting via [`split_keycaps`] with a 4–6px gap.
 pub fn keycap_strip(ui: &mut Ui, combo: &str, size: KeycapSize, captured: bool) {
-    ui.horizontal(|ui| {
+    // Force left-to-right: `ui.horizontal` inherits a right-to-left parent's
+    // direction (e.g. the rebind row / correction hint), which would reverse the
+    // caps to "Space ⌥ ⌃". Keycaps must always read modifiers-first, key-last.
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         for cap in split_keycaps(combo) {
             keycap(ui, &cap, size, captured);

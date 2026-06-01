@@ -150,6 +150,19 @@ struct CorrectionContext {
     attempt_started_at: Option<i64>,
 }
 
+/// How often the run loop drains the audio capture ring while a session is
+/// armed (spec § 5.7). The ring holds ~5 s, so any interval well under that
+/// leaves ample headroom for consumer stalls; 100 ms gives ~50× margin.
+const AUDIO_DRAIN_INTERVAL_MS: u64 = 100;
+
+/// What the run-loop `select!` resolved to this iteration. Resolving the select
+/// to a value first (then matching) keeps the `self` borrows from the two
+/// branches' futures from overlapping the mutable borrow taken by the handlers.
+enum RunEvent {
+    Cmd(Option<Command>),
+    Tick,
+}
+
 /// The single source of truth for app phase + the pipeline owner (spec § 5).
 pub struct StateActor {
     state: AppState,
@@ -171,6 +184,15 @@ pub struct StateActor {
     /// Audio captured for the in-flight job (drained+normalized at stop, or
     /// injected by tests via [`StateActor::supply_audio`]).
     captured: Option<CapturedAudio>,
+    /// Interleaved `f32` samples accumulated from the capture ring by the
+    /// periodic drain tick while a session is armed (spec § 5.7). The ring holds
+    /// only ~5 s, so it must be emptied continuously — not just at stop — or
+    /// recordings longer than the ring overflow. Reset at arm; consumed at stop.
+    recording_samples: Vec<f32>,
+    /// Monotonic start of the active recording / dictation sub-recording, used to
+    /// advance the indicator's `elapsed_ms` on the periodic tick (FR-G3.2, ≥5 Hz).
+    /// `Some` only while `Phase::Recording` / `CorrectingRecordingInstr`.
+    recording_started: Option<std::time::Instant>,
     /// Correction context while a `Correcting::*` phase is active.
     correction: Option<CorrectionContext>,
     /// Audio captured for an in-flight dictated-instruction sub-recording.
@@ -214,6 +236,8 @@ impl StateActor {
             job: None,
             recording_session: None,
             captured: None,
+            recording_samples: Vec::new(),
+            recording_started: None,
             correction: None,
             correction_audio: None,
             correction_cancel: None,
@@ -309,13 +333,47 @@ impl StateActor {
     pub async fn run(mut self) {
         // Publish the initial state so late UI subscribers see it.
         self.publish();
-        while let Some(cmd) = self.cmd_rx.recv().await {
-            if self.handle(cmd).await {
-                break; // QuitConfirmed
+        // Drive commands and — while a capture stream is armed — a periodic drain
+        // of the audio ring into `recording_samples` (spec § 5.7: the ~5 s ring
+        // must be emptied continuously, not only at stop). The drain branch is
+        // disabled (zero overhead) whenever no session is armed.
+        let mut drain = tokio::time::interval(std::time::Duration::from_millis(
+            AUDIO_DRAIN_INTERVAL_MS,
+        ));
+        drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let event = tokio::select! {
+                maybe = self.cmd_rx.recv() => RunEvent::Cmd(maybe),
+                _ = drain.tick(), if self.recording_started.is_some() => RunEvent::Tick,
+            };
+            match event {
+                RunEvent::Cmd(Some(cmd)) => {
+                    if self.handle(cmd).await {
+                        break; // QuitConfirmed
+                    }
+                }
+                RunEvent::Cmd(None) => break, // all senders dropped
+                RunEvent::Tick => self.recording_tick(),
             }
         }
         // Channel closed (all senders dropped) or quit: best-effort shutdown.
         self.shutdown().await;
+    }
+
+    /// Periodic recording tick (fires every [`AUDIO_DRAIN_INTERVAL_MS`] while a
+    /// recording/dictation sub-recording is active). Two jobs: (1) drain the
+    /// capture ring into `recording_samples` so the ~5 s ring never overflows
+    /// (spec § 5.7), and (2) advance the indicator's `elapsed_ms` from the
+    /// monotonic start and republish so the pill timer counts up (FR-G3.2). The
+    /// 100 ms cadence is 10 Hz, above the ≥5 Hz indicator requirement.
+    fn recording_tick(&mut self) {
+        if let Some(session) = self.recording_session.as_ref() {
+            session.consumer.drain_into(&mut self.recording_samples);
+        }
+        if let Some(started) = self.recording_started {
+            self.state.elapsed_ms = started.elapsed().as_millis() as u64;
+            self.publish();
+        }
     }
 
     /// Dispatch one command. Returns `true` when the actor should stop (quit).
@@ -368,6 +426,8 @@ impl StateActor {
         self.job = Some(job);
         self.captured = None;
         self.recording_session = None;
+        self.recording_samples.clear();
+        self.recording_started = Some(std::time::Instant::now());
         self.set_phase(Phase::Recording);
 
         // Arm the live capture stream (spec § 5.7). Tests leave `audio_capture`
@@ -418,6 +478,9 @@ impl StateActor {
         self.backends
             .feedback
             .play(FeedbackSoundEvent::RecordingStopped, job.config_snapshot.beep_enabled);
+        // Freeze the indicator timer at the final recording length (no longer
+        // advanced once we leave `Recording`; `set_phase` clears it at `Idle`).
+        self.recording_started = None;
 
         // Live capture (spec § 5.7): stop the stream, drain the ring, normalize +
         // encode to a WAV, and stash it as `captured`. On any failure, notify +
@@ -426,8 +489,10 @@ impl StateActor {
         // instead of sending an empty WAV to OpenAI. Tests leave `recording_session`
         // None and inject via `supply_audio`, so the existing traces are unchanged.
         if let Some(mut session) = self.recording_session.take() {
+            let samples = std::mem::take(&mut self.recording_samples);
             match Self::drain_and_encode(
                 &mut session,
+                samples,
                 self.config.settings.recording.in_memory_threshold_bytes,
             ) {
                 Ok(captured) => self.captured = Some(captured),
@@ -471,12 +536,13 @@ impl StateActor {
     /// to Idle, spec § 5.7 overflow policy).
     fn drain_and_encode(
         session: &mut CaptureSession,
+        mut samples: Vec<f32>,
         in_memory_threshold_bytes: usize,
     ) -> Result<CapturedAudio> {
-        // Stop delivering, then drain everything the producer committed. The
-        // loop guards against a final block landing between drains.
+        // Stop delivering, then drain whatever the producer committed since the
+        // last periodic drain tick (`samples` already holds the bulk of a long
+        // recording). The loop guards against a final block landing between drains.
         session.stop()?;
-        let mut samples: Vec<f32> = Vec::new();
         loop {
             let n = session.consumer.drain_into(&mut samples);
             if n == 0 {
@@ -716,6 +782,8 @@ impl StateActor {
     /// encoding (cancel/quit/error). A best-effort `stop()` error is ignored —
     /// dropping the session releases the device regardless.
     fn discard_recording_session(&mut self) {
+        self.recording_samples.clear();
+        self.recording_started = None;
         if let Some(mut session) = self.recording_session.take() {
             let _ = session.stop();
             // `session` drops here, releasing the cpal stream.
@@ -923,6 +991,29 @@ impl StateActor {
             self.notify_ignored();
             return;
         }
+        // Arm the mic for the dictated-instruction sub-recording (spec § 5.7 /
+        // FR-G7.5); the run loop's drain tick empties the ring while we record.
+        // Tests leave `audio_capture` None and inject via `supply_*`, so they skip
+        // this and `recording_session` stays None. On open/arm failure we surface
+        // the notice and stay in `AwaitingInstructions` (window open, retryable).
+        if let Some(cap) = self.backends.audio_capture.clone() {
+            let mut session = match cap.open() {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(error = %e, "dictation capture open failed");
+                    self.error(ErrorLevel::Error, "microphone unavailable");
+                    return;
+                }
+            };
+            if let Err(e) = session.arm() {
+                tracing::warn!(error = %e, "dictation capture arm failed");
+                self.error(ErrorLevel::Error, "microphone unavailable");
+                return;
+            }
+            self.recording_samples.clear();
+            self.recording_session = Some(session);
+            self.recording_started = Some(std::time::Instant::now());
+        }
         // The dictated-instruction recording starts the attempt (§ 5.3 lifecycle).
         if let Some(c) = &mut self.correction {
             c.attempt_started_at = Some(Self::now_ms());
@@ -957,12 +1048,35 @@ impl StateActor {
         self.backends
             .feedback
             .play(FeedbackSoundEvent::RecordingStopped, beep);
+        self.recording_started = None; // freeze the indicator timer
 
-        let audio = self.correction_audio.take().unwrap_or_else(|| CapturedAudio {
-            wav: Vec::new(),
-            duration_ms: 0,
-            diagnostics: Vec::new(),
-        });
+        // In production a session was armed in `on_start_dictate`: stop + drain +
+        // encode it (the run loop already drained most of it into
+        // `recording_samples`). On capture failure (e.g. overflow) surface the
+        // notice and stay in `AwaitingInstructions`. Tests inject `correction_audio`
+        // and leave `recording_session` None, so they take the else branch.
+        let audio = if let Some(mut session) = self.recording_session.take() {
+            let samples = std::mem::take(&mut self.recording_samples);
+            match Self::drain_and_encode(
+                &mut session,
+                samples,
+                self.config.settings.recording.in_memory_threshold_bytes,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %e, "dictation capture failed");
+                    self.error(ErrorLevel::Error, format!("audio capture failed: {e}"));
+                    self.set_phase(Phase::CorrectingAwaitingInstructions);
+                    return;
+                }
+            }
+        } else {
+            self.correction_audio.take().unwrap_or_else(|| CapturedAudio {
+                wav: Vec::new(),
+                duration_ms: 0,
+                diagnostics: Vec::new(),
+            })
+        };
 
         let cancel = CancellationToken::new();
         self.correction_cancel = Some(cancel.clone());
@@ -1749,6 +1863,37 @@ mod tests {
         fn sounds(&self) -> Vec<FeedbackSoundEvent> {
             self.sound.events.lock().unwrap().clone()
         }
+    }
+
+    // =====================================================================
+    // Indicator timer (FR-G3.2): the periodic tick advances `elapsed_ms`
+    // =====================================================================
+
+    #[tokio::test]
+    async fn recording_tick_advances_elapsed_ms_from_start() {
+        let mut h = HarnessBuilder::new().build().await;
+        // Simulate a recording that began 1500 ms ago (the run loop sets
+        // `recording_started` at `Recording` entry; the tick fires every 100 ms).
+        h.actor.recording_started =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1500));
+        assert_eq!(h.state().elapsed_ms, 0, "elapsed starts at zero");
+
+        h.actor.recording_tick();
+
+        assert!(
+            h.state().elapsed_ms >= 1500,
+            "tick must advance elapsed_ms from the monotonic start (got {})",
+            h.state().elapsed_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn recording_tick_is_noop_when_not_recording() {
+        let mut h = HarnessBuilder::new().build().await;
+        // No active recording → `recording_started` is None → elapsed unchanged.
+        assert!(h.actor.recording_started.is_none());
+        h.actor.recording_tick();
+        assert_eq!(h.state().elapsed_ms, 0);
     }
 
     // =====================================================================

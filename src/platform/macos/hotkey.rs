@@ -33,6 +33,17 @@ use block2::RcBlock;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
 use tokio::sync::broadcast;
 
+// CoreGraphics TCC (Input Monitoring / `kTCCServiceListenEvent`) gates whether a
+// global key-down monitor's handler is ever invoked (macOS 10.15+). Preflight
+// checks the current grant without prompting; Request prompts the user once and
+// registers the app in System Settings → Privacy & Security → Input Monitoring.
+// Declared directly (these C entry points are stable and not in the objc2 crates).
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+}
+
 use crate::domain::ids::HotkeyId;
 use crate::error::{AppError, Result};
 use crate::platform::{Accelerator, HotkeyBackend, HotkeyEvent};
@@ -166,6 +177,27 @@ impl HotkeyBackend for MacosHotkeyBackend {
         if self.installed.swap(true, Ordering::SeqCst) {
             return; // already installed
         }
+
+        // Input Monitoring (TCC ListenEvent) gates delivery: without it the
+        // global monitor's handler is never invoked. Preflight + (if needed)
+        // prompt so the app is registered in System Settings and the user is
+        // asked. A freshly-granted ListenEvent permission only takes effect on
+        // the next launch, so we log a clear relaunch hint (FR-G2.8).
+        // SAFETY: stable CoreGraphics C entry points, no arguments.
+        let granted = unsafe { CGPreflightListenEventAccess() };
+        tracing::info!(
+            input_monitoring_granted = granted,
+            "Input Monitoring (TCC ListenEvent) preflight"
+        );
+        if !granted {
+            // SAFETY: as above; shows the system prompt at most once per app.
+            let after_prompt = unsafe { CGRequestListenEventAccess() };
+            tracing::warn!(
+                granted = after_prompt,
+                "global hotkeys need Input Monitoring — enable Shama (or the launching terminal) in System Settings → Privacy & Security → Input Monitoring, then relaunch"
+            );
+        }
+
         let chords = Arc::clone(&self.chords);
         let tx = self.tx.clone();
         let block = RcBlock::new(move |event: NonNull<NSEvent>| {

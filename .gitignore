@@ -8,3 +8,6 @@ target/
 .shama-*.js
 # redundant with the extracted shama-handoff/ directory
 Shama-handoff.zip
+
+# scratch orchestration scripts (not project source)
+.shama-*.js

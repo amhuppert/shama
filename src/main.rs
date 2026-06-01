@@ -1263,10 +1263,11 @@ impl ShamaApp {
             .with_transparent(true)
             .with_always_on_top()
             .with_resizable(false)
-            // Mouse-passthrough except the Cancel hit-target (FR-G3.3); egui's
-            // builder flag covers the cross-platform fallback, the macOS NSPanel
-            // path tightens it on show.
-            .with_mouse_passthrough(true)
+            // The pill is interactive so its Cancel control is clickable (the
+            // user reported it dead under full passthrough). It is small and
+            // top-center, so capturing clicks over its footprint is an acceptable
+            // v1 trade-off; true click-through-EXCEPT-the-Cancel-rect needs
+            // per-region NSPanel hit-testing (deferred, FR-G3.6).
             .with_inner_size([ui::indicator::MIN_WIDTH + 28.0, 96.0]);
 
         let command_tx = self.services.command_tx.clone();
@@ -1293,10 +1294,9 @@ impl ShamaApp {
     /// ([`INDICATOR_WINDOW_TITLE`]) in `NSApp.windows` — a deterministic key we
     /// set ourselves — and apply the AppKit traits the `ViewportBuilder` flags
     /// can't: **status-bar window level** (floats over fullscreen apps) and
-    /// **`CanJoinAllSpaces` collection behavior** (visible on every Space). We
-    /// also (re)assert click-through. Click-through means the Cancel control is
-    /// not clickable; cancel is via Esc / the record hotkey, matching the
-    /// pre-existing `with_mouse_passthrough` behavior.
+    /// **`CanJoinAllSpaces` collection behavior** (visible on every Space). The
+    /// pill stays interactive (not click-through) so its Cancel control works
+    /// (FR-G3.6); per-region click-through is deferred (see `render_indicator`).
     ///
     /// Returns `true` once the window was found and specialized; the caller
     /// (`logic`) latches that so it stops re-scanning until the pill next hides.
@@ -1321,9 +1321,10 @@ impl ShamaApp {
                         | NSWindowCollectionBehavior::Stationary
                         | NSWindowCollectionBehavior::FullScreenAuxiliary,
                 );
-                w.setIgnoresMouseEvents(true);
+                // NB: we intentionally do NOT setIgnoresMouseEvents(true) — the
+                // pill must receive clicks so its Cancel control works (FR-G3.6).
                 tracing::debug!(
-                    "specialized indicator NSWindow: status level + all-Spaces + click-through"
+                    "specialized indicator NSWindow: status level + all-Spaces"
                 );
                 return true;
             }

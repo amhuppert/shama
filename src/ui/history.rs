@@ -380,6 +380,20 @@ fn history_row(ui: &mut Ui, row: &HistoryRowVm, expanded: bool) -> Option<Histor
     // --border-subtle }`) renders under the text rather than over it.
     let bg_idx = ui.painter().add(egui::Shape::Noop);
 
+    // Whole-row click-to-toggle, WITHOUT stealing clicks from the inner copy /
+    // delete / caret buttons. egui resolves a click to the *last-registered*
+    // (topmost) hovered widget, so we register the row's background interaction
+    // FIRST — using last frame's rect from temp memory — and the content's
+    // buttons (registered next, inside `frame.show`) take precedence. The row
+    // then only catches clicks that miss every button (windows.css
+    // `.hist-row { cursor: pointer }` + history.jsx whole-row onClick, with the
+    // inner buttons stop-propagating). First frame: no stored rect → caret still
+    // toggles; the rect is captured below for subsequent frames.
+    let row_id = ui.make_persistent_id(("hist-row", row.session_id));
+    let prev_rect: Option<egui::Rect> = ui.data(|d| d.get_temp(row_id));
+    let row_resp =
+        prev_rect.map(|r| ui.interact(r, row_id, egui::Sense::click()));
+
     let frame = egui::Frame::new()
         // Expanded rows carry the explicit base fill + default border; collapsed
         // rows are transparent until hovered (filled via the reserved slot below).
@@ -432,36 +446,31 @@ fn history_row(ui: &mut Ui, row: &HistoryRowVm, expanded: bool) -> Option<Histor
         }
     });
 
-    // Whole-row click + hover (windows.css `.hist-row { cursor: pointer }`,
-    // history.jsx onClick on the whole row). Sense the row frame's rect for a
-    // click; the inner caret/copy buttons consume their own clicks and set
-    // `action` first, so we only toggle when no inner button fired (stop
-    // propagation), and we show the pointer cursor over the row.
+    // Capture this frame's rect for next frame's background interaction (above).
     let row_rect = inner.response.rect;
-    let row_resp = ui
-        .interact(
-            row_rect,
-            ui.make_persistent_id(("hist-row", row.session_id)),
-            egui::Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if row_resp.hovered() && !expanded {
-        // Paint the subtle hover background + border behind the content.
-        ui.painter().set(
-            bg_idx,
-            egui::Shape::Rect(
-                egui::epaint::RectShape::new(
+    ui.data_mut(|d| d.insert_temp(row_id, row_rect));
+
+    // Resolve the background interaction registered before the content. A click
+    // that landed on a button went to the button (topmost) and set `action`
+    // there; the row only fires for clicks that missed every button.
+    if let Some(row_resp) = row_resp {
+        let row_resp = row_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if row_resp.hovered() && !expanded {
+            // Paint the subtle hover background + border behind the content.
+            ui.painter().set(
+                bg_idx,
+                egui::Shape::Rect(egui::epaint::RectShape::new(
                     row_rect,
                     egui::CornerRadius::same(super::theme::radius::MD),
                     super::theme::bg::BASE,
                     egui::Stroke::new(1.0, super::theme::border::SUBTLE),
                     egui::StrokeKind::Inside,
-                ),
-            ),
-        );
-    }
-    if row_resp.clicked() && action.is_none() {
-        action = Some(HistoryAction::ToggleExpand(row.session_id));
+                )),
+            );
+        }
+        if row_resp.clicked() && action.is_none() {
+            action = Some(HistoryAction::ToggleExpand(row.session_id));
+        }
     }
     action
 }

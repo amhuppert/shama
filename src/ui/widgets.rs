@@ -448,8 +448,19 @@ pub fn keycap(ui: &mut Ui, glyph: &str, size: KeycapSize, captured: bool) -> Res
         KeycapSize::Large => (30.0, 30.0, font::KEYCAP, 9.0),
     };
     let fg = if captured { accent::CYAN } else { text::PRIMARY };
-    let galley = ui.painter().layout_no_wrap(glyph.to_string(), mono(px), fg);
-    let w = (galley.size().x + pad_x * 2.0).max(min_w);
+    // macOS modifier symbols (⌃⌥⌘⇧) aren't in egui's built-in fonts (they'd
+    // render as tofu □), so paint them as vector icons; other labels (letters,
+    // "Space", digits) are plain text.
+    let icon = modifier_glyph(glyph);
+    let galley = if icon.is_none() {
+        Some(ui.painter().layout_no_wrap(glyph.to_string(), mono(px), fg))
+    } else {
+        None
+    };
+    let w = match &galley {
+        Some(g) => (g.size().x + pad_x * 2.0).max(min_w),
+        None => min_w,
+    };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let painter = ui.painter();
     let cr = CornerRadius::same(6);
@@ -466,8 +477,54 @@ pub fn keycap(ui: &mut Ui, glyph: &str, size: KeycapSize, captured: bool) -> Res
         rect.right_bottom(),
     );
     painter.rect_filled(bottom, CornerRadius::same(2), border_c);
-    painter.galley(rect.center() - galley.size() / 2.0, galley, fg);
+    match (icon, galley) {
+        (Some(g), _) => {
+            let isz = px + 2.0;
+            super::icons::paint(
+                painter,
+                g,
+                Rect::from_center_size(rect.center(), Vec2::splat(isz)),
+                fg,
+            );
+        }
+        (None, Some(g)) => painter.galley(rect.center() - g.size() / 2.0, g, fg),
+        (None, None) => {}
+    }
     resp
+}
+
+/// Maps a macOS modifier symbol to its vector [`super::icons::Glyph`] so keycaps
+/// render it as an icon rather than a font glyph (egui's built-in fonts lack
+/// ⌃⌥⌘⇧). Non-modifier labels return `None` and render as text.
+fn modifier_glyph(label: &str) -> Option<super::icons::Glyph> {
+    use super::icons::Glyph;
+    Some(match label {
+        "⌃" => Glyph::ModCtrl,
+        "⌥" => Glyph::ModOption,
+        "⌘" => Glyph::ModCommand,
+        "⇧" => Glyph::ModShift,
+        _ => return None,
+    })
+}
+
+/// A small ghost icon-button (handoff `.iconbtn`: 28px square, transparent →
+/// hover `bg-raised`, `text-secondary` → `text-primary`), painting `glyph` as a
+/// vector icon. Used for window close (×) controls so they never tofu.
+pub fn ghost_icon_button(ui: &mut Ui, glyph: super::icons::Glyph) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), bg::RAISED);
+    }
+    let color = if hovered { text::PRIMARY } else { text::SECONDARY };
+    super::icons::paint(
+        ui.painter(),
+        glyph,
+        Rect::from_center_size(rect.center(), Vec2::splat(17.0)),
+        color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Draw a horizontal strip of keycaps for an accelerator string (e.g. `"⌃⌥R"`),

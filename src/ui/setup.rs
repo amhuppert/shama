@@ -281,7 +281,7 @@ pub fn show_setup(
         };
         ui.label(egui::RichText::new(sub).font(widgets::mono(font::HINT)).color(text::TERTIARY));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::button(ui, "✕", BtnVariant::Ghost, BtnSize::Small, true).clicked() {
+            if widgets::ghost_icon_button(ui, Glyph::X).clicked() {
                 action = Some(SetupAction::Close);
             }
         });

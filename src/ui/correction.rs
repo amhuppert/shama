@@ -156,7 +156,7 @@ pub fn show_correction(
                 .color(text::PRIMARY),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::button(ui, "✕", BtnVariant::Ghost, BtnSize::Small, true).clicked() {
+            if widgets::ghost_icon_button(ui, Glyph::X).clicked() {
                 action = Some(CorrectionAction::Cancel);
             }
         });
@@ -263,7 +263,9 @@ pub fn show_correction(
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            widgets::hint(ui, "⌃⌥R");
+            // Keycaps (icon-rendered) rather than a plain-text "⌃⌥R" hint, whose
+            // ⌃/⌥ glyphs aren't in egui's built-in fonts (they'd render as tofu).
+            widgets::keycap_strip(ui, "⌃⌥R", widgets::KeycapSize::Menu, false);
         });
     });
 

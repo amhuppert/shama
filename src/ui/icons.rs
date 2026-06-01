@@ -36,6 +36,12 @@ pub enum Glyph {
     Return,
     Stop,
     Kbd,
+    /// macOS modifier-key symbols drawn as vectors (egui's built-in fonts lack
+    /// the Unicode glyphs ⌃⌥⌘⇧ → tofu boxes), so keycaps render reliably.
+    ModCtrl,
+    ModOption,
+    ModCommand,
+    ModShift,
 }
 
 /// A glyph drawing: filled rects + stroked polylines in the 0..24 viewBox.
@@ -302,6 +308,51 @@ fn drawing(glyph: Glyph) -> Drawing {
             circles: EMPTY_C,
             _filled: false,
         },
+        // ⌃ — upward caret/chevron.
+        Glyph::ModCtrl => Drawing {
+            rects: EMPTY_R,
+            lines: &[&[(6.0, 14.0), (12.0, 8.0), (18.0, 14.0)]],
+            circles: EMPTY_C,
+            _filled: false,
+        },
+        // ⌥ — option: top-right bar + a low-left foot rising to the top.
+        Glyph::ModOption => Drawing {
+            rects: EMPTY_R,
+            lines: &[
+                &[(12.0, 7.0), (21.0, 7.0)],
+                &[(3.0, 17.0), (8.0, 17.0), (14.0, 7.0)],
+            ],
+            circles: EMPTY_C,
+            _filled: false,
+        },
+        // ⌘ — looped square: four corner loops joined by edge segments.
+        Glyph::ModCommand => Drawing {
+            rects: EMPTY_R,
+            lines: &[
+                &[(9.3, 7.0), (14.7, 7.0)],
+                &[(17.0, 9.3), (17.0, 14.7)],
+                &[(9.3, 17.0), (14.7, 17.0)],
+                &[(7.0, 9.3), (7.0, 14.7)],
+            ],
+            circles: &[(7.0, 7.0, 2.3), (17.0, 7.0, 2.3), (17.0, 17.0, 2.3), (7.0, 17.0, 2.3)],
+            _filled: false,
+        },
+        // ⇧ — outlined upward arrow.
+        Glyph::ModShift => Drawing {
+            rects: EMPTY_R,
+            lines: &[&[
+                (12.0, 4.0),
+                (5.0, 12.0),
+                (9.0, 12.0),
+                (9.0, 19.0),
+                (15.0, 19.0),
+                (15.0, 12.0),
+                (19.0, 12.0),
+                (12.0, 4.0),
+            ]],
+            circles: EMPTY_C,
+            _filled: false,
+        },
     }
 }
 
@@ -336,6 +387,10 @@ mod tests {
             Glyph::Return,
             Glyph::Stop,
             Glyph::Kbd,
+            Glyph::ModCtrl,
+            Glyph::ModOption,
+            Glyph::ModCommand,
+            Glyph::ModShift,
         ] {
             let d = drawing(g);
             let has = !d.rects.is_empty() || !d.lines.is_empty() || !d.circles.is_empty();

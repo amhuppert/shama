@@ -814,6 +814,65 @@ fn spawn_registry_poll(
 /// guessing), since eframe 0.34 doesn't surface a deferred viewport's handle.
 const INDICATOR_WINDOW_TITLE: &str = "Shama Indicator";
 
+/// Title set on the result-toast deferred viewport. Like the indicator, the
+/// macOS overlay specialization locates this `NSWindow` by exact title to raise
+/// it to status-bar level and anchor it top-center (FR-G3.5). Must be unique
+/// (NOT the root "Shama") so the enumeration can't grab the wrong window.
+const TOAST_WINDOW_TITLE: &str = "Shama Toast";
+
+/// Gap (points) between the menu-bar / notch safe-area baseline and the top edge
+/// of the indicator/toast overlay (handoff §07/§08: the pill + toast sit just
+/// below the notch — the prototype anchors both at `top: 34px`, i.e. ~8px under
+/// the 26px simulated notch).
+const OVERLAY_TOP_GAP: f64 = 8.0;
+
+/// Top-left position (egui/winit points) at which to **create** an overlay of
+/// `win_width` so it is born top-center on the **focused** display — the one with
+/// keyboard focus (`NSScreen.mainScreen`), i.e. wherever the user is working in a
+/// multi-monitor setup — just below that display's menu bar / notch. Set on the
+/// deferred `ViewportBuilder` so the window is born at its anchor and is never
+/// visible at eframe's default (centered) placement.
+///
+/// This is the **single** positioning authority (we never move the window after
+/// creation). Coordinate spaces: winit's `with_position` is an absolute top-left
+/// point whose origin is the **primary** display's top-left (verified 1:1
+/// on-device, y-down). `NSScreen` reports geometry in AppKit's global *bottom-left*
+/// space pivoted on the primary's height, so a point converts as
+/// `winit_y = primary_height − appkit_y`; `x` is shared (rightward from the
+/// primary's left edge), so monitors left of / above the built-in have negative
+/// coordinates and must **not** be clamped. We center on the focused screen's
+/// width and drop the top edge `OVERLAY_TOP_GAP` below its `visibleFrame` top —
+/// `visibleFrame` already excludes that screen's menu bar and (on notched
+/// displays) the notch safe area, so this is notch-correct (FR-G3.5) without
+/// extra inset math. Falls back to the primary screen, then to `None` (eframe's
+/// placement) off macOS / when no screen is available.
+#[cfg(target_os = "macos")]
+fn focused_overlay_position(win_width: f64) -> Option<egui::Pos2> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+
+    let mtm = MainThreadMarker::new()?;
+    // The primary (menu-bar) display defines winit's origin; its height is the
+    // pivot for the AppKit(bottom-left) ↔ winit(top-left) vertical flip.
+    let primary_h = NSScreen::screens(mtm).firstObject()?.frame().size.height;
+    // The display the user is working on (keyboard focus), else the primary.
+    let screen = NSScreen::mainScreen(mtm).or_else(|| NSScreen::screens(mtm).firstObject())?;
+    let frame = screen.frame();
+    let visible = screen.visibleFrame();
+    // Horizontal centre on the focused screen (x needs no flip).
+    let x = frame.origin.x + (frame.size.width - win_width) / 2.0;
+    // `visibleFrame`'s top edge in AppKit, flipped into winit's top-left space,
+    // plus the gap. NOT clamped — secondary displays can be at negative coords.
+    let visible_top_appkit = visible.origin.y + visible.size.height;
+    let y = primary_h - visible_top_appkit + OVERLAY_TOP_GAP;
+    Some(egui::Pos2::new(x as f32, y as f32))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn focused_overlay_position(_win_width: f64) -> Option<egui::Pos2> {
+    None
+}
+
 fn run_eframe(
     runtime: tokio::runtime::Runtime,
     services: Services,
@@ -827,6 +886,18 @@ fn run_eframe(
         // Actual show/hide is driven each frame by `RootWindowVisibility` in
         // `logic`, which is seeded to cancel that force-show on a no-Setup launch.
         .with_title("Shama")
+        // Request a transparent ROOT window. The Setup panel fills it with an
+        // opaque surface so this never shows the desktop through it — but with
+        // the glow backend the shared GL framebuffer's alpha channel is derived
+        // from the ROOT viewport's `transparent` flag
+        // (glow_integration.rs: `ConfigTemplateBuilder::with_transparency(
+        // native_options.viewport.transparent)`). Without it the GL config has
+        // no alpha, so the deferred indicator/toast child viewports — which DO
+        // request transparency — hit "Cannot create transparent window" and
+        // composite their rounded chips against black (the reported black box
+        // behind the "copied to clipboard" toast). `clear_color` already returns
+        // a fully-transparent value in anticipation of this.
+        .with_transparent(true)
         .with_inner_size([520.0, 600.0]);
 
     let native_options = eframe::NativeOptions {
@@ -1041,6 +1112,16 @@ struct ShamaApp {
     /// panel for the current show (FR-G3.3). Reset when the pill hides so the
     /// freshly-recreated window is re-specialized on the next show.
     indicator_specialized: bool,
+    /// Same latch for the result-toast `NSWindow` (status level + top-center
+    /// anchor). Reset once the toast dismisses so the next toast re-specializes.
+    toast_specialized: bool,
+    /// The pill's creation position, latched on the show edge so it is born on —
+    /// and stays on — the display that had focus when recording began, rather
+    /// than chasing focus between monitors mid-session. Reset when the pill hides
+    /// so the next show re-samples [`focused_overlay_position`].
+    indicator_anchor: Option<egui::Pos2>,
+    /// Same latch for the toast's creation position (sampled when it appears).
+    toast_anchor: Option<egui::Pos2>,
     /// Main-thread `NSSound` pool for the recording start/stop cues (§ 6 sound
     /// map). Built once here (the only place we are guaranteed to be on the main
     /// thread with a resolved `sounds_dir`); driven by the `PlaySound` handler.
@@ -1163,6 +1244,9 @@ impl ShamaApp {
             // then hides it unless the Setup surface is wanted (tray-first launch).
             root_visibility: RootWindowVisibility::new(),
             indicator_specialized: false,
+            toast_specialized: false,
+            indicator_anchor: None,
+            toast_anchor: None,
             #[cfg(target_os = "macos")]
             sound_player,
         }
@@ -1393,13 +1477,14 @@ impl ShamaApp {
     /// (FR-G3.2). Hidden in Idle / Error / CorrectingAwaitingInstructions (the
     /// pill's `from_state` returns `None` there, dismissing the viewport).
     #[allow(deprecated)]
-    fn render_indicator(&self, ctx: &egui::Context) {
+    fn render_indicator(&mut self, ctx: &egui::Context) {
         let state = self.services.state_rx.borrow().clone();
         let Some(model) = ui::indicator::PillModel::from_state(&state) else {
             return; // pill hidden in this phase → viewport not shown this frame
         };
         let viewport_id = egui::ViewportId::from_hash_of("shama-indicator");
-        let builder = egui::ViewportBuilder::default()
+        let width = ui::indicator::MIN_WIDTH + 28.0;
+        let mut builder = egui::ViewportBuilder::default()
             .with_title(INDICATOR_WINDOW_TITLE)
             .with_decorations(false)
             .with_transparent(true)
@@ -1410,7 +1495,17 @@ impl ShamaApp {
             // top-center, so capturing clicks over its footprint is an acceptable
             // v1 trade-off; true click-through-EXCEPT-the-Cancel-rect needs
             // per-region NSPanel hit-testing (deferred, FR-G3.6).
-            .with_inner_size([ui::indicator::MIN_WIDTH + 28.0, 96.0]);
+            .with_inner_size([width, 96.0]);
+        // Born at its top-center anchor on the focused display (FR-G3.5) so it is
+        // never visible at eframe's default centred placement. Latched on the
+        // show edge (`indicator_anchor`) so a mid-session focus change can't make
+        // the pill hop between monitors — see `focused_overlay_position`.
+        if self.indicator_anchor.is_none() {
+            self.indicator_anchor = focused_overlay_position(width as f64);
+        }
+        if let Some(pos) = self.indicator_anchor {
+            builder = builder.with_position(pos);
+        }
 
         let command_tx = self.services.command_tx.clone();
         ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
@@ -1429,25 +1524,30 @@ impl ShamaApp {
         });
     }
 
-    /// FR-G3.3 (macOS) status-panel specialization, best-effort and idempotent.
+    /// FR-G3.3 (macOS) overlay-window specialization, best-effort and idempotent.
+    /// Used for both the indicator pill and the result toast.
     ///
     /// eframe 0.34 doesn't surface a *deferred* viewport's `NSWindow` to app code,
-    /// so instead of a handle we locate the indicator window by its unique title
-    /// ([`INDICATOR_WINDOW_TITLE`]) in `NSApp.windows` — a deterministic key we
-    /// set ourselves — and apply the AppKit traits the `ViewportBuilder` flags
+    /// so instead of a handle we locate the window by its unique `title` (an
+    /// [`INDICATOR_WINDOW_TITLE`]/[`TOAST_WINDOW_TITLE`] key we set ourselves) in
+    /// `NSApp.windows` and apply the AppKit traits the `ViewportBuilder` flags
     /// can't: **status-bar window level** (floats over fullscreen apps) and
-    /// **`CanJoinAllSpaces` collection behavior** (visible on every Space). The
-    /// pill stays interactive (not click-through) so its Cancel control works
-    /// (FR-G3.6); per-region click-through is deferred (see `render_indicator`).
+    /// **`CanJoinAllSpaces` collection behavior** (visible on every Space).
     ///
-    /// Returns `true` once the window was found and specialized; the caller
-    /// (`logic`) latches that so it stops re-scanning until the pill next hides.
-    /// Must run on the main thread. True non-activating behavior is an `NSPanel`
-    /// *class* trait (winit makes an `NSWindow`); it is approximated by the app's
-    /// `Accessory` activation policy. `setFrameTopLeftPoint:` notch anchoring
-    /// (`overlay::compute_anchor`) is a follow-up.
+    /// Position is **not** touched here — the window is born at its top-center
+    /// anchor via the builder's [`focused_overlay_position`] (so it never flashes
+    /// mid-screen then jumps). Moving it here would race that: eframe re-applies
+    /// the deferred viewport's position on reveal, and `setFrameTopLeftPoint:`
+    /// uses a different (un-clamped) convention, which produced exactly the
+    /// "appears centred, then jumps" glitch the user reported.
+    ///
+    /// The pill stays interactive (not click-through) so its Cancel control works
+    /// (FR-G3.6); the toast keeps its builder's `mouse_passthrough`. Returns
+    /// `true` once the window was found and specialized; the caller (`logic`)
+    /// latches that so it stops re-scanning until the overlay next hides. Must
+    /// run on the main thread.
     #[cfg(target_os = "macos")]
-    fn specialize_indicator_window(&self) -> bool {
+    fn specialize_overlay_window(&self, title: &str) -> bool {
         use objc2::MainThreadMarker;
         use objc2_app_kit::{NSApplication, NSStatusWindowLevel, NSWindowCollectionBehavior};
 
@@ -1456,18 +1556,17 @@ impl ShamaApp {
         };
         let app = NSApplication::sharedApplication(mtm);
         for w in app.windows().iter() {
-            if w.title().to_string() == INDICATOR_WINDOW_TITLE {
+            if w.title().to_string() == title {
                 w.setLevel(NSStatusWindowLevel);
                 w.setCollectionBehavior(
                     NSWindowCollectionBehavior::CanJoinAllSpaces
                         | NSWindowCollectionBehavior::Stationary
                         | NSWindowCollectionBehavior::FullScreenAuxiliary,
                 );
-                // NB: we intentionally do NOT setIgnoresMouseEvents(true) — the
-                // pill must receive clicks so its Cancel control works (FR-G3.6).
-                tracing::debug!(
-                    "specialized indicator NSWindow: status level + all-Spaces"
-                );
+                // NB: we intentionally do NOT setIgnoresMouseEvents(true) on the
+                // pill — it must receive clicks so its Cancel control works
+                // (FR-G3.6). The toast was already created mouse-passthrough.
+                tracing::debug!(title, "specialized overlay NSWindow: status level + all-Spaces");
                 return true;
             }
         }
@@ -1475,7 +1574,7 @@ impl ShamaApp {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn specialize_indicator_window(&self) -> bool {
+    fn specialize_overlay_window(&self, _title: &str) -> bool {
         false
     }
 
@@ -1882,20 +1981,34 @@ impl ShamaApp {
         };
         if !active.is_visible(now) {
             self.toast = None;
+            self.toast_anchor = None; // re-sample the focused display next toast
             return;
         }
         // Schedule a wake at the dismiss deadline so it disappears on its own.
         ctx.request_repaint_after(active.remaining(now));
 
         let viewport_id = egui::ViewportId::from_hash_of("shama-toast");
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Shama")
+        // Wide enough for the longest message ("Raw transcript · copied (cleanup
+        // unavailable)" ≈ 370px) plus the pill's drop shadow, so the chip — which
+        // `show_toast` centers within this width — never overflows or clips. The
+        // window is transparent + centered, so the extra width is invisible.
+        let width = 440.0;
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(TOAST_WINDOW_TITLE)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
             .with_resizable(false)
             .with_mouse_passthrough(true)
-            .with_inner_size([360.0, 56.0]);
+            .with_inner_size([width, 56.0]);
+        // Born at its top-center anchor on the focused display (no flash at
+        // eframe's default centre); latched for the toast's lifetime.
+        if self.toast_anchor.is_none() {
+            self.toast_anchor = focused_overlay_position(width as f64);
+        }
+        if let Some(pos) = self.toast_anchor {
+            builder = builder.with_position(pos);
+        }
         let model = active.model.clone();
         ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
             egui::CentralPanel::default()
@@ -1985,13 +2098,28 @@ impl eframe::App for ShamaApp {
             ui::indicator::PillModel::from_state(&st).is_some()
         };
         if pill_active {
-            if !self.indicator_specialized && self.specialize_indicator_window() {
+            if !self.indicator_specialized
+                && self.specialize_overlay_window(INDICATOR_WINDOW_TITLE)
+            {
                 self.indicator_specialized = true;
             }
         } else {
             self.indicator_specialized = false;
+            self.indicator_anchor = None; // re-sample the focused display next show
         }
         self.render_toast(ctx);
+        // Anchor + raise the toast window the same way as the pill, once it
+        // exists (created a frame after `render_toast` first shows it). The latch
+        // resets when the toast dismisses (`self.toast` cleared in render_toast)
+        // so the next toast's freshly-recreated window re-anchors.
+        if self.toast.is_some() {
+            if !self.toast_specialized && self.specialize_overlay_window(TOAST_WINDOW_TITLE) {
+                self.toast_specialized = true;
+            }
+        } else {
+            self.toast_specialized = false;
+            self.toast_anchor = None;
+        }
         self.render_history(ctx);
         self.render_correction(ctx);
     }
@@ -1999,6 +2127,20 @@ impl eframe::App for ShamaApp {
     /// Root-viewport painting (§ 4.0.3 Setup / Fix-deps surface). Tray-first apps
     /// keep this window hidden unless gated or explicitly opened via `OpenSetup`.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // The root window is now transparent-capable (so the glow GL config gets
+        // an alpha channel for the indicator/toast child viewports — see
+        // `run_eframe`). eframe hands `ui()` a bare background-layer `Ui` with no
+        // panel fill, so without this the Setup/idle surface would show the
+        // desktop through every unpainted gap. Paint the whole window opaque with
+        // `--bg-surface` first (matches the design's modal surface and the
+        // theme's `panel_fill`); child viewports stay genuinely transparent
+        // because they only paint their chip.
+        ui.painter().rect_filled(
+            ui.max_rect(),
+            egui::CornerRadius::ZERO,
+            shama::ui::theme::bg::SURFACE,
+        );
+
         let state = self.services.state_rx.borrow().clone();
         let show_setup = self.setup_open || state.health == Health::Setup;
         if show_setup {

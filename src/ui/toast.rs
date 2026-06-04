@@ -132,27 +132,57 @@ impl ActiveToast {
 }
 
 /// Draw the toast into `ui`. The viewport (top-center, same anchor as the pill)
-/// and the ~2.6s dismissal are owned by the caller; this only paints the chip.
+/// and the ~2.6s dismissal are owned by the caller; this paints the chip and
+/// **centres it horizontally** in the available width.
+///
+/// The toast viewport is wider than any single message (it is sized for the
+/// longest one), and the recording pill it replaces fills its own viewport — so
+/// a left-aligned chip would visibly jump left when the pill→toast swap happens
+/// (reported). We measure the chip with its real font and pad the left edge so
+/// the chip's centre matches the viewport centre (hence the pill's centre, since
+/// both viewports are anchored top-centre on the same display).
 pub fn show_toast(ui: &mut Ui, model: &ToastModel) {
+    // Chip metrics, shared between the width measurement and the drawing so they
+    // can't drift out of sync.
+    const MARGIN_X: i8 = 15; // horizontal inner margin (each side)
+    const ICON: f32 = 15.0; // phase icon box
+    const GAP: f32 = 8.0; // icon↔label spacing
+
     let (glyph, fg, border_c) = model.kind.style();
-    egui::Frame::new()
-        .fill(bg::SURFACE)
-        .stroke(Stroke::new(1.0, border_c))
-        .corner_radius(CornerRadius::same(radius::LG))
-        .shadow(super::theme::shadow_pill())
-        .inner_margin(egui::Margin::symmetric(15, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                icons::paint(ui.painter(), glyph, ir, fg);
-                ui.label(
-                    egui::RichText::new(&model.message)
-                        .font(widgets::mono(font::BODY_MONO))
-                        .color(fg),
-                );
+
+    // Width the chip will occupy: both margins + icon + gap + the laid-out text.
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(model.message.clone(), widgets::mono(font::BODY_MONO), fg)
+        .size()
+        .x;
+    let chip_w = 2.0 * MARGIN_X as f32 + ICON + GAP + text_w;
+    let pad = ((ui.available_width() - chip_w) / 2.0).max(0.0);
+
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        egui::Frame::new()
+            .fill(bg::SURFACE)
+            .stroke(Stroke::new(1.0, border_c))
+            // Fully-rounded pill (`.cliptoast { border-radius: 9999px }`, handoff
+            // §08), NOT the 10px card radius — the toast is a lozenge that hugs
+            // its text, distinct from the rounded-rect indicator card.
+            .corner_radius(CornerRadius::same(radius::PILL))
+            .shadow(super::theme::shadow_pill())
+            .inner_margin(egui::Margin::symmetric(MARGIN_X, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(ICON), Sense::hover());
+                    icons::paint(ui.painter(), glyph, ir, fg);
+                    ui.label(
+                        egui::RichText::new(&model.message)
+                            .font(widgets::mono(font::BODY_MONO))
+                            .color(fg),
+                    );
+                });
             });
-        });
+    });
     // Border emphasis: the design border is ~0.35 alpha — already applied as the
     // frame stroke above; nothing further to paint.
     let _ = StrokeKind::Inside; // (kept import honest)

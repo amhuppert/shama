@@ -103,18 +103,26 @@ impl OverlayBackend for MacosOverlayBackend {
     }
 }
 
-// TODO(FR-G3.3): NSPanel specialization is deferred. eframe 0.34 exposes no live
-// `NSWindow` pointer for *deferred* child viewports (no `raw_window_handle`, no
-// per-viewport AppKit-created hook), so this backend cannot re-parent eframe's
-// window into an `NSPanel` to flip status-bar level / non-activating styleMask /
-// CanJoinAllSpaces collectionBehavior / `setIgnoresMouseEvents:`. The documented
-// `ViewportBuilder` fallback (`always_on_top` + `decorations(false)` +
-// `transparent(true)` + `mouse_passthrough(true)`) is applied in
-// `ShamaApp::render_indicator`; the full specialization lives in
-// `ShamaApp::specialize_indicator_window` (main.rs) and activates once eframe
-// surfaces the deferred viewport's `NSWindow`. No fragile window-enumeration hack
-// is used. The pure anchor geometry below ([`compute_anchor`]) is the contract
-// that specialization must honor.
+// FR-G3.3/FR-G3.5: full NSPanel *class* specialization (re-parenting eframe's
+// `NSWindow` into an `NSPanel` for non-activating styleMask) is still deferred —
+// eframe 0.34 exposes no live `NSWindow` pointer for *deferred* child viewports.
+// Instead `ShamaApp::specialize_overlay_window` (main.rs) locates the window by
+// its unique title in `NSApp.windows` and applies status-bar level +
+// `CanJoinAllSpaces` collectionBehavior, while the top-center anchor (FR-G3.5) is
+// applied at *creation* via the `ViewportBuilder`'s `with_position`
+// (`focused_overlay_position`, main.rs) so the overlay never flashes at eframe's
+// default placement before jumping. That builder path is preferred over moving
+// the live window with `setFrameTopLeftPoint:` because eframe re-applies a
+// deferred viewport's position on reveal (which raced the move). The remaining
+// builder fallback flags (`always_on_top` + `decorations(false)` +
+// `transparent(true)` [+ `mouse_passthrough(true)` for the toast]) are set in
+// `render_indicator` / `render_toast`.
+//
+// The pure [`compute_anchor`] geometry below remains the OS-independent,
+// unit-tested statement of the anchor contract (top-center, gap below
+// `max(safeAreaInsets.top, status thickness)`); `focused_overlay_position`
+// realises the same intent in winit's coordinate space using `NSScreen`'s
+// `visibleFrame` (which already excludes the menu bar / notch).
 
 // ===========================================================================
 // Pure anchor geometry (FR-G3.5) — independent of AppKit, unit-tested.

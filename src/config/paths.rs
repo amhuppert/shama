@@ -110,6 +110,9 @@ impl AppPaths {
         for dir in [&self.config_dir, &self.data_dir, &self.logs_dir] {
             std::fs::create_dir_all(dir)?;
         }
+        // The feedback-cue drop folder (under config_dir). Created so the user
+        // has a stable place to put recording-start.mp3 / recording-stop.mp3.
+        std::fs::create_dir_all(self.sounds_dir())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -137,6 +140,14 @@ impl AppPaths {
     /// `…/settings.toml` — operational tunables (§ 4.0.3).
     pub fn settings_toml(&self) -> PathBuf {
         self.config_dir.join("settings.toml")
+    }
+
+    /// `…/sounds/` — user-supplied feedback-cue `.mp3` files (the macOS
+    /// `FeedbackSoundBackend` plays `recording-start.mp3` / `recording-stop.mp3`
+    /// from here; § 6 sound map). Created by [`ensure_dirs`](Self::ensure_dirs)
+    /// so the user has a stable place to drop the files into.
+    pub fn sounds_dir(&self) -> PathBuf {
+        self.config_dir.join("sounds")
     }
 
     /// `…/history.sqlite` — SQLite history db (spec § 7).
@@ -189,6 +200,7 @@ mod tests {
             runtime_dir: PathBuf::from("/run/shama"),
         };
         assert_eq!(p.registry_toml(), PathBuf::from("/cfg/registry.toml"));
+        assert_eq!(p.sounds_dir(), PathBuf::from("/cfg/sounds"));
         assert_eq!(p.settings_toml(), PathBuf::from("/cfg/settings.toml"));
         assert_eq!(p.preferences_toml(), PathBuf::from("/cfg/preferences.toml"));
         assert_eq!(p.history_sqlite(), PathBuf::from("/data/history.sqlite"));
@@ -219,6 +231,7 @@ mod tests {
         assert!(p.config_dir.is_dir());
         assert!(p.data_dir.is_dir());
         assert!(p.logs_dir.is_dir());
+        assert!(p.sounds_dir().is_dir(), "sounds drop folder should be created");
         // Idempotent: a second call on existing dirs succeeds.
         p.ensure_dirs().expect("second ensure_dirs is a no-op");
         #[cfg(unix)]

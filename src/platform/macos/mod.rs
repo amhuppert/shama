@@ -32,7 +32,7 @@ pub use launch_agent::MacosLaunchAgentBackend;
 pub use notification::MacosNotificationBackend;
 pub use overlay::MacosOverlayBackend;
 pub use single_instance::{FocusRequest, SingleInstance, SingleInstanceOutcome};
-pub use sound::MacosFeedbackSound;
+pub use sound::{MacosFeedbackSound, MacosSoundPlayer};
 
 use crate::platform::NoopAutoInsertBackend;
 

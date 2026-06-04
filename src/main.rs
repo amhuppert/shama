@@ -204,6 +204,10 @@ struct Services {
     /// the Setup → Rebind view shows real chords and a `ChordCaptured` rebind can
     /// re-serialize the full versioned envelope (FR-G2.1).
     hotkey_bindings: Vec<(HotkeyId, Option<Accelerator>)>,
+    /// Directory holding the user-supplied feedback-cue `.mp3`s (§ 6 sound map).
+    /// Threaded to the eframe shell so it can build the main-thread `NSSound`
+    /// pool (`NSSound` is `!Send`, so the pool cannot live in a platform backend).
+    sounds_dir: std::path::PathBuf,
 }
 
 /// A [`WipeNotifier`] that routes the schema-wipe notice to the OS notification
@@ -428,6 +432,7 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
         hotkey_ui_rx,
         hotkey_conflicts,
         hotkey_bindings,
+        sounds_dir: paths.sounds_dir(),
     })
 }
 
@@ -969,6 +974,12 @@ struct ShamaApp {
     /// panel for the current show (FR-G3.3). Reset when the pill hides so the
     /// freshly-recreated window is re-specialized on the next show.
     indicator_specialized: bool,
+    /// Main-thread `NSSound` pool for the recording start/stop cues (§ 6 sound
+    /// map). Built once here (the only place we are guaranteed to be on the main
+    /// thread with a resolved `sounds_dir`); driven by the `PlaySound` handler.
+    /// `NSSound` is `!Send`, so it must live on the app, not a platform backend.
+    #[cfg(target_os = "macos")]
+    sound_player: shama::platform::macos::MacosSoundPlayer,
 }
 
 /// The live macOS tray handles (non-`Send`; only ever touched on the main
@@ -1012,6 +1023,13 @@ impl ShamaApp {
         let hotkey_bindings = services.hotkey_bindings.clone();
         let (ui_intent_tx, ui_intent_rx) = mpsc::unbounded_channel();
 
+        // Preload the recording start/stop cues now — we are on the main thread
+        // (eframe creation) and `NSSound` is main-thread-affine + `!Send` (§ 5.5).
+        // Missing files leave the pool empty → the cues fall back to the system
+        // alert, so this is a no-op when the user hasn't added sounds yet.
+        #[cfg(target_os = "macos")]
+        let sound_player = shama::platform::macos::MacosSoundPlayer::new(&services.sounds_dir);
+
         ShamaApp {
             services,
             indicator_handle: None,
@@ -1040,6 +1058,8 @@ impl ShamaApp {
             // (mirrors the `with_visible(..)` in `run_eframe`).
             root_visible: setup_open,
             indicator_specialized: false,
+            #[cfg(target_os = "macos")]
+            sound_player,
         }
     }
 
@@ -1093,9 +1113,14 @@ impl ShamaApp {
                 self.services.notification.notify(level, &title, &body);
                 let _ = reply.send(Ok(()));
             }
-            MainThreadCommand::PlaySound { reply, .. } => {
-                // Sound is played by the feedback backend (already main-thread on
-                // macOS); acknowledge.
+            MainThreadCommand::PlaySound { event, reply, .. } => {
+                // Play the cue on the main thread via the retained `NSSound` pool
+                // (`NSSound` is `!Send`, so playback cannot run in the backend).
+                // Best-effort + non-blocking: `play` returns immediately.
+                #[cfg(target_os = "macos")]
+                self.sound_player.play(event);
+                #[cfg(not(target_os = "macos"))]
+                let _ = event;
                 let _ = reply.send(Ok(()));
             }
             MainThreadCommand::RefreshTray { reply } => {

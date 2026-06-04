@@ -821,10 +821,13 @@ fn run_eframe(
 ) -> Result<()> {
     let viewport = egui::ViewportBuilder::default()
         // The root window is the Setup/Fix-deps surface; it is small and only
-        // shown when needed. We start it hidden-ish (the app is tray-first).
+        // shown when needed (the app is tray-first). NB: eframe 0.34 ignores
+        // `with_visible` on the root window — it force-creates it hidden and
+        // re-shows it after the first painted frame — so we don't set it here.
+        // Actual show/hide is driven each frame by `RootWindowVisibility` in
+        // `logic`, which is seeded to cancel that force-show on a no-Setup launch.
         .with_title("Shama")
-        .with_inner_size([520.0, 600.0])
-        .with_visible(services.deps.requires_setup_gate());
+        .with_inner_size([520.0, 600.0]);
 
     let native_options = eframe::NativeOptions {
         viewport,
@@ -904,6 +907,54 @@ struct SharedUiData {
     correction_target: std::sync::Mutex<Option<ui::correction::CorrectionTarget>>,
 }
 
+/// Whether the root (Setup/Fix-deps) window should be OS-visible this frame.
+///
+/// Shama is tray-first (spec §1 / FR-G1.3): it runs in the menu bar with no
+/// window and surfaces visible UI only in response to global hotkeys. The root
+/// window exists solely for the Setup surface — shown when the user opened it
+/// (`setup_open`, via the tray "Setup" / `Command::OpenSetup`) or a hard blocker
+/// forces `Health::Setup` (first-run gate). In every other state (Ok / Degraded /
+/// Conflict idle) the root window stays hidden.
+fn want_root_window_visible(setup_open: bool, health: Health) -> bool {
+    setup_open || health == Health::Setup
+}
+
+/// Tracks the root window's OS visibility so `logic` only sends a
+/// [`egui::ViewportCommand::Visible`] on an actual show/hide edge.
+///
+/// The tracker starts at `visible: true` — **not** `false` — on purpose. eframe
+/// 0.34 ignores the `with_visible(false)` builder flag for the root window
+/// (`glow_integration` forces it hidden to avoid a startup white-flash) and then
+/// unconditionally re-shows it after the first painted frame (`epi_integration`
+/// `post_rendering` → `window.set_visible(true)`). So from the app's perspective
+/// the root window *will* be on screen by the time the first reconcile runs;
+/// seeding the tracker at `true` makes that first reconcile emit an explicit
+/// `Visible(false)` whenever the Setup surface isn't wanted. Without this, a
+/// no-Setup launch leaves eframe's force-shown window stranded on screen (the
+/// empty "Running in the menu bar…" idle window the user reported).
+struct RootWindowVisibility {
+    /// Last visibility we drove the OS window to (seeded `true`; see above).
+    visible: bool,
+}
+
+impl RootWindowVisibility {
+    fn new() -> Self {
+        Self { visible: true }
+    }
+
+    /// Reconcile desired visibility against the last-known OS state. Returns
+    /// `Some(target)` when the caller must send `ViewportCommand::Visible(target)`,
+    /// or `None` when the window is already in the desired state.
+    fn reconcile(&mut self, want_visible: bool) -> Option<bool> {
+        if want_visible == self.visible {
+            None
+        } else {
+            self.visible = want_visible;
+            Some(want_visible)
+        }
+    }
+}
+
 /// The eframe application (build-layer **L5**): drains the main-thread proxy each
 /// frame (§ 5.5), drives the macOS tray (FR-G8), mounts every surface as a
 /// deferred egui viewport keyed off `AppState.phase` + UI-open flags (§ 5.6 /
@@ -919,6 +970,17 @@ struct ShamaApp {
     setup_open: bool,
     /// Whether the History viewport is open (FR-G6.2).
     history_open: bool,
+    /// One-shot "bring the History window to the front on open" latch. Set when
+    /// the window opens and consumed (→ `ViewportCommand::Focus`) by the deferred
+    /// closure once the child window actually exists; an `Arc<AtomicBool>` because
+    /// the closure is `Send + 'static` and can't borrow `&mut self`. Needed under
+    /// the no-Dock `Accessory` policy, where a newly shown window otherwise opens
+    /// *behind* the active app (egui's `Focus` → winit `activateIgnoringOtherApps`
+    /// + `makeKeyAndOrderFront`).
+    history_focus_pending: Arc<AtomicBool>,
+    /// One-shot front-on-open latch for the Correction window (same rationale as
+    /// `history_focus_pending`).
+    correction_focus_pending: Arc<AtomicBool>,
     /// Cached last phase to detect Idle→busy edges (indicator + tray refresh).
     last_phase: Phase,
     /// The currently-showing result toast + its auto-dismiss deadline (§ 5.6).
@@ -941,6 +1003,10 @@ struct ShamaApp {
     /// closure cannot touch `&mut self` directly.
     ui_intent_tx: mpsc::UnboundedSender<UiIntent>,
     ui_intent_rx: mpsc::UnboundedReceiver<UiIntent>,
+    /// Receives muda tray-menu activations forwarded by the `set_event_handler`
+    /// hook (which also wakes the loop). Drained in `pump_tray_menu`; replaces the
+    /// global `muda::MenuEvent::receiver()` (disabled once a handler is set).
+    tray_menu_rx: mpsc::UnboundedReceiver<muda::MenuEvent>,
     /// Async-loaded data shared with the background store-query tasks.
     shared: Arc<SharedUiData>,
     /// Root egui context handle, so background store-query tasks (history reload /
@@ -967,9 +1033,10 @@ struct ShamaApp {
     /// Only read by the macOS `sync_tray`; on other targets it is write-only.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     last_tray_model: Option<ui::tray::TrayModel>,
-    /// Tracks whether the root (Setup) window is currently OS-visible, so we only
-    /// send a `Visible` viewport command on an actual show/hide edge.
-    root_visible: bool,
+    /// Tracks the root (Setup) window's OS visibility so we only send a `Visible`
+    /// viewport command on an actual show/hide edge. Seeded "visible" to counter
+    /// eframe's first-frame force-show (see [`RootWindowVisibility`]).
+    root_visibility: RootWindowVisibility,
     /// Latches once the indicator `NSWindow` has been specialized into a status
     /// panel for the current show (FR-G3.3). Reset when the pill hides so the
     /// freshly-recreated window is re-specialized on the next show.
@@ -1016,6 +1083,40 @@ impl ShamaApp {
             vec![Arc::new(ctx.clone()) as Arc<dyn ui::repaint::Repaintable>]
         }));
 
+        // Wake the event loop on every hotkey press. The repaint pump above only
+        // fires on actor state/event changes, but a UI-only chord (⌃⌥V → History,
+        // FR-G6.2) leaves the actor in Idle (`on_open_history` is a no-op there),
+        // so it publishes nothing to repaint on. With the root window hidden
+        // (tray-first), `logic` — which runs `pump_hotkey_ui` and mounts the
+        // deferred viewports — would then never run, and the window would never
+        // open. This wake is render-timing only; the chord still reaches the actor
+        // via the forwarder.
+        let ctx_for_hotkeys = cc.egui_ctx.clone();
+        let mut hotkey_wake_rx = services.hotkey_ui_rx.resubscribe();
+        tokio::spawn(async move {
+            // `recv` yields Err(Closed) when the hotkey backend is dropped at
+            // shutdown, which falls through the pattern and ends the loop; a
+            // Lagged miss still warrants a repaint (the latest state is current).
+            while let Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) =
+                hotkey_wake_rx.recv().await
+            {
+                ctx_for_hotkeys.request_repaint();
+            }
+        });
+
+        // Route muda menu activations through our own channel and wake the event
+        // loop on each. muda's `set_event_handler(Some(_))` disables the global
+        // `MenuEvent::receiver()` channel, so the documented pattern is to forward
+        // events ourselves and nudge the loop (so it processes them) — here a
+        // repaint, which is what lets a tray click open Setup/History while the
+        // root window is hidden (a menu click generates no winit event otherwise).
+        let (tray_menu_tx, tray_menu_rx) = mpsc::unbounded_channel();
+        let ctx_for_tray = cc.egui_ctx.clone();
+        muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
+            let _ = tray_menu_tx.send(event);
+            ctx_for_tray.request_repaint();
+        }));
+
         let setup_open = services.deps.requires_setup_gate();
         let last_phase = services.state_rx.borrow().phase.clone();
         let event_rx = services.event_tx.subscribe();
@@ -1035,6 +1136,8 @@ impl ShamaApp {
             indicator_handle: None,
             setup_open,
             history_open: false,
+            history_focus_pending: Arc::new(AtomicBool::new(false)),
+            correction_focus_pending: Arc::new(AtomicBool::new(false)),
             last_phase,
             toast: None,
             event_rx,
@@ -1045,6 +1148,7 @@ impl ShamaApp {
             setup_ui: ui::setup::SetupUiState::default(),
             ui_intent_tx,
             ui_intent_rx,
+            tray_menu_rx,
             shared: Arc::new(SharedUiData::default()),
             egui_ctx: cc.egui_ctx.clone(),
             correction_loaded_for: None,
@@ -1054,9 +1158,10 @@ impl ShamaApp {
             #[cfg(target_os = "macos")]
             tray: None,
             last_tray_model: None,
-            // The root window starts visible iff the first-run Setup gate is up
-            // (mirrors the `with_visible(..)` in `run_eframe`).
-            root_visible: setup_open,
+            // Seeded "visible" because eframe force-shows the root window after the
+            // first frame regardless of `with_visible`; the first `logic` reconcile
+            // then hides it unless the Setup surface is wanted (tray-first launch).
+            root_visibility: RootWindowVisibility::new(),
             indicator_specialized: false,
             #[cfg(target_os = "macos")]
             sound_player,
@@ -1407,8 +1512,15 @@ impl ShamaApp {
         // drain the `ReloadHistory` intent after the write commits (the egui loop
         // may be idle by the time the async write finishes).
         let repaint_ctx = self.egui_ctx.clone();
+        let focus_pending = self.history_focus_pending.clone();
 
         ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
+            // Front-on-open: this closure only runs once the child window exists
+            // and is visible, so a one-shot `Focus` here raises it above the
+            // active app (Accessory policy, see `history_focus_pending`).
+            if focus_pending.swap(false, Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             let rows = shared.history_rows.lock().map(|g| g.clone()).unwrap_or_default();
             let filter_projects: Vec<ui::history::FilterProject> = projects
                 .read()
@@ -1536,6 +1648,9 @@ impl ShamaApp {
             if self.correction_loaded_for != Some(sid) {
                 self.spawn_correction_load(sid);
                 self.correction_loaded_for = Some(sid);
+                // Newly entering the correction flow (or a new base session) →
+                // arm front-on-open so the window raises above the active app.
+                self.correction_focus_pending.store(true, Ordering::SeqCst);
                 if let Ok(mut g) = self.shared.correction_target.lock() {
                     *g = None; // drop stale target so we never draw the prior one
                 }
@@ -1568,8 +1683,14 @@ impl ShamaApp {
         let corr_ui = self.correction_ui.clone();
         let command_tx = self.services.command_tx.clone();
         let intents = self.ui_intent_tx.clone();
+        let focus_pending = self.correction_focus_pending.clone();
 
         ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
+            // Front-on-open: raise the window above the active app on the first
+            // frame it exists (Accessory policy, see `correction_focus_pending`).
+            if focus_pending.swap(false, Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             let mut state = corr_ui.lock().map(|g| g.clone()).unwrap_or_default();
             let show_hint = matches!(flags, ui::correction::CorrectionFlags { dictating: false, applying: false, transcribing: false })
                 && !state.text.trim().is_empty();
@@ -1683,9 +1804,11 @@ impl ShamaApp {
     /// Pump `muda` menu activations each tick and map ids → [`Command`]s
     /// (FR-G8). The tray "Setup"/"History" also open their windows locally (the
     /// window-open is a UI concern; the Command still reaches the actor for the
-    /// busy-ignore notice). `Quit` funnels through the §5.3/FR-G9 confirm flow.
+    /// busy-ignore notice). Events arrive via the `set_event_handler` forwarder
+    /// (which also woke the loop so this runs while the root window is hidden),
+    /// not muda's global receiver.
     fn pump_tray_menu(&mut self) {
-        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
+        while let Ok(event) = self.tray_menu_rx.try_recv() {
             let Some(action) = ui::tray::MenuAction::from_id(event.id.0.as_str()) else {
                 continue;
             };
@@ -1693,6 +1816,19 @@ impl ShamaApp {
             match &action {
                 ui::tray::MenuAction::OpenHistory => self.open_history(),
                 ui::tray::MenuAction::OpenSetup => self.setup_open = true,
+                ui::tray::MenuAction::Quit => {
+                    // Drive a clean shutdown: ask the actor to cancel-and-quit
+                    // (FR-G9.4 durable behavior) and flip the shutdown flag, which
+                    // the shutdown check immediately below in this same `logic`
+                    // pass turns into a root `Close` → eframe exits → `on_exit`
+                    // flushes SQLite (FR-G1.4). This is the tray-first quit path;
+                    // the root window's × only *hides* (it is not app-exit), and
+                    // `Command::Quit` to the actor is a no-op while Idle, so the UI
+                    // owns termination here.
+                    let _ = self.services.command_tx.try_send(Command::QuitConfirmed);
+                    self.services.shutdown.store(true, Ordering::SeqCst);
+                    return;
+                }
                 _ => {}
             }
             let cmd = action.to_command();
@@ -1720,12 +1856,16 @@ impl ShamaApp {
         }
     }
 
-    /// Open (or refocus) the History window and kick off a row load.
+    /// Open (or refocus) the History window and kick off a row load. Arms the
+    /// front-on-open latch so the deferred closure raises the window above the
+    /// active app once it exists (Accessory policy — see `history_focus_pending`).
     fn open_history(&mut self) {
         if !self.history_open {
             self.history_open = true;
             self.spawn_history_load();
         }
+        // Re-arm even on a repeat trigger (tray/⌃⌥V) so it re-raises if buried.
+        self.history_focus_pending.store(true, Ordering::SeqCst);
     }
 
     // -----------------------------------------------------------------------
@@ -1797,6 +1937,19 @@ impl eframe::App for ShamaApp {
             return;
         }
 
+        // Tray-first (FR-G1.3): the root window's × (or ⌘W) must NOT quit the app
+        // — it just dismisses the Setup surface back to the menu bar. eframe treats
+        // a root-viewport close request as app-exit unless we send `CancelClose`
+        // this same frame, so intercept it here and hide instead. The real quit
+        // path is the shutdown flag above (tray "Quit" / signals / actor exit),
+        // which sends `Close` and never reaches this point. (Deferred History /
+        // Correction windows handle their own close inside their closures; only a
+        // ROOT close would otherwise terminate the process.)
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.setup_open = false; // the visibility reconcile below hides it
+        }
+
         let phase = self.services.state_rx.borrow().phase.clone();
         if phase != self.last_phase {
             tracing::debug!(?phase, "phase changed");
@@ -1804,13 +1957,21 @@ impl eframe::App for ShamaApp {
         }
 
         // Root (Setup) window visibility (FR-G1.3 tray-first): show only when the
-        // Setup surface is up (first-run gate, `OpenSetup`, or hard blocker);
-        // hide it otherwise so closing Setup returns the app to the menu bar.
-        let want_root_visible =
-            self.setup_open || self.services.state_rx.borrow().health == Health::Setup;
-        if want_root_visible != self.root_visible {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(want_root_visible));
-            self.root_visible = want_root_visible;
+        // Setup surface is up (first-run gate, `OpenSetup`, or hard blocker); hide
+        // it otherwise so launch + closing Setup both leave the app in the menu
+        // bar. The tracker is seeded "visible" so the first reconcile cancels
+        // eframe's first-frame force-show on a no-Setup launch.
+        let health = self.services.state_rx.borrow().health;
+        let want_root_visible = want_root_window_visible(self.setup_open, health);
+        if let Some(target) = self.root_visibility.reconcile(want_root_visible) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(target));
+            if target {
+                // Bring the just-shown root to the foreground and guarantee a
+                // follow-up frame so it paints its Setup content (the loop may be
+                // idle when reopened from a hidden, tray-first state).
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
         }
 
         // Deferred viewports (the root `ui` paints the Setup/idle surface).
@@ -2182,5 +2343,47 @@ mod tests {
                 Some(Command::OpenHistory)
             ));
         }
+    }
+
+    // ---- Root window visibility: tray-first, hidden unless Setup is up ----
+
+    #[test]
+    fn want_root_visible_only_for_the_setup_surface() {
+        // Tray-first (spec §1 / FR-G1.3): no window in the normal Ok/Degraded
+        // idle state — UI appears only via hotkeys.
+        assert!(!want_root_window_visible(false, Health::Ok));
+        assert!(!want_root_window_visible(false, Health::Degraded));
+        assert!(!want_root_window_visible(false, Health::Conflict));
+        // Shown when the user opened Setup, or a hard blocker forces Health::Setup.
+        assert!(want_root_window_visible(true, Health::Ok));
+        assert!(want_root_window_visible(false, Health::Setup));
+    }
+
+    #[test]
+    fn root_window_hidden_on_launch_without_setup_gate() {
+        // Regression (this task): eframe force-shows the root window after the
+        // first painted frame regardless of `with_visible(false)`, so a no-Setup
+        // launch must emit an explicit hide on the first reconcile — otherwise an
+        // empty idle window is stranded on screen.
+        let mut vis = RootWindowVisibility::new();
+        assert_eq!(vis.reconcile(false), Some(false));
+        assert_eq!(vis.reconcile(false), None); // idempotent thereafter
+    }
+
+    #[test]
+    fn root_window_stays_visible_when_setup_gate_required() {
+        // First-run Setup gate: eframe's force-show is exactly what we want, so
+        // the first reconcile must NOT hide it.
+        let mut vis = RootWindowVisibility::new();
+        assert_eq!(vis.reconcile(true), None);
+    }
+
+    #[test]
+    fn root_window_toggles_on_open_and_close_setup() {
+        let mut vis = RootWindowVisibility::new();
+        assert_eq!(vis.reconcile(false), Some(false)); // launch → hidden
+        assert_eq!(vis.reconcile(true), Some(true)); // open Setup → shown
+        assert_eq!(vis.reconcile(true), None);
+        assert_eq!(vis.reconcile(false), Some(false)); // close Setup → back to tray
     }
 }

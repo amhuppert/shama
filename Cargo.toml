@@ -63,3 +63,8 @@ objc2-foundation = { version = "0.3.2", features = ["NSString", "NSThread", "NSG
 rustfft = "6.4.1"
 approx = "0.5.1"
 tokio = { version = "1", features = ["full", "test-util"] }
+# egui_kittest: in-process UI testing harness (the egui equivalent of Playwright).
+# `wgpu` renders frames to an offscreen texture (no window/display needed) and
+# `snapshot` enables PNG image-diff regression tests written to tests/snapshots/.
+# Version is pinned in lockstep with egui/eframe (0.34.x).
+egui_kittest = { version = "0.34.3", features = ["wgpu", "snapshot"] }

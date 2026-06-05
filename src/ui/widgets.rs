@@ -244,6 +244,10 @@ pub fn button(
         galley,
         fade(fg, alpha),
     );
+    // Expose the label to the AccessKit tree so the button is reachable by
+    // screen readers and by UI-automation harnesses (`egui_kittest` queries by
+    // this label). Custom-painted widgets emit no accessibility node otherwise.
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     resp
 }
 

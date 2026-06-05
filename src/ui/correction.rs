@@ -281,14 +281,14 @@ pub fn show_correction(
     ui.add_space(widgets::spacing::MD);
 
     // --- Footer ---
+    // CSS `.corr-actions` is `[hint] [flex:1 spacer] Cancel Apply`. Pin the
+    // buttons to the right first, *then* let the hint wrap in whatever width is
+    // left (mirroring the browser's `white-space: normal`). Rendering the hint
+    // first in a non-wrapping row pushed the primary action off the 460px window.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 9.0;
-        widgets::hint(
-            ui,
-            "Re-runs cleanup on the original transcript. Multi-step: corrections stack on the latest revision.",
-        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Apply / Applying / Retry primary button.
+            // Apply / Applying / Retry primary button (rightmost), then Cancel.
             let can_submit = flags.can_submit(&state.text);
             if flags.applying {
                 applying_button(ui, time, reduced_motion);
@@ -303,6 +303,15 @@ pub fn show_correction(
             if widgets::button(ui, "Cancel", BtnVariant::Default, BtnSize::Default, true).clicked() {
                 action = Some(CorrectionAction::Cancel);
             }
+            // Remaining left-hand width holds the hint, wrapping so it grows
+            // downward instead of shoving the buttons off-screen.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                widgets::hint(
+                    ui,
+                    "Re-runs cleanup on the original transcript. Multi-step: corrections stack on the latest revision.",
+                );
+            });
         });
     });
 
@@ -320,10 +329,15 @@ fn fail_strip(ui: &mut Ui, message: &str) {
         .corner_radius(egui::CornerRadius::same(super::theme::radius::MD))
         .inner_margin(egui::Margin::symmetric(11, 9))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // `.corr-fail` is `align-items: flex-start` with a wrapping message.
+            // `horizontal_top` keeps the warn icon at the first line; wrapping the
+            // label keeps the strip within the 460px window (an unwrapped label
+            // here widened the whole column and pushed the footer buttons off).
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 9.0;
                 let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(15.0), egui::Sense::hover());
                 icons::paint(ui.painter(), Glyph::Warn, ir, accent::RED_TEXT);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 ui.label(
                     egui::RichText::new(message)
                         .font(widgets::mono(font::HINT))

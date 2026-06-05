@@ -1,0 +1,5 @@
+# egui_kittest snapshot artifacts — commit only the baseline `*.png`.
+# Failing runs write these alongside the baseline; they are transient.
+*.new.png
+*.diff.png
+*.old.png

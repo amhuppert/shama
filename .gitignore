@@ -11,3 +11,5 @@ Shama-handoff.zip
 
 # scratch orchestration scripts (not project source)
 .shama-*.js
+
+.worktrees/

@@ -53,6 +53,51 @@ colocated in each module behind `#[cfg(test)]`; cross-module integration tests
 live in `tests/` (history bootstrap/wipe, prompt-vector parity, the `serve`
 HTTP suite, and the headless record→transcribe→clean pipeline trace).
 
+## Install (global)
+
+A production install is a release binary on a **stable** path plus a LaunchAgent
+that points at it. The agent bakes in the absolute path resolved via
+`std::env::current_exe()` at install time
+([`platform::macos::launch_agent`](src/platform/macos/launch_agent.rs)), so the
+binary must live at its final home **before** you run Setup — move it afterward
+and launchd keeps launching the old path.
+
+```sh
+cargo install --path .   # release profile (LTO, stripped) → ~/.cargo/bin/shama
+```
+
+`~/.cargo/bin` is on `$PATH` and survives `cargo clean` (unlike
+`target/release/`). Launch it once and complete **Setup**, which does the two
+things that make the install resident:
+
+- stores the OpenAI key in the Keychain (`shama` / `openai`) — a release build
+  does **not** read `OPENAI_API_KEY` from the env unless
+  `VOICE_TO_TEXT_DEV_ENV_FALLBACK=1` (§ 4.0.2);
+- writes the LaunchAgent (see **LaunchAgent install** below) so Shama starts at
+  login.
+
+```sh
+shama   # first launch opens the Setup window
+```
+
+To install into `/usr/local/bin` instead of `~/.cargo/bin`:
+
+```sh
+cargo build --release
+sudo install -m 755 target/release/shama /usr/local/bin/shama   # sudo only if not writable
+```
+
+### Update
+
+```sh
+cargo install --path . --force                              # rebuild + replace in place
+launchctl kickstart -k gui/$(id -u)/com.alexhuppert.shama   # restart the resident agent
+```
+
+`--force` reuses the same path, so the existing LaunchAgent stays valid — no
+Setup re-run needed. (`kickstart` reports "no such process" if the agent isn't
+loaded yet; just launch `shama` to start it.)
+
 ## Dev loop (running the resident app locally)
 
 Shama enforces **single-instance** execution via a Unix-domain socket

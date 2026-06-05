@@ -1372,7 +1372,9 @@ impl ShamaApp {
                 }
             }
             UiEvent::ActiveProjectChanged => {
-                // Tray radio + indicator name need to re-resolve.
+                // Invalidate the tray cache so the active-project radio re-checks.
+                // (The indicator pill + idle surface re-resolve the project name
+                // from the registry on every render, so they need nothing here.)
                 self.last_tray_model = None;
             }
             UiEvent::Error { .. } => {
@@ -1479,9 +1481,20 @@ impl ShamaApp {
     #[allow(deprecated)]
     fn render_indicator(&mut self, ctx: &egui::Context) {
         let state = self.services.state_rx.borrow().clone();
-        let Some(model) = ui::indicator::PillModel::from_state(&state) else {
+        let Some(mut model) = ui::indicator::PillModel::from_state(&state) else {
             return; // pill hidden in this phase → viewport not shown this frame
         };
+        // The actor clears `active_project_name` on every project switch (name
+        // resolution is deferred to this L4 layer); re-resolve it from the live
+        // registry so the pill footer shows the active project's name instead of
+        // falling back to "(no project)" after a switch.
+        if let Ok(ps) = self.services.projects.read() {
+            if let Some(name) =
+                ui::viewmodel::indicator_project_name(state.active_project_id.as_deref(), &ps)
+            {
+                model.project_name = Some(name);
+            }
+        }
         let viewport_id = egui::ViewportId::from_hash_of("shama-indicator");
         let width = ui::indicator::MIN_WIDTH + 28.0;
         let mut builder = egui::ViewportBuilder::default()
@@ -2151,7 +2164,19 @@ impl eframe::App for ShamaApp {
             ui.label("Running in the menu bar. Use the global hotkeys to record.");
             ui.add_space(8.0);
             ui.label(format!("Phase: {:?}", state.phase));
-            if let Some(name) = &state.active_project_name {
+            // Re-resolve from the registry (same reason as the pill footer): the
+            // actor clears `active_project_name` on switch, so reading it directly
+            // would drop the label after the user changes projects.
+            let active_name = self
+                .services
+                .projects
+                .read()
+                .ok()
+                .and_then(|ps| {
+                    ui::viewmodel::indicator_project_name(state.active_project_id.as_deref(), &ps)
+                })
+                .or_else(|| state.active_project_name.clone());
+            if let Some(name) = active_name {
                 ui.label(format!("Active project: {name}"));
             }
             if let Some(diag) = &self.services.bind_diagnostic {

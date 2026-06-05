@@ -329,18 +329,29 @@ pub fn show_history(
         });
 
     // --- Footer ---
+    // `.hist-foot` is `[lock · retention · path] [flex spacer] Clear history`.
+    // Pin the danger button to the right FIRST, then lay the hint group out in
+    // the remaining width with truncation — otherwise the long storage path
+    // (an unwrapped `ui.horizontal` child) widens the row and renders *under* the
+    // right-pinned button (the footer-overflow class; see correction.rs).
     ui.separator();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        let (lr, _) = ui.allocate_exact_size(egui::Vec2::splat(13.0), egui::Sense::hover());
-        icons::paint(ui.painter(), Glyph::Lock, lr, text::TERTIARY);
-        widgets::hint(ui, &format!("Retention: {retention_label}"));
-        widgets::hint(ui, "·");
-        widgets::hint(ui, &format!("Stored at {STORAGE_PATH}"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::button(ui, "Clear history", BtnVariant::Danger, BtnSize::Small, true).clicked() {
                 action = Some(HistoryAction::Clear);
             }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                // Truncate the path with an ellipsis instead of letting it run
+                // under the button (single-line footer → truncate, not wrap).
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                let (lr, _) = ui.allocate_exact_size(egui::Vec2::splat(13.0), egui::Sense::hover());
+                icons::paint(ui.painter(), Glyph::Lock, lr, text::TERTIARY);
+                widgets::hint(ui, &format!("Retention: {retention_label}"));
+                widgets::hint(ui, "·");
+                widgets::hint(ui, &format!("Stored at {STORAGE_PATH}"));
+            });
         });
     });
 

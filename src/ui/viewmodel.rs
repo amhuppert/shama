@@ -93,6 +93,24 @@ pub fn resolve_project(
     }
 }
 
+/// Re-resolve the **live** active-project display name (for the indicator pill
+/// footer + the idle root surface) from the registry.
+///
+/// `Actor::on_set_active_project` clears `AppState::active_project_name` on every
+/// switch — name resolution is deliberately deferred to this L4/L5 layer — and
+/// the pill's `PillModel::from_state` only reads that now-`None` field. So the
+/// rendering layer must recover the name here from the still-present
+/// `active_project_id`. Returns the registered project's name, or `None`
+/// (→ the footer's "(no project)" fallback) when there is no active project or
+/// its id is no longer registered. Unlike [`resolve_project`], a removed id maps
+/// to `None` (not the raw id) because you can never *switch to* a removed
+/// project — the registry poll clears it (FR-G4.7) — so any unresolved id here
+/// is treated as "no project".
+pub fn indicator_project_name(active_id: Option<&str>, projects: &[ValidProject]) -> Option<String> {
+    let id = active_id?;
+    projects.iter().find(|p| p.id == id).map(|p| p.name.clone())
+}
+
 // ===========================================================================
 // History row projection.
 // ===========================================================================
@@ -414,6 +432,23 @@ mod tests {
         assert_eq!(resolve_project(Some("gone"), &projects), (Some("gone".into()), true));
         // No project.
         assert_eq!(resolve_project(None, &projects), (None, false));
+    }
+
+    #[test]
+    fn indicator_name_reresolves_active_project_from_registry() {
+        // The fix for the "pill shows (no project) after a tray switch" bug: the
+        // actor leaves active_project_name = None post-switch, so the indicator
+        // recovers the name from the registry by the (still-present) id.
+        let projects = vec![vp("ai-resources", "AI Resources")];
+        assert_eq!(
+            indicator_project_name(Some("ai-resources"), &projects).as_deref(),
+            Some("AI Resources")
+        );
+        // No active project → None → footer renders "(no project)".
+        assert_eq!(indicator_project_name(None, &projects), None);
+        // An id not in the registry (e.g. a just-removed project) → None, not the
+        // raw id (you can't be actively recording into a removed project).
+        assert_eq!(indicator_project_name(Some("gone"), &projects), None);
     }
 
     fn session(id: i64, status: SessionStatus, mode: SessionMode) -> Session {

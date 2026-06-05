@@ -17,56 +17,14 @@
 //! baseline so the diff is eyeballable (by a human or an agent via Read).
 
 use egui_kittest::kittest::Queryable; // brings get_by_label/get_by_role into scope
-use egui_kittest::Harness;
 
 use shama::domain::ids::Mode;
 use shama::ui::correction::{
     show_correction, CorrectionAction, CorrectionFlags, CorrectionState, CorrectionTarget,
 };
-use shama::ui::theme;
 
-/// `pixels_per_point` for snapshot tests: 2× for retina-crisp, agent-legible PNGs.
-const SNAPSHOT_PPP: f32 = 2.0;
-/// `pixels_per_point` for interaction tests: must be 1.0. egui scales the
-/// AccessKit bounds it emits by `pixels_per_point`, but `kittest` feeds
-/// `node.rect().center()` back as *logical* pointer coordinates — so at any
-/// ppp ≠ 1.0 simulated clicks land at the wrong place and never register.
-const INTERACTION_PPP: f32 = 1.0;
-
-/// Build a [`Harness`] that hosts a surface exactly the way the real app does:
-/// a full-bleed [`egui::CentralPanel`] inside a fixed-size viewport, with the
-/// Shama design system installed. Mirrors `main.rs`'s correction viewport so the
-/// screenshot is faithful to production layout (the `right_to_left` header/footer
-/// anchor to the real window width instead of overflowing an unbounded panel).
-///
-/// The brand theme (fonts/visuals/spacing) must be on the [`egui::Context`]
-/// before any surface lays out text in a named brand family, so we install it on
-/// the first frame and skip drawing that frame (named families don't exist until
-/// `set_fonts` lands); [`Harness::run`] then loops until the themed UI settles.
-fn themed_harness<'a>(
-    size: egui::Vec2,
-    pixels_per_point: f32,
-    mut draw: impl FnMut(&mut egui::Ui) + 'a,
-) -> Harness<'a> {
-    let mut installed = false;
-    #[allow(deprecated)] // ctx-based `build` is the only entry that exposes a CentralPanel
-    let mut harness = Harness::builder()
-        .with_size(size)
-        .with_pixels_per_point(pixels_per_point)
-        .build(move |ctx| {
-            if !installed {
-                theme::install_theme(ctx);
-                installed = true;
-                ctx.request_repaint();
-                return;
-            }
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(theme::bg::SURFACE))
-                .show(ctx, |ui| draw(ui));
-        });
-    harness.run();
-    harness
-}
+mod ui_harness;
+use ui_harness::{themed_harness, INTERACTION_PPP, SNAPSHOT_PPP};
 
 /// A representative target for the Correction window.
 fn sample_target() -> CorrectionTarget {

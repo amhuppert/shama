@@ -98,13 +98,17 @@ pub struct ActorBackends {
 }
 
 /// Audio captured for a recording, already normalized + encoded to WAV by the
-/// time it reaches the pipeline. The actor's audio-drain stage produces this;
-/// tests inject it directly via [`StateActor::supply_audio`] so the §16.1 traces
-/// don't need a `cpal` device (spec § 16.4 "CI does not exercise the cpal path").
+/// time it reaches the pipeline for native capture. The serve API can inject
+/// other OpenAI-supported formats and carries their metadata alongside the
+/// bytes. Tests inject it directly via [`StateActor::supply_audio`] so the
+/// §16.1 traces don't need a `cpal` device (spec § 16.4 "CI does not exercise
+/// the cpal path").
 #[derive(Clone, Debug)]
 pub struct CapturedAudio {
-    /// Encoded WAV bytes for the transcription backend.
-    pub wav: Vec<u8>,
+    /// Encoded bytes for the transcription backend.
+    pub bytes: Vec<u8>,
+    /// Canonical filename/MIME for those bytes.
+    pub format: crate::audio::AudioFormat,
     /// Normalized capture duration in ms (drives the FR-G5.9 sub-300 ms discard).
     pub duration_ms: u64,
     /// Diagnostics from normalization (e.g. saturation count) to persist.
@@ -112,11 +116,26 @@ pub struct CapturedAudio {
 }
 
 impl CapturedAudio {
-    /// A trivially-usable clip (≥ 300 ms) for tests/serve callers that already
-    /// hold WAV bytes.
+    /// A trivially-usable clip (≥ 300 ms) for tests that already hold WAV bytes.
     pub fn from_wav(wav: Vec<u8>, duration_ms: u64) -> Self {
         CapturedAudio {
-            wav,
+            bytes: wav,
+            format: crate::audio::AudioFormat::wav(),
+            duration_ms,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// A trivially-usable clip (≥ 300 ms) for serve callers that already hold
+    /// encoded audio bytes plus upload-derived metadata.
+    pub fn from_upload(
+        bytes: Vec<u8>,
+        format: crate::audio::AudioFormat,
+        duration_ms: u64,
+    ) -> Self {
+        CapturedAudio {
+            bytes,
+            format,
             duration_ms,
             diagnostics: Vec::new(),
         }
@@ -508,7 +527,8 @@ impl StateActor {
         // The drain stage (above) or a test's `supply_audio` supplies the audio.
         // If none was supplied (e.g. zero captured frames), treat as sub-min.
         let audio = self.captured.take().unwrap_or_else(|| CapturedAudio {
-            wav: Vec::new(),
+            bytes: Vec::new(),
+            format: crate::audio::AudioFormat::wav(),
             duration_ms: 0,
             diagnostics: vec!["no audio captured".into()],
         });
@@ -565,7 +585,8 @@ impl StateActor {
             diagnostics.push(d);
         }
         Ok(CapturedAudio {
-            wav: encoded.bytes().to_vec(),
+            bytes: encoded.bytes().to_vec(),
+            format: crate::audio::AudioFormat::wav(),
             duration_ms: norm.duration_ms,
             diagnostics,
         })
@@ -607,7 +628,8 @@ impl StateActor {
         // Safe diagnostic (length + duration only, never the bytes) so future
         // audio issues — e.g. an empty WAV reaching OpenAI — are diagnosable.
         tracing::debug!(
-            wav_bytes = audio.wav.len(),
+            audio_bytes = audio.bytes.len(),
+            audio_mime = audio.format.mime,
             duration_ms = audio.duration_ms,
             "submitting audio for transcription"
         );
@@ -616,8 +638,9 @@ impl StateActor {
             let ctx = TranscriptionContext {
                 vocabulary_prompt: vocab.as_deref(),
                 language_hint: None,
+                audio_format: audio.format,
             };
-            let fut = backend.transcribe(AudioBytes(audio.wav.clone()), &ctx, job.cancel.clone());
+            let fut = backend.transcribe(AudioBytes(audio.bytes.clone()), &ctx, job.cancel.clone());
             self.await_stage(fut, &job.cancel).await
         };
 
@@ -1091,7 +1114,8 @@ impl StateActor {
             }
         } else {
             self.correction_audio.take().unwrap_or_else(|| CapturedAudio {
-                wav: Vec::new(),
+                bytes: Vec::new(),
+                format: crate::audio::AudioFormat::wav(),
                 duration_ms: 0,
                 diagnostics: Vec::new(),
             })
@@ -1108,8 +1132,9 @@ impl StateActor {
             let ctx_t = TranscriptionContext {
                 vocabulary_prompt: ctx.transcription_prompt.as_deref(),
                 language_hint: None,
+                audio_format: audio.format,
             };
-            let fut = backend.transcribe(AudioBytes(audio.wav.clone()), &ctx_t, cancel.clone());
+            let fut = backend.transcribe(AudioBytes(audio.bytes.clone()), &ctx_t, cancel.clone());
             self.await_stage(fut, &cancel).await
         };
 
@@ -1455,10 +1480,14 @@ impl StateActor {
         self.job = Some(job.clone());
         self.serve_reply = Some(req.reply);
 
-        // Serve audio arrives fully-formed (the WAV payload). Sub-300 ms guard
-        // still applies, but the duration is unknown here; serve clips are
-        // assumed valid (the client recorded deliberately).
-        let audio = CapturedAudio::from_wav(req.audio_wav, self.config.settings.recording.min_capture_ms);
+        // Serve audio arrives fully-formed. Sub-300 ms guard still applies, but
+        // the duration is unknown here; serve clips are assumed valid (the
+        // client recorded deliberately).
+        let audio = CapturedAudio::from_upload(
+            req.audio,
+            req.audio_format,
+            self.config.settings.recording.min_capture_ms,
+        );
         self.set_phase(Phase::Recording); // brief; run_normal_pipeline advances it
         // The `context` form field (FR-G10.3) flows into file-mode cleanup.
         self.run_normal_pipeline(job, audio, req.context).await;
@@ -2710,7 +2739,8 @@ mod tests {
         let mut h = HarnessBuilder::new().build().await;
         let (tx, rx) = tokio::sync::oneshot::channel();
         h.send(Command::ServeTranscribe(ServeTranscribe {
-            audio_wav: vec![1, 2, 3, 4],
+            audio: vec![1, 2, 3, 4],
+            audio_format: crate::audio::AudioFormat::wav(),
             project_path: None,
             context: None,
             reply: tx,
@@ -2734,7 +2764,8 @@ mod tests {
         h.send(Command::StartRecording(Mode::Clipboard)).await;
         let (tx, rx) = tokio::sync::oneshot::channel();
         h.send(Command::ServeTranscribe(ServeTranscribe {
-            audio_wav: vec![1, 2, 3, 4],
+            audio: vec![1, 2, 3, 4],
+            audio_format: crate::audio::AudioFormat::wav(),
             project_path: None,
             context: None,
             reply: tx,
@@ -2757,7 +2788,8 @@ mod tests {
         let mut h = HarnessBuilder::new().build().await;
         let (tx, rx) = tokio::sync::oneshot::channel();
         h.send(Command::ServeTranscribe(ServeTranscribe {
-            audio_wav: vec![1, 2, 3, 4],
+            audio: vec![1, 2, 3, 4],
+            audio_format: crate::audio::AudioFormat::wav(),
             project_path: None,
             context: Some("# Doc\n\nEarlier paragraph.".to_string()),
             reply: tx,
@@ -2782,7 +2814,8 @@ mod tests {
         let mut h = HarnessBuilder::new().build().await;
         let (tx, rx) = tokio::sync::oneshot::channel();
         h.send(Command::ServeTranscribe(ServeTranscribe {
-            audio_wav: vec![1, 2, 3, 4],
+            audio: vec![1, 2, 3, 4],
+            audio_format: crate::audio::AudioFormat::wav(),
             project_path: None,
             context: None,
             reply: tx,

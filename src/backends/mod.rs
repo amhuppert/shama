@@ -9,6 +9,7 @@
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
+use crate::audio::AudioFormat;
 use crate::domain::prompt::PersistedPromptInputs;
 use crate::domain::snapshot::RecordingConfigSnapshot;
 use crate::error::Result;
@@ -16,7 +17,7 @@ use crate::error::Result;
 pub mod claude_cli;
 pub mod openai;
 
-/// Raw WAV bytes handed to a transcription backend.
+/// Raw audio bytes handed to a transcription backend.
 #[derive(Clone, Debug)]
 pub struct AudioBytes(pub Vec<u8>);
 
@@ -30,6 +31,9 @@ pub struct TranscriptionContext<'a> {
     pub vocabulary_prompt: Option<&'a str>,
     /// Optional language hint (unused by the gpt-4o-transcribe default path).
     pub language_hint: Option<&'a str>,
+    /// Canonical filename/MIME for the audio bytes. Native capture is WAV;
+    /// `serve` uploads preserve the legacy client format.
+    pub audio_format: AudioFormat,
 }
 
 /// Inputs to a cleanup backend (spec § 6).
@@ -198,6 +202,7 @@ mod tests {
         let ctx = TranscriptionContext {
             vocabulary_prompt: Some("Domain vocabulary: Shama."),
             language_hint: None,
+            audio_format: AudioFormat::wav(),
         };
         let out = t
             .transcribe(AudioBytes(vec![]), &ctx, CancellationToken::new())
@@ -218,6 +223,7 @@ mod tests {
         let ctx = TranscriptionContext {
             vocabulary_prompt: None,
             language_hint: None,
+            audio_format: AudioFormat::wav(),
         };
         let err = t.transcribe(AudioBytes(vec![]), &ctx, cancel).await;
         assert!(matches!(err, Err(crate::error::AppError::Cancelled)));

@@ -7,6 +7,7 @@
 use tokio::sync::oneshot;
 
 use super::ids::{Mode, ProjectId};
+use crate::audio::AudioFormat;
 use crate::error::Result;
 
 /// The `200 application/json` body returned by `POST /transcribe` (FR-G10.3).
@@ -35,8 +36,10 @@ pub enum ServeStatus {
 /// (FR-G10.2) by replying `Err(AppError::Other(..))` — the handler maps states.
 #[derive(Debug)]
 pub struct ServeTranscribe {
-    /// The WAV payload from the multipart `audio` field.
-    pub audio_wav: Vec<u8>,
+    /// The payload from the multipart `audio` field.
+    pub audio: Vec<u8>,
+    /// Canonical filename/MIME derived from the uploaded filename/content type.
+    pub audio_format: AudioFormat,
     /// Optional `projectPath` form field (FR-G10.6). When set and unregistered,
     /// a one-off snapshot is built and the registry is not mutated.
     pub project_path: Option<String>,
@@ -95,14 +98,16 @@ mod tests {
     fn serve_transcribe_reply_channel_works() {
         let (tx, rx) = oneshot::channel();
         let cmd = Command::ServeTranscribe(ServeTranscribe {
-            audio_wav: vec![1, 2, 3],
+            audio: vec![1, 2, 3],
+            audio_format: AudioFormat::wav(),
             project_path: None,
             context: None,
             reply: tx,
         });
         // Drive the reply from the "actor" side.
         if let Command::ServeTranscribe(st) = cmd {
-            assert_eq!(st.audio_wav, vec![1, 2, 3]);
+            assert_eq!(st.audio, vec![1, 2, 3]);
+            assert_eq!(st.audio_format, AudioFormat::wav());
             st.reply
                 .send(Ok(ServeTranscribeResponse {
                     raw_text: "r".into(),

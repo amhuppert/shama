@@ -1,11 +1,11 @@
 //! `OpenAiTranscription` — the v1 [`TranscriptionBackend`] (spec § 6, FR-G5.2,
 //! FR-G5.11).
 //!
-//! POSTs the normalized WAV to `…/v1/audio/transcriptions` with
+//! POSTs audio to `…/v1/audio/transcriptions` with
 //! `model=gpt-4o-transcribe` and `response_format=text`, attaching the
-//! vocabulary prompt from L1 when present (parity with the TS `transcriber.ts`:
-//! file part named `audio.wav`, mime `audio/wav`, and `prompt` only when
-//! non-empty).
+//! vocabulary prompt from L1 when present. Native capture is normalized WAV;
+//! serve uploads preserve the filename/MIME mapping from the legacy TS
+//! `transcriber.ts`, and `prompt` is sent only when non-empty.
 //!
 //! ## DI seam (testability, CLAUDE.md)
 //!
@@ -30,9 +30,9 @@ use crate::error::{AppError, Result};
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 /// The v1 transcription model (FR-G5.2).
 pub const MODEL: &str = "gpt-4o-transcribe";
-/// Multipart filename used for the audio part (parity with TS `transcriber.ts`).
+/// Default multipart filename used for normalized native WAV capture.
 pub const AUDIO_FILENAME: &str = "audio.wav";
-/// MIME for the audio part (parity with TS `DEFAULT_MIME`).
+/// Default MIME for normalized native WAV capture.
 pub const AUDIO_MIME: &str = "audio/wav";
 
 /// Tunable transcription request policy (spec FR-G5.11; `transcription.*` in
@@ -215,8 +215,8 @@ impl OpenAiTranscription {
             api_key: self.api_key.clone(),
             model: MODEL,
             response_format: "text",
-            filename: AUDIO_FILENAME,
-            mime: AUDIO_MIME,
+            filename: ctx.audio_format.filename,
+            mime: ctx.audio_format.mime,
             prompt,
             audio: audio.0,
         }
@@ -500,6 +500,7 @@ mod tests {
         TranscriptionContext {
             vocabulary_prompt: v,
             language_hint: None,
+            audio_format: crate::audio::AudioFormat::wav(),
         }
     }
 
@@ -527,6 +528,23 @@ mod tests {
             seen.prompt.as_deref(),
             Some("Accurately transcribe the spoken audio. Domain vocabulary: Shama.")
         );
+    }
+
+    #[tokio::test]
+    async fn builds_request_with_supplied_audio_format() {
+        let (b, exec, _) = backend(vec![ok_resp("hi")], TranscriptionPolicy::default());
+        let mut ctx = ctx_with_vocab(None);
+        ctx.audio_format =
+            crate::audio::AudioFormat::from_upload(Some("recording.webm"), Some("audio/webm"));
+
+        b.transcribe(AudioBytes(vec![0x1a, 0x45, 0xdf, 0xa3]), &ctx, CancellationToken::new())
+            .await
+            .unwrap();
+
+        let seen = &exec.seen.lock().unwrap()[0];
+        assert_eq!(seen.filename, "audio.webm");
+        assert_eq!(seen.mime, "audio/webm");
+        assert_eq!(seen.audio, vec![0x1a, 0x45, 0xdf, 0xa3]);
     }
 
     #[tokio::test]

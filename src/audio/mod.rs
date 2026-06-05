@@ -11,6 +11,100 @@ pub mod capture;
 pub mod encode;
 pub mod normalize;
 
+/// Canonical audio metadata for the OpenAI transcription multipart `file` part.
+///
+/// Native capture is always normalized to WAV, but the `serve` API must preserve
+/// legacy upload formats such as WebM/Opus. The canonical filename mirrors the
+/// legacy TS `getMimeInfo` mapping (`recording.webm` is forwarded as
+/// `audio.webm`, not forced to `audio.wav`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub filename: &'static str,
+    pub mime: &'static str,
+    pub extension: &'static str,
+}
+
+impl AudioFormat {
+    pub const fn wav() -> Self {
+        AudioFormat {
+            filename: "audio.wav",
+            mime: "audio/wav",
+            extension: "wav",
+        }
+    }
+
+    pub fn from_upload(filename: Option<&str>, content_type: Option<&str>) -> Self {
+        filename
+            .and_then(Self::from_filename)
+            .or_else(|| content_type.and_then(Self::from_mime))
+            .unwrap_or_default()
+    }
+
+    pub fn from_filename(filename: &str) -> Option<Self> {
+        std::path::Path::new(filename)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(Self::from_extension)
+    }
+
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "wav" | "wave" => Some(Self::wav()),
+            "webm" => Some(AudioFormat {
+                filename: "audio.webm",
+                mime: "audio/webm",
+                extension: "webm",
+            }),
+            "mp3" => Some(AudioFormat {
+                filename: "audio.mp3",
+                mime: "audio/mpeg",
+                extension: "mp3",
+            }),
+            "ogg" => Some(AudioFormat {
+                filename: "audio.ogg",
+                mime: "audio/ogg",
+                extension: "ogg",
+            }),
+            "flac" => Some(AudioFormat {
+                filename: "audio.flac",
+                mime: "audio/flac",
+                extension: "flac",
+            }),
+            "m4a" => Some(AudioFormat {
+                filename: "audio.m4a",
+                mime: "audio/mp4",
+                extension: "m4a",
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn from_mime(mime: &str) -> Option<Self> {
+        match mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "audio/wav" | "audio/wave" | "audio/x-wav" => Some(Self::wav()),
+            "audio/webm" => Self::from_extension("webm"),
+            "audio/mpeg" | "audio/mp3" => Self::from_extension("mp3"),
+            "audio/ogg" => Self::from_extension("ogg"),
+            "audio/flac" => Self::from_extension("flac"),
+            "audio/mp4" | "audio/m4a" => Self::from_extension("m4a"),
+            _ => None,
+        }
+    }
+}
+
+impl Default for AudioFormat {
+    fn default() -> Self {
+        Self::wav()
+    }
+}
+
 /// The raw sample format of a capture buffer handed to normalization.
 ///
 /// Type-safe over the formats `cpal` can deliver (FR-G5.1 normalizes all of
@@ -42,3 +136,39 @@ pub use encode::{encode_wav_16k_mono, EncodedWav};
 pub use normalize::{
     is_below_min_capture, normalize_to_pcm16_16k_mono, NormalizedAudio, TARGET_SAMPLE_RATE,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::AudioFormat;
+
+    #[test]
+    fn upload_format_matches_legacy_extension_map() {
+        let cases = [
+            ("clip.wav", "audio.wav", "audio/wav"),
+            ("clip.webm", "audio.webm", "audio/webm"),
+            ("clip.mp3", "audio.mp3", "audio/mpeg"),
+            ("clip.ogg", "audio.ogg", "audio/ogg"),
+            ("clip.flac", "audio.flac", "audio/flac"),
+            ("clip.m4a", "audio.m4a", "audio/mp4"),
+        ];
+
+        for (upload, expected_name, expected_mime) in cases {
+            let got = AudioFormat::from_upload(Some(upload), None);
+            assert_eq!(got.filename, expected_name, "{upload}");
+            assert_eq!(got.mime, expected_mime, "{upload}");
+        }
+    }
+
+    #[test]
+    fn upload_format_prefers_filename_and_falls_back_to_mime_then_wav() {
+        let by_name = AudioFormat::from_upload(Some("clip.webm"), Some("audio/wav"));
+        assert_eq!(by_name.filename, "audio.webm");
+        assert_eq!(by_name.mime, "audio/webm");
+
+        let by_mime = AudioFormat::from_upload(Some("clip"), Some("audio/ogg"));
+        assert_eq!(by_mime.filename, "audio.ogg");
+        assert_eq!(by_mime.mime, "audio/ogg");
+
+        assert_eq!(AudioFormat::from_upload(Some("clip.bin"), None), AudioFormat::wav());
+    }
+}

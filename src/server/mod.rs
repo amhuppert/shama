@@ -8,7 +8,7 @@
 //! pipeline is active is rejected with `409 Conflict`.
 //!
 //! # Endpoints (FR-G10.3)
-//! - `POST /transcribe` — multipart (`audio` required WAV; `projectPath`
+//! - `POST /transcribe` — multipart (`audio` required; `projectPath`
 //!   optional). On success returns the **GUI** shape `{ rawText, cleanText,
 //!   status, sessionId }` — intentionally *not* the legacy `{ text }`. Errors:
 //!   `400` (missing/invalid audio), `409` (concurrent attempt), `5xx`
@@ -23,10 +23,10 @@
 //! local `serve` clients keep working.
 //!
 //! # Temp files (NFR-G8)
-//! The multipart `audio` payload is spooled to a temp WAV so the request body is
+//! The multipart `audio` payload is spooled to a temp file so the request body is
 //! not held wholly in memory longer than necessary, then read back into the
 //! in-memory [`ServeTranscribe`] payload. The temp file is removed on **every**
-//! path (success, error, panic) via a [`TempWav`] drop guard.
+//! path (success, error, panic) via a [`TempUpload`] drop guard.
 //!
 //! # Bind failure (FR-G10.8)
 //! A bind failure does not crash the app and does not stop the hotkeys; it is
@@ -47,6 +47,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::audio::AudioFormat;
 use crate::config::ServeSettings;
 use crate::domain::commands::{Command, ServeStatus, ServeTranscribe, ServeTranscribeResponse};
 use crate::domain::state::AppState;
@@ -97,7 +98,7 @@ impl ServerState {
         }
     }
 
-    /// Override the temp directory (tests assert no temp WAVs leak, §16.4.1/9).
+    /// Override the temp directory (tests assert no temp uploads leak, §16.4.1/9).
     pub fn with_temp_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.temp_dir = Arc::from(dir.into().as_path());
         self
@@ -247,12 +248,13 @@ async fn handle_fallback() -> Response {
 // ---------------------------------------------------------------------------
 
 /// `POST /transcribe` — the full FR-G10.3 surface. Parses the multipart form,
-/// spools `audio` to a temp WAV (cleaned on all paths), funnels a
+/// spools `audio` to a temp file (cleaned on all paths), funnels a
 /// [`Command::ServeTranscribe`] through the actor, and maps the durable result
 /// (or 409 conflict / 5xx failure) to the HTTP response.
 async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipart) -> Response {
     // --- Parse multipart: `audio` (required) + `projectPath` + `context`. ---
     let mut audio_bytes: Option<Vec<u8>> = None;
+    let mut audio_format = AudioFormat::wav();
     let mut project_path: Option<String> = None;
     let mut context: Option<String> = None;
 
@@ -261,16 +263,25 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
             Ok(Some(field)) => {
                 let name = field.name().map(str::to_owned);
                 match name.as_deref() {
-                    Some("audio") => match field.bytes().await {
-                        Ok(b) => audio_bytes = Some(b.to_vec()),
-                        Err(e) => {
-                            return error_response(
-                                StatusCode::BAD_REQUEST,
-                                &format!("invalid audio field: {e}"),
-                                None,
-                            );
+                    Some("audio") => {
+                        let filename = field.file_name().map(str::to_owned);
+                        let content_type = field.content_type().map(str::to_owned);
+                        let format =
+                            AudioFormat::from_upload(filename.as_deref(), content_type.as_deref());
+                        match field.bytes().await {
+                            Ok(b) => {
+                                audio_bytes = Some(b.to_vec());
+                                audio_format = format;
+                            }
+                            Err(e) => {
+                                return error_response(
+                                    StatusCode::BAD_REQUEST,
+                                    &format!("invalid audio field: {e}"),
+                                    None,
+                                );
+                            }
                         }
-                    },
+                    }
                     Some("projectPath") => {
                         if let Ok(t) = field.text().await {
                             let t = t.trim().to_string();
@@ -313,11 +324,11 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
         return error_response(StatusCode::BAD_REQUEST, "Missing audio file", None);
     };
 
-    // NFR-G8: spool to a temp WAV cleaned on every return path. The actor takes
+    // NFR-G8: spool to a temp file cleaned on every return path. The actor takes
     // in-memory bytes, so we read it straight back — the temp file exists only
     // to mirror the TS lifecycle and to bound on-disk residue to one guarded
     // file (proves the §16.4.1/9 cleanup assertion).
-    let temp = match TempWav::write(&st.temp_dir, &audio) {
+    let temp = match TempUpload::write(&st.temp_dir, &audio, audio_format) {
         Ok(t) => t,
         Err(e) => {
             return error_response(
@@ -327,7 +338,7 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
             );
         }
     };
-    let wav = match temp.read() {
+    let spooled_audio = match temp.read() {
         Ok(b) => b,
         Err(e) => {
             // `temp` drops here → file removed.
@@ -342,7 +353,8 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
     // --- Funnel through the actor (single pipeline, FR-G10.2). ---
     let (reply_tx, reply_rx) = oneshot::channel();
     let cmd = Command::ServeTranscribe(ServeTranscribe {
-        audio_wav: wav,
+        audio: spooled_audio,
+        audio_format,
         project_path,
         context,
         reply: reply_tx,
@@ -369,7 +381,7 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
             )
         }
     };
-    // `temp` drops at end of scope → the spooled WAV is removed on every path
+    // `temp` drops at end of scope → the spooled upload is removed on every path
     // (success, 409, 5xx, cancellation).
     drop(temp);
     resp
@@ -493,26 +505,31 @@ fn display_state_from_token(token: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Temp-WAV spool guard (NFR-G8): removed on Drop on every path.
+// Temp-upload spool guard (NFR-G8): removed on Drop on every path.
 // ---------------------------------------------------------------------------
 
 /// A spooled upload temp file that deletes itself on drop. Bounds on-disk
 /// residue to one guarded file regardless of the request outcome (§16.4.1/9).
-struct TempWav {
+struct TempUpload {
     path: std::path::PathBuf,
 }
 
-impl TempWav {
-    /// Write `bytes` to a uniquely-named `shama-serve-*.wav` in `dir`. On unix
-    /// the file is created owner-only (mode `0o600`) **before** any bytes are
-    /// written so the spooled audio is never briefly world-readable (NFR-G8 /
-    /// the FR-G10.4.a no-trust-on-disk stance).
-    fn write(dir: &std::path::Path, bytes: &[u8]) -> std::io::Result<Self> {
+impl TempUpload {
+    /// Write `bytes` to a uniquely-named `shama-serve-*.<format>` in `dir`. On
+    /// unix the file is created owner-only (mode `0o600`) **before** any bytes
+    /// are written so the spooled audio is never briefly world-readable (NFR-G8
+    /// / the FR-G10.4.a no-trust-on-disk stance).
+    fn write(
+        dir: &std::path::Path,
+        bytes: &[u8],
+        format: AudioFormat,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let name = format!(
-            "shama-serve-{}-{}.wav",
+            "shama-serve-{}-{}.{}",
             std::process::id(),
-            uuid::Uuid::new_v4().simple()
+            uuid::Uuid::new_v4().simple(),
+            format.extension
         );
         let path = dir.join(name);
 
@@ -534,7 +551,7 @@ impl TempWav {
         {
             std::fs::write(&path, bytes)?;
         }
-        Ok(TempWav { path })
+        Ok(TempUpload { path })
     }
 
     /// Read the spooled bytes back (for the in-memory actor payload).
@@ -543,7 +560,7 @@ impl TempWav {
     }
 }
 
-impl Drop for TempWav {
+impl Drop for TempUpload {
     fn drop(&mut self) {
         // Best-effort: a NotFound (already gone) is fine.
         let _ = std::fs::remove_file(&self.path);
@@ -724,6 +741,7 @@ pub async fn serve(listener: tokio::net::TcpListener, state: ServerState) -> std
 mod tests {
     use super::*;
     use crate::actor::{ActorBackends, ActorHandles, SnapshotResolver, StateActor};
+    use crate::audio::AudioFormat;
     use crate::backends::{
         AudioBytes, CleanupBackend, CleanupOutcome, FakeCleanup, FakeTranscriber, RawTranscript,
         TranscriptionBackend, TranscriptionContext,
@@ -822,6 +840,23 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct CapturingFormatTranscriber {
+        seen: Mutex<Vec<AudioFormat>>,
+    }
+    #[async_trait::async_trait]
+    impl TranscriptionBackend for CapturingFormatTranscriber {
+        async fn transcribe(
+            &self,
+            _a: AudioBytes,
+            c: &TranscriptionContext<'_>,
+            _cancel: CancellationToken,
+        ) -> Result<RawTranscript> {
+            self.seen.lock().unwrap().push(c.audio_format);
+            Ok(RawTranscript("hello world".into()))
+        }
+    }
+
     // ---- a running-actor harness (server tests need the spawned run loop) ----
 
     struct Server {
@@ -878,7 +913,7 @@ mod tests {
                 notification: notifier.clone(),
                 feedback: Arc::new(NoopSound),
                 snapshot_resolver: resolver.clone(),
-                audio_capture: None, // serve supplies a pre-formed WAV
+                audio_capture: None, // serve supplies pre-formed encoded audio
             };
             let (actor, handles): (StateActor, ActorHandles) = StateActor::new(
                 backends,
@@ -891,7 +926,7 @@ mod tests {
             // Spawn the real run loop on the Tokio runtime.
             tokio::spawn(actor.run());
 
-            // Build the server state, isolating temp WAVs in the tempdir so the
+            // Build the server state, isolating temp uploads in the tempdir so the
             // cleanup assertion (case 9) is scoped.
             // The running-server harness binds an ephemeral port directly (the
             // `serve.enabled = false` short-circuit is covered separately in
@@ -933,16 +968,55 @@ mod tests {
         }
         /// Build a multipart form with an `audio` part (+ optional projectPath).
         fn audio_form(project_path: Option<&str>) -> reqwest::multipart::Form {
-            let part = reqwest::multipart::Part::bytes(b"RIFFfake-wav-bytes".to_vec())
-                .file_name("clip.wav")
-                .mime_str("audio/wav")
-                .unwrap();
-            let mut form = reqwest::multipart::Form::new().part("audio", part);
+            let mut form =
+                Self::audio_form_with("clip.wav", "audio/wav", b"RIFFfake-wav-bytes".to_vec());
             if let Some(p) = project_path {
                 form = form.text("projectPath", p.to_string());
             }
             form
         }
+
+        fn audio_form_with(
+            filename: &'static str,
+            mime: &'static str,
+            bytes: Vec<u8>,
+        ) -> reqwest::multipart::Form {
+            let part = reqwest::multipart::Part::bytes(bytes)
+                .file_name(filename)
+                .mime_str(mime)
+                .unwrap();
+            reqwest::multipart::Form::new().part("audio", part)
+        }
+    }
+
+    #[tokio::test]
+    async fn post_transcribe_preserves_webm_upload_format() {
+        let transcriber = Arc::new(CapturingFormatTranscriber::default());
+        let srv = ServerBuilder::new()
+            .transcription(transcriber.clone())
+            .start()
+            .await;
+
+        let resp = Server::client()
+            .post(format!("{}/transcribe", srv.base))
+            .multipart(Server::audio_form_with(
+                "recording.webm",
+                "audio/webm",
+                vec![0x1a, 0x45, 0xdf, 0xa3],
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let seen = transcriber.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![AudioFormat::from_upload(
+                Some("recording.webm"),
+                Some("audio/webm")
+            )]
+        );
     }
 
     // =====================================================================
@@ -1307,7 +1381,7 @@ mod tests {
             notification: Arc::new(RecordingNotifier::default()),
             feedback: Arc::new(NoopSound),
             snapshot_resolver: Arc::new(SpyResolver::default()),
-            audio_capture: None, // serve supplies a pre-formed WAV
+            audio_capture: None, // serve supplies pre-formed encoded audio
         };
         let (actor, handles): (StateActor, ActorHandles) = StateActor::new(
             backends,
@@ -1349,11 +1423,11 @@ mod tests {
             .unwrap();
         assert!(r2.status().is_server_error());
 
-        // After both paths, the spool dir holds no temp WAVs (drop guard).
+        // After both paths, the spool dir holds no temp uploads (drop guard).
         let residue = std::fs::read_dir(&serve_dir)
             .map(|rd| rd.filter_map(|e| e.ok()).count())
             .unwrap_or(0);
-        assert_eq!(residue, 0, "spooled temp WAVs must be cleaned on all paths");
+        assert_eq!(residue, 0, "spooled temp uploads must be cleaned on all paths");
     }
 
     // =====================================================================
@@ -1432,7 +1506,7 @@ mod tests {
             notification: Arc::new(RecordingNotifier::default()),
             feedback: Arc::new(NoopSound),
             snapshot_resolver: Arc::new(SpyResolver::default()),
-            audio_capture: None, // serve supplies a pre-formed WAV
+            audio_capture: None, // serve supplies pre-formed encoded audio
         };
         let (actor, handles): (StateActor, ActorHandles) =
             StateActor::new(backends, store, AppConfig::default(), AppState::default());

@@ -39,18 +39,18 @@ Every response (success, error, and preflight) carries the [CORS headers](#cors)
 
 ### `POST /transcribe`
 
-Transcribes a WAV clip and returns the cleaned result. This is the only state-changing
+Transcribes an audio clip and returns the cleaned result. This is the only state-changing
 endpoint.
 
 **Request:** `multipart/form-data`
 
-| Field         | Required | Type            | Notes |
-|---------------|----------|-----------------|-------|
-| `audio`       | **yes**  | file (WAV bytes)| The clip to transcribe. The client is responsible for recording it. |
-| `projectPath` | no       | text (string)   | Absolute path used to resolve per-project context (see [Context resolution](#context-resolution-projectpath)). A directory, or a path ending in `voice.json`. Empty/whitespace is treated as absent. |
+| Field         | Required | Type          | Notes |
+|---------------|----------|---------------|-------|
+| `audio`       | **yes**  | file          | The clip to transcribe. Legacy formats are preserved when forwarded to OpenAI: `wav`, `webm`, `mp3`, `ogg`, `flac`, and `m4a`. Unknown extensions/content types fall back to WAV metadata. |
+| `projectPath` | no       | text (string) | Absolute path used to resolve per-project context (see [Context resolution](#context-resolution-projectpath)). A directory, or a path ending in `voice.json`. Empty/whitespace is treated as absent. |
+| `context`     | no       | text (string) | Legacy prior-output field. Non-blank values switch cleanup to file mode; blank/whitespace is treated as absent. |
 
-Unknown fields (e.g. the legacy `context` field) are accepted and ignored — the body is still
-drained so the request parses.
+Unknown fields are accepted and ignored — the body is still drained so the request parses.
 
 **Success — `200 OK`**
 
@@ -211,7 +211,7 @@ diagnostic in the Fix-dependencies panel:
 - **Loopback by default**, no authentication, no rate limiting — a deliberate v1 compatibility
   trade-off so existing local `serve` clients keep working. Anyone who can reach the port can
   spend the user's OpenAI quota.
-- The uploaded `audio` payload is spooled to a temp WAV created **owner-only (`0600`)** before
+- The uploaded `audio` payload is spooled to a temp file created **owner-only (`0600`)** before
   any bytes are written, and removed on **every** path (success, `409`, `5xx`, panic) via a
   drop guard (NFR-G8).
 - Bodies are never logged; verbose logging records byte/char counts only.
@@ -231,7 +231,7 @@ Transcribe a clip (no project context — global config only):
 
 ```bash
 curl -s -X POST http://127.0.0.1:7880/transcribe \
-  -F "audio=@clip.wav;type=audio/wav"
+  -F "audio=@clip.webm;type=audio/webm"
 # {"rawText":"...","cleanText":"...","status":"ok","sessionId":42}
 ```
 
@@ -239,7 +239,7 @@ Transcribe with per-project context:
 
 ```bash
 curl -s -X POST http://127.0.0.1:7880/transcribe \
-  -F "audio=@clip.wav;type=audio/wav" \
+  -F "audio=@clip.webm;type=audio/webm" \
   -F "projectPath=/Users/me/code/my-project"
 ```
 

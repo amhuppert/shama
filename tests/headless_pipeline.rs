@@ -9,7 +9,7 @@
 //! and a durable `ok` session lands in SQLite — the same flow `main.rs` wires.
 //!
 //! The end-to-end audio is carried via the `serve` command path
-//! ([`Command::ServeTranscribe`]) because it threads WAV bytes straight through
+//! ([`Command::ServeTranscribe`]) because it threads encoded bytes straight through
 //! the running actor's pipeline and returns the durable result over a oneshot —
 //! a true headless trace that needs no `cpal` device and no `supply_audio` hook
 //! (which is only reachable on the actor's own task). The hotkey/clipboard path
@@ -212,12 +212,13 @@ async fn record_transcribe_clean_commits_session_end_to_end() {
     h.command_tx.send(Command::Cancel).await.unwrap();
     wait_state(&mut h.state_rx, |s| s.phase == Phase::Idle).await;
 
-    // Full record→transcribe→clean→commit via the serve path (carries the WAV
+    // Full record→transcribe→clean→commit via the serve path (carries encoded audio
     // straight through the running actor and replies with the durable result).
     let (reply_tx, reply_rx) = oneshot::channel();
     h.command_tx
         .send(Command::ServeTranscribe(ServeTranscribe {
-            audio_wav: b"RIFF....headless-wav".to_vec(),
+            audio: b"RIFF....headless-wav".to_vec(),
+            audio_format: shama::audio::AudioFormat::wav(),
             project_path: None,
             context: None,
             reply: reply_tx,
@@ -293,7 +294,8 @@ async fn transcription_failure_writes_failed_row_and_errs() {
     let (reply_tx, reply_rx) = oneshot::channel();
     h.command_tx
         .send(Command::ServeTranscribe(ServeTranscribe {
-            audio_wav: b"RIFF....bad".to_vec(),
+            audio: b"RIFF....bad".to_vec(),
+            audio_format: shama::audio::AudioFormat::wav(),
             project_path: None,
             context: None,
             reply: reply_tx,

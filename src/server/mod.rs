@@ -731,6 +731,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio_util::sync::CancellationToken;
 
+    // Extra imports for the live-resolver context cases (below): the production
+    // RegistrySnapshotResolver + on-disk voice.json fixtures, so the §4.0.4
+    // layering is exercised end-to-end over real HTTP (not the SpyResolver).
+    use crate::bootstrap::RegistrySnapshotResolver;
+    use crate::domain::snapshot::{FileSource, ResolvedFileSnapshot};
+    use crate::projects::ValidProject;
+    use std::path::{Path, PathBuf};
+
     // ---- platform fakes (mirror the actor's, kept local to this module) ----
 
     #[derive(Default)]
@@ -1522,5 +1530,377 @@ mod tests {
             ..Default::default()
         })
         .is_none());
+    }
+
+    // =====================================================================
+    // Live context-resolution cases (FR-G10.6 / § 4.0.4).
+    //
+    // The §16.4.1 cases above inject a `SpyResolver`, which short-circuits the
+    // real § 4.0.4 layering. These cases instead wire the PRODUCTION
+    // `RegistrySnapshotResolver` (exactly as `main::build_services` does) over a
+    // real loopback port, with on-disk global + per-project `voice.json`
+    // fixtures, and drive real HTTP. They assert the durable
+    // `config_snapshot_json` the actor persisted — i.e. the exact resolved
+    // context a `serve` client's request produced — proving: global inheritance,
+    // global→local accumulation + ordering, dedup by resolved absolute path,
+    // scalar local-wins / global-fallback, per-request project isolation, and
+    // the `project_id = NULL` / per-request-snapshot rule (FR-G10.6).
+    //
+    // Transcription + cleanup are faked (no OpenAI/Claude) — everything else is
+    // production wiring.
+    // =====================================================================
+
+    /// On-disk `voice.json` fixture tree for the live-resolver cases.
+    ///
+    /// ```text
+    /// <root>/global/voice.json      contextFile=global-ctx.md, vocabularyFile=<shared>, claudeModel=global-model
+    /// <root>/global/global-ctx.md   "GLOBAL CONTEXT"
+    /// <root>/shared/shared-vocab.txt "sharedterm"   (referenced by global AND alpha → dedup)
+    /// <root>/alpha/voice.json       contextFile=alpha-ctx.md, vocabularyFile=<shared>, claudeModel=alpha-model
+    /// <root>/alpha/alpha-ctx.md     "ALPHA CONTEXT"
+    /// <root>/beta/voice.json        contextFile=beta-ctx.md   (no vocab / no model → inherit global)
+    /// <root>/beta/beta-ctx.md       "BETA CONTEXT"
+    /// ```
+    struct Fixtures {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixtures {
+        fn create() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+
+            let shared_vocab = root.join("shared/shared-vocab.txt");
+            write_file(&shared_vocab, "sharedterm");
+            write_file(&root.join("global/global-ctx.md"), "GLOBAL CONTEXT");
+            write_file(&root.join("alpha/alpha-ctx.md"), "ALPHA CONTEXT");
+            write_file(&root.join("beta/beta-ctx.md"), "BETA CONTEXT");
+
+            // Both global and alpha point vocabularyFile at the SAME absolute file
+            // so the resolver dedupes them to one entry (global wins, first).
+            let shared_abs = shared_vocab.to_string_lossy().into_owned();
+            write_file(
+                &root.join("global/voice.json"),
+                &serde_json::json!({
+                    "contextFile": "global-ctx.md",
+                    "vocabularyFile": shared_abs.as_str(),
+                    "claudeModel": "global-model",
+                })
+                .to_string(),
+            );
+            write_file(
+                &root.join("alpha/voice.json"),
+                &serde_json::json!({
+                    "contextFile": "alpha-ctx.md",
+                    "vocabularyFile": shared_abs.as_str(),
+                    "claudeModel": "alpha-model",
+                })
+                .to_string(),
+            );
+            // beta omits vocabularyFile + claudeModel → must inherit from global.
+            write_file(
+                &root.join("beta/voice.json"),
+                &serde_json::json!({ "contextFile": "beta-ctx.md" }).to_string(),
+            );
+
+            Fixtures { dir }
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+        fn global_voice_json(&self) -> PathBuf {
+            self.root().join("global/voice.json")
+        }
+        fn alpha_dir(&self) -> String {
+            self.root().join("alpha").to_string_lossy().into_owned()
+        }
+        fn beta_dir(&self) -> String {
+            self.root().join("beta").to_string_lossy().into_owned()
+        }
+        /// Registered projects (mirrors a populated registry). `serve` never
+        /// consults these — it reads `<projectPath>/voice.json` directly — so
+        /// their presence is exactly why a serve session's `project_id` stays
+        /// NULL despite the projects being registered (FR-G10.6).
+        fn projects(&self) -> Vec<ValidProject> {
+            vec![
+                ValidProject {
+                    id: "alpha".into(),
+                    name: "Alpha".into(),
+                    voice_json_path: self.root().join("alpha/voice.json"),
+                },
+                ValidProject {
+                    id: "beta".into(),
+                    name: "Beta".into(),
+                    voice_json_path: self.root().join("beta/voice.json"),
+                },
+            ]
+        }
+    }
+
+    fn write_file(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// A live server backed by the production resolver. Holds the store (for
+    /// durable assertions) and the tempdir guards for the server + fixtures.
+    struct LiveServer {
+        base: String,
+        store: HistoryStore,
+        _tmp: tempfile::TempDir,
+        _fixtures: Fixtures,
+    }
+
+    impl LiveServer {
+        /// Stand up server + actor + `RegistrySnapshotResolver` (global layer at
+        /// `fixtures.global_voice_json()`, registry = `fixtures.projects()`).
+        async fn start(fixtures: Fixtures) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = HistoryStore::open_at(
+                tmp.path().join("history.sqlite"),
+                tmp.path().join("history.sqlite-wal"),
+                tmp.path().join("history.sqlite-shm"),
+                Arc::new(NoopWipeNotifier),
+            )
+            .await
+            .unwrap()
+            .0;
+
+            // The PRODUCTION resolver — same type main.rs wires (bootstrap.rs).
+            let resolver = Arc::new(RegistrySnapshotResolver::new(
+                fixtures.global_voice_json(),
+                AppConfig::default(),
+                Arc::new(std::sync::RwLock::new(fixtures.projects())),
+            ));
+
+            let backends = ActorBackends {
+                transcription: Arc::new(FakeTranscriber::returning("hello world")),
+                cleanup: Arc::new(FakeCleanup::returning(CleanupOutcome::Ok {
+                    text: "Hello, world.".into(),
+                })),
+                clipboard: Arc::new(RecordingClipboard::default()),
+                notification: Arc::new(RecordingNotifier::default()),
+                feedback: Arc::new(NoopSound),
+                snapshot_resolver: resolver,
+                audio_capture: None,
+            };
+            let (actor, handles): (StateActor, ActorHandles) = StateActor::new(
+                backends,
+                store.clone(),
+                AppConfig::default(),
+                AppState::default(),
+            );
+            let command_tx = handles.command_tx.clone();
+            let state_rx = handles.state_rx.clone();
+            tokio::spawn(actor.run());
+
+            let serve_dir = tmp.path().join("serve-tmp");
+            let st = ServerState::new(command_tx, state_rx, &ServeSettings::default())
+                .with_temp_dir(&serve_dir);
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0u16))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(super::serve(listener, st));
+
+            LiveServer {
+                base: format!("http://{addr}"),
+                store,
+                _tmp: tmp,
+                _fixtures: fixtures,
+            }
+        }
+
+        /// POST `/transcribe` (optionally with `projectPath`) and return the
+        /// persisted session id (asserting a 200 GUI-shape response).
+        async fn transcribe(&self, project_path: Option<&str>) -> i64 {
+            let resp = Server::client()
+                .post(format!("{}/transcribe", self.base))
+                .multipart(Server::audio_form(project_path))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "serve transcribe should succeed");
+            resp.json::<serde_json::Value>().await.unwrap()["sessionId"]
+                .as_i64()
+                .unwrap()
+        }
+
+        /// Load + deserialize the durable `config_snapshot_json` for a session —
+        /// the resolved context the actor actually fed to the pipeline.
+        async fn snapshot(&self, session_id: i64) -> RecordingConfigSnapshot {
+            let session = self.store.get_session(session_id).await.unwrap().unwrap();
+            serde_json::from_str(session.config_snapshot_json.as_deref().unwrap()).unwrap()
+        }
+    }
+
+    /// Project a file list to `(source, contents)` pairs for order-sensitive
+    /// assertions (paths are canonicalized to /private/… on macOS, so we assert
+    /// on the layer + contents, which are unambiguous).
+    fn layered(files: &[ResolvedFileSnapshot]) -> Vec<(FileSource, Option<&str>)> {
+        files
+            .iter()
+            .map(|f| (f.source, f.contents.as_deref()))
+            .collect()
+    }
+
+    // ---------------------------------------------------------------------
+    // Live-A: projectPath=alpha — global inherited + local appended (ordered),
+    // vocab deduped by absolute path (global wins), scalar local-wins.
+    // ---------------------------------------------------------------------
+    #[tokio::test]
+    async fn live_alpha_inherits_global_appends_local_dedups_and_overrides_scalar() {
+        let srv = LiveServer::start(Fixtures::create()).await;
+        let alpha = srv._fixtures.alpha_dir();
+        let sid = srv.transcribe(Some(alpha.as_str())).await;
+        let snap = srv.snapshot(sid).await;
+
+        // contextFile: global layer first, local appended (§ 4.0.4 order).
+        assert_eq!(
+            layered(&snap.context_files),
+            vec![
+                (FileSource::Global, Some("GLOBAL CONTEXT")),
+                (FileSource::Local, Some("ALPHA CONTEXT")),
+            ],
+            "global context must be inherited and local appended after it"
+        );
+        // vocabularyFile: same absolute file in both layers → ONE entry, global
+        // wins (dedup by resolved absolute path).
+        assert_eq!(snap.vocabulary_files.len(), 1, "duplicate abs path must dedup");
+        assert_eq!(snap.vocabulary_files[0].source, FileSource::Global);
+        assert_eq!(
+            snap.vocabulary_files[0].contents.as_deref(),
+            Some("sharedterm")
+        );
+        // claudeModel: local wins over global.
+        assert_eq!(snap.claude_model.as_deref(), Some("alpha-model"));
+        // The serve path is recorded on the snapshot…
+        assert!(snap
+            .voice_json_path
+            .as_deref()
+            .unwrap()
+            .ends_with("alpha/voice.json"));
+        // …but it is NOT a registered project for serve: project_id stays NULL.
+        let session = srv.store.get_session(sid).await.unwrap().unwrap();
+        assert!(session.project_id.is_none(), "serve project_id must be NULL");
+        assert_eq!(session.mode, SessionMode::Serve);
+        assert_eq!(session.status, SessionStatus::Ok);
+    }
+
+    // ---------------------------------------------------------------------
+    // Live-B: projectPath=beta — beta omits vocab + claudeModel, so BOTH must be
+    // inherited from the global layer (inheritance when the local key is unset).
+    // ---------------------------------------------------------------------
+    #[tokio::test]
+    async fn live_beta_inherits_global_vocab_and_scalar_when_local_omits_them() {
+        let srv = LiveServer::start(Fixtures::create()).await;
+        let beta = srv._fixtures.beta_dir();
+        let sid = srv.transcribe(Some(beta.as_str())).await;
+        let snap = srv.snapshot(sid).await;
+
+        assert_eq!(
+            layered(&snap.context_files),
+            vec![
+                (FileSource::Global, Some("GLOBAL CONTEXT")),
+                (FileSource::Local, Some("BETA CONTEXT")),
+            ]
+        );
+        // beta has no vocabularyFile → inherits the global one (still source=global).
+        assert_eq!(layered(&snap.vocabulary_files), vec![(FileSource::Global, Some("sharedterm"))]);
+        // beta has no claudeModel → falls back to the global scalar.
+        assert_eq!(snap.claude_model.as_deref(), Some("global-model"));
+    }
+
+    // ---------------------------------------------------------------------
+    // Live-C: no projectPath — only the global layer applies (no local layer);
+    // voice_json_path is None; project_id NULL; mode serve.
+    // ---------------------------------------------------------------------
+    #[tokio::test]
+    async fn live_without_project_path_uses_global_layer_only() {
+        let srv = LiveServer::start(Fixtures::create()).await;
+        let sid = srv.transcribe(None).await;
+        let snap = srv.snapshot(sid).await;
+
+        assert_eq!(
+            layered(&snap.context_files),
+            vec![(FileSource::Global, Some("GLOBAL CONTEXT"))],
+            "with no projectPath only the global layer applies"
+        );
+        assert_eq!(layered(&snap.vocabulary_files), vec![(FileSource::Global, Some("sharedterm"))]);
+        assert_eq!(snap.claude_model.as_deref(), Some("global-model"));
+        assert!(snap.voice_json_path.is_none(), "no local voice.json path");
+
+        let session = srv.store.get_session(sid).await.unwrap().unwrap();
+        assert!(session.project_id.is_none());
+        assert_eq!(session.mode, SessionMode::Serve);
+    }
+
+    // ---------------------------------------------------------------------
+    // Live-D: per-request isolation — alpha, then beta, then alpha again over the
+    // SAME server each resolve their own context (no stale/shared snapshot).
+    // ---------------------------------------------------------------------
+    #[tokio::test]
+    async fn live_per_request_resolution_keeps_projects_isolated() {
+        let srv = LiveServer::start(Fixtures::create()).await;
+        let alpha = srv._fixtures.alpha_dir();
+        let beta = srv._fixtures.beta_dir();
+
+        let a1 = srv.transcribe(Some(alpha.as_str())).await;
+        let b = srv.transcribe(Some(beta.as_str())).await;
+        let a2 = srv.transcribe(Some(alpha.as_str())).await;
+        assert!(a1 != b && b != a2 && a1 != a2, "each request is a new session");
+
+        // Each session's LOCAL context is its own project's, never the other's.
+        let local_ctx = |snap: &RecordingConfigSnapshot| -> Option<String> {
+            snap.context_files
+                .iter()
+                .find(|f| f.source == FileSource::Local)
+                .and_then(|f| f.contents.clone())
+        };
+        let s_a1 = srv.snapshot(a1).await;
+        let s_b = srv.snapshot(b).await;
+        let s_a2 = srv.snapshot(a2).await;
+        assert_eq!(local_ctx(&s_a1).as_deref(), Some("ALPHA CONTEXT"));
+        assert_eq!(local_ctx(&s_b).as_deref(), Some("BETA CONTEXT"));
+        // The re-issued alpha request resolves alpha again — no leakage from beta.
+        assert_eq!(local_ctx(&s_a2).as_deref(), Some("ALPHA CONTEXT"));
+        assert_eq!(s_a2.claude_model.as_deref(), Some("alpha-model"));
+    }
+
+    // ---------------------------------------------------------------------
+    // Live-E: unregistered / non-existent projectPath — the local layer is
+    // absent, so only global applies, but the (absent) voice.json path is still
+    // recorded on the snapshot (FR-G10.6) and project_id stays NULL.
+    // ---------------------------------------------------------------------
+    #[tokio::test]
+    async fn live_unregistered_missing_path_resolves_global_and_records_path() {
+        let srv = LiveServer::start(Fixtures::create()).await;
+        let missing = srv
+            ._fixtures
+            .root()
+            .join("does-not-exist")
+            .to_string_lossy()
+            .into_owned();
+        let sid = srv.transcribe(Some(missing.as_str())).await;
+        let snap = srv.snapshot(sid).await;
+
+        // No local voice.json on disk → only the global layer's files.
+        assert_eq!(
+            layered(&snap.context_files),
+            vec![(FileSource::Global, Some("GLOBAL CONTEXT"))]
+        );
+        assert_eq!(layered(&snap.vocabulary_files), vec![(FileSource::Global, Some("sharedterm"))]);
+        // The path is recorded even though it does not exist (FR-G10.6).
+        assert!(snap
+            .voice_json_path
+            .as_deref()
+            .unwrap()
+            .ends_with("does-not-exist/voice.json"));
+
+        let session = srv.store.get_session(sid).await.unwrap().unwrap();
+        assert!(session.project_id.is_none());
+        assert_eq!(session.mode, SessionMode::Serve);
+        assert_eq!(session.status, SessionStatus::Ok);
     }
 }

@@ -26,6 +26,9 @@ use crate::history::models::{
 use crate::history::queries::{NewCorrection, NewCorrectionAttempt, NewSession};
 use crate::platform::IndicatorState;
 use crate::prompts::correction::{build_correction_prompt, CorrectionPromptInputs};
+use crate::prompts::file_mode::{
+    build_file_mode_cleanup_prompt, FileModeCleanupPromptInputs, FILE_MODE_CLEANUP_SYSTEM_PROMPT,
+};
 use crate::prompts::{
     build_cleanup_prompt, build_transcription_prompt, cap_transcription_prompt, CleanupPromptInputs,
     CLEANUP_SYSTEM_PROMPT,
@@ -132,11 +135,17 @@ impl AssembledPrompts {
 ///
 /// `transcription_cap_bytes` is the FR-G5.12 hard cap applied to the vocabulary
 /// prompt; the returned `diagnostics` carry the truncation note when it fires.
+///
+/// `prior_output` is `Some(non-empty)` only for a `serve` request carrying a
+/// `context` form field (FR-G10.3): it switches the cleanup system + user prompt
+/// to **file mode** so the persisted row matches what the backend actually sends
+/// to Claude. `None` for every other flow (file mode is otherwise deferred).
 pub fn assemble_normal_prompts(
     snapshot: &RecordingConfigSnapshot,
     set: PromptSet,
     raw_transcript: &str,
     transcription_cap_bytes: usize,
+    prior_output: Option<&str>,
 ) -> AssembledPrompts {
     let mut diagnostics = Vec::new();
 
@@ -155,16 +164,34 @@ pub fn assemble_normal_prompts(
         Some(capped.prompt)
     };
 
-    let cleanup_prompt = build_cleanup_prompt(&CleanupPromptInputs {
-        context_files: set.context_files(snapshot),
-        vocabulary_files: set.vocabulary_files(snapshot),
-        instructions_files: set.instructions_files(snapshot),
-        transcription: raw_transcript,
-    });
+    // File mode (serve `context`) selects a distinct system + user prompt; the
+    // normal clipboard/shell path is unchanged. Mirrors the backend's
+    // `ClaudeCliCleanup::assemble` selection so the persisted row is truthful.
+    let (cleanup_system_prompt, cleanup_prompt) = match prior_output.filter(|p| !p.is_empty()) {
+        Some(prior) => (
+            FILE_MODE_CLEANUP_SYSTEM_PROMPT.to_string(),
+            build_file_mode_cleanup_prompt(&FileModeCleanupPromptInputs {
+                context_files: set.context_files(snapshot),
+                vocabulary_files: set.vocabulary_files(snapshot),
+                instructions_files: set.instructions_files(snapshot),
+                transcription: raw_transcript,
+                prior_output: prior,
+            }),
+        ),
+        None => (
+            CLEANUP_SYSTEM_PROMPT.to_string(),
+            build_cleanup_prompt(&CleanupPromptInputs {
+                context_files: set.context_files(snapshot),
+                vocabulary_files: set.vocabulary_files(snapshot),
+                instructions_files: set.instructions_files(snapshot),
+                transcription: raw_transcript,
+            }),
+        ),
+    };
 
     AssembledPrompts {
         transcription_prompt,
-        cleanup_system_prompt: CLEANUP_SYSTEM_PROMPT.to_string(),
+        cleanup_system_prompt,
         cleanup_prompt,
         claude_model: set.claude_model(snapshot).map(str::to_owned),
         diagnostics,
@@ -537,7 +564,7 @@ mod tests {
     #[test]
     fn assemble_normal_prompts_carries_vocab_and_model() {
         let snap = snap_with_vocab("egui\nShama");
-        let p = assemble_normal_prompts(&snap, PromptSet::Clipboard, "hello world", 8 * 1024);
+        let p = assemble_normal_prompts(&snap, PromptSet::Clipboard, "hello world", 8 * 1024, None);
         assert_eq!(
             p.transcription_prompt.as_deref(),
             Some("Accurately transcribe the spoken audio. Domain vocabulary: egui, Shama.")
@@ -556,7 +583,7 @@ mod tests {
             notification_enabled: true,
             ..Default::default()
         };
-        let p = assemble_normal_prompts(&snap, PromptSet::Clipboard, "x", 8 * 1024);
+        let p = assemble_normal_prompts(&snap, PromptSet::Clipboard, "x", 8 * 1024, None);
         assert!(p.transcription_prompt.is_none());
     }
 
@@ -575,7 +602,7 @@ mod tests {
             notification_enabled: true,
             ..Default::default()
         };
-        let p = assemble_normal_prompts(&snap, PromptSet::Shell, "raw", 8 * 1024);
+        let p = assemble_normal_prompts(&snap, PromptSet::Shell, "raw", 8 * 1024, None);
         assert!(p.transcription_prompt.as_deref().unwrap().contains("shellterm"));
         assert_eq!(p.claude_model.as_deref(), Some("shell-model"));
     }
@@ -585,14 +612,39 @@ mod tests {
         let mut snap = snap_with_vocab("egui\nShama");
         // Force a long vocabulary that exceeds a tiny cap.
         snap.vocabulary_files[0].contents = Some("a".repeat(100));
-        let p = assemble_normal_prompts(&snap, PromptSet::Clipboard, "x", 16);
+        let p = assemble_normal_prompts(&snap, PromptSet::Clipboard, "x", 16, None);
         assert!(p.diagnostics.iter().any(|d| d.contains("truncated")));
+    }
+
+    #[test]
+    fn assemble_normal_prompts_file_mode_uses_prior_output_when_present() {
+        // Serve `context` (prior_output) switches the persisted cleanup prompt to
+        // file mode so the durable row matches what the backend sends to Claude.
+        let snap = snap_with_vocab("egui");
+        let p = assemble_normal_prompts(
+            &snap,
+            PromptSet::Clipboard,
+            "keep going",
+            8 * 1024,
+            Some("# Draft\n\nFirst paragraph."),
+        );
+        assert!(p
+            .cleanup_system_prompt
+            .contains("The cleaned text will be appended to an existing document."));
+        assert!(p.cleanup_prompt.contains(
+            "Prior document content (continue from where this ends):\n<prior-output>\n# Draft\n\nFirst paragraph.\n</prior-output>"
+        ));
+        assert!(p.cleanup_prompt.contains("<transcription>\nkeep going\n</transcription>"));
+        // Empty prior_output stays normal mode (TS `!!priorOutput`).
+        let n = assemble_normal_prompts(&snap, PromptSet::Clipboard, "keep going", 8 * 1024, Some(""));
+        assert!(n.cleanup_system_prompt.starts_with("You are a transcription editor. Your ONLY job"));
+        assert!(!n.cleanup_prompt.contains("<prior-output>"));
     }
 
     #[test]
     fn session_from_ok_outcome_is_status_ok_with_clean_text() {
         let snap = snap_with_vocab("egui");
-        let prompts = assemble_normal_prompts(&snap, PromptSet::Clipboard, "raw words", 8 * 1024);
+        let prompts = assemble_normal_prompts(&snap, PromptSet::Clipboard, "raw words", 8 * 1024, None);
         let s = session_from_cleanup(
             100,
             Some("p1".into()),
@@ -622,7 +674,7 @@ mod tests {
     #[test]
     fn session_from_fallback_outcome_uses_raw_as_clean_and_persists_error() {
         let snap = snap_with_vocab("egui");
-        let prompts = assemble_normal_prompts(&snap, PromptSet::Clipboard, "raw", 8 * 1024);
+        let prompts = assemble_normal_prompts(&snap, PromptSet::Clipboard, "raw", 8 * 1024, None);
         let s = session_from_cleanup(
             100,
             None,

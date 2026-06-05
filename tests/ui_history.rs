@@ -85,8 +85,10 @@ fn history_projects_mixed_snapshot() {
 #[test]
 fn history_filter_popover_open_snapshot() {
     let rows = mixed_rows();
-    let mut state = HistoryUiState::default();
-    state.show_filter_popover = true;
+    let mut state = HistoryUiState {
+        show_filter_popover: true,
+        ..Default::default()
+    };
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
         show_history(ui, &rows, &mut state, &projects, "forever");
@@ -99,8 +101,10 @@ fn history_filtered_to_project_snapshot() {
     // Filter scoped to "AI Resources" → only its session shows; header count and
     // the filter-button label reflect the active project.
     let rows = mixed_rows();
-    let mut state = HistoryUiState::default();
-    state.filter = ProjectFilter::Project("ai-resources".into());
+    let mut state = HistoryUiState {
+        filter: ProjectFilter::Project("ai-resources".into()),
+        ..Default::default()
+    };
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
         show_history(ui, &rows, &mut state, &projects, "forever");

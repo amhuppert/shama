@@ -105,15 +105,25 @@ fn load_vector(name: &str) -> Vector {
         .unwrap_or_else(|e| panic!("parse fixture {}: {e}", path.display()))
 }
 
-/// All TS-parity vector files (`*.json`), excluding the GUI-native
-/// `correction_golden.json` (which has no TS commit — see
-/// [`correction_golden_prompt_is_frozen`]).
+/// Golden fixtures with a bespoke schema / non-`PINNED_TS_COMMIT` provenance,
+/// excluded from the shared TS-vector scan and asserted by their own tests:
+/// - `correction_golden.json` — GUI-native correction flow (no TS commit);
+/// - `file_mode_golden.json` — serve `context` file mode, pinned to the later
+///   TS commit that introduced file mode (see [`file_mode_golden_prompt_is_frozen`]).
+const NON_TS_VECTOR_FILES: &[&str] = &["correction_golden.json", "file_mode_golden.json"];
+
+/// All TS-parity vector files (`*.json`) sharing [`PINNED_TS_COMMIT`], excluding
+/// the bespoke goldens in [`NON_TS_VECTOR_FILES`].
 fn vector_files() -> Vec<PathBuf> {
     std::fs::read_dir(fixtures_dir())
         .expect("read fixtures dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some("correction_golden.json"))
+        .filter(|p| {
+            !p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| NON_TS_VECTOR_FILES.contains(&n))
+        })
         .collect()
 }
 
@@ -285,5 +295,78 @@ fn correction_golden_prompt_is_frozen() {
     assert_eq!(
         prompt, v.expected.correction_prompt,
         "correction_prompt drifted from the golden fixture"
+    );
+}
+
+// ===========================================================================
+// File-mode (serve `context`) prompt golden (§ 16.3 / FR-G10.3).
+//
+// File mode IS a TS feature, but it postdates `PINNED_TS_COMMIT`, so this golden
+// is pinned to the later TS commit that introduced it (recorded in the fixture's
+// `meta.ts_commit`) and excluded from the shared TS-vector scan. The fixture was
+// dumped from the real TS `createCleanupService` with a fake spawn capturing the
+// assembled `-p` body and `--system-prompt` arg.
+// ===========================================================================
+
+#[derive(Debug, Deserialize)]
+struct FileModeInputs {
+    #[serde(default)]
+    context_files: Vec<FileEntry>,
+    #[serde(default)]
+    vocabulary_files: Vec<FileEntry>,
+    #[serde(default)]
+    instructions_files: Vec<FileEntry>,
+    transcription: String,
+    prior_output: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileModeExpected {
+    file_mode_cleanup_system_prompt: String,
+    file_mode_cleanup_prompt: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileModeVector {
+    inputs: FileModeInputs,
+    expected: FileModeExpected,
+}
+
+#[test]
+fn file_mode_golden_prompt_is_frozen() {
+    use shama::prompts::file_mode::{
+        build_file_mode_cleanup_prompt, FileModeCleanupPromptInputs, FILE_MODE_CLEANUP_SYSTEM_PROMPT,
+    };
+
+    let path = fixtures_dir().join("file_mode_golden.json");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let v: FileModeVector = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+
+    let context: Vec<ResolvedFileSnapshot> =
+        v.inputs.context_files.iter().map(FileEntry::to_snapshot).collect();
+    let vocabulary: Vec<ResolvedFileSnapshot> =
+        v.inputs.vocabulary_files.iter().map(FileEntry::to_snapshot).collect();
+    let instructions: Vec<ResolvedFileSnapshot> =
+        v.inputs.instructions_files.iter().map(FileEntry::to_snapshot).collect();
+
+    // The file-mode system prompt is a frozen verbatim constant.
+    assert_eq!(
+        FILE_MODE_CLEANUP_SYSTEM_PROMPT, v.expected.file_mode_cleanup_system_prompt,
+        "file_mode_cleanup_system_prompt drifted from the TS source"
+    );
+
+    // The assembled user prompt must match the TS output byte-for-byte.
+    let prompt = build_file_mode_cleanup_prompt(&FileModeCleanupPromptInputs {
+        context_files: &context,
+        vocabulary_files: &vocabulary,
+        instructions_files: &instructions,
+        transcription: &v.inputs.transcription,
+        prior_output: &v.inputs.prior_output,
+    });
+    assert_eq!(
+        prompt, v.expected.file_mode_cleanup_prompt,
+        "file_mode_cleanup_prompt drifted from the TS source"
     );
 }

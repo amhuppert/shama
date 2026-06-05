@@ -44,6 +44,9 @@ use crate::error::{AppError, Result};
 use crate::prompts::correction::{
     build_correction_prompt, CorrectionPromptInputs, CORRECTION_SYSTEM_PROMPT,
 };
+use crate::prompts::file_mode::{
+    build_file_mode_cleanup_prompt, FileModeCleanupPromptInputs, FILE_MODE_CLEANUP_SYSTEM_PROMPT,
+};
 use crate::prompts::{build_claude_argv, build_cleanup_prompt, CleanupPromptInputs, CLEANUP_SYSTEM_PROMPT};
 
 /// The argv-transport size threshold: `len(prompt)+len(system_prompt)` in UTF-8
@@ -184,42 +187,60 @@ impl ClaudeCliCleanup {
     }
 
     /// Assemble the system + user prompt and model from a [`CleanupInput`],
-    /// selecting the **normal** vs **correction** template by whether
-    /// `refinement_instructions` is present (spec § 6 `CleanupInput`). Pure and
-    /// PARITY-bound via L1; testable without a subprocess.
+    /// selecting one of three templates (spec § 6 `CleanupInput`):
+    ///
+    /// 1. **correction** when `refinement_instructions` is present (FR-G7);
+    /// 2. **file mode** when a non-empty `prior_output` is present and this is
+    ///    not a correction — the `serve` `context` parity path (FR-G10.3);
+    /// 3. **normal** otherwise.
+    ///
+    /// Pure and PARITY-bound via L1; testable without a subprocess.
     pub fn assemble(input: &CleanupInput<'_>) -> AssembledCleanup {
         let snap = input.config_snapshot;
         let model = snap.claude_model.clone();
-        match input.refinement_instructions {
-            Some(instr) => {
-                let user = build_correction_prompt(&CorrectionPromptInputs {
-                    context_files: &snap.context_files,
-                    vocabulary_files: &snap.vocabulary_files,
-                    instructions_files: &snap.instructions_files,
-                    raw_transcript: input.raw_transcript,
-                    prior_clean: input.prior_clean.unwrap_or(""),
-                    refinement_instructions: instr,
-                });
-                AssembledCleanup {
-                    system_prompt: CORRECTION_SYSTEM_PROMPT.to_string(),
-                    user_prompt: user,
-                    model,
-                    is_correction: true,
-                }
+        if let Some(instr) = input.refinement_instructions {
+            let user = build_correction_prompt(&CorrectionPromptInputs {
+                context_files: &snap.context_files,
+                vocabulary_files: &snap.vocabulary_files,
+                instructions_files: &snap.instructions_files,
+                raw_transcript: input.raw_transcript,
+                prior_clean: input.prior_clean.unwrap_or(""),
+                refinement_instructions: instr,
+            });
+            AssembledCleanup {
+                system_prompt: CORRECTION_SYSTEM_PROMPT.to_string(),
+                user_prompt: user,
+                model,
+                is_correction: true,
             }
-            None => {
-                let user = build_cleanup_prompt(&CleanupPromptInputs {
-                    context_files: &snap.context_files,
-                    vocabulary_files: &snap.vocabulary_files,
-                    instructions_files: &snap.instructions_files,
-                    transcription: input.raw_transcript,
-                });
-                AssembledCleanup {
-                    system_prompt: CLEANUP_SYSTEM_PROMPT.to_string(),
-                    user_prompt: user,
-                    model,
-                    is_correction: false,
-                }
+        } else if let Some(prior) = input.prior_output.filter(|p| !p.is_empty()) {
+            // File mode (TS `isFileMode = !!priorOutput`): the serve `context`
+            // form field continues a prior document (FR-G10.3 parity).
+            let user = build_file_mode_cleanup_prompt(&FileModeCleanupPromptInputs {
+                context_files: &snap.context_files,
+                vocabulary_files: &snap.vocabulary_files,
+                instructions_files: &snap.instructions_files,
+                transcription: input.raw_transcript,
+                prior_output: prior,
+            });
+            AssembledCleanup {
+                system_prompt: FILE_MODE_CLEANUP_SYSTEM_PROMPT.to_string(),
+                user_prompt: user,
+                model,
+                is_correction: false,
+            }
+        } else {
+            let user = build_cleanup_prompt(&CleanupPromptInputs {
+                context_files: &snap.context_files,
+                vocabulary_files: &snap.vocabulary_files,
+                instructions_files: &snap.instructions_files,
+                transcription: input.raw_transcript,
+            });
+            AssembledCleanup {
+                system_prompt: CLEANUP_SYSTEM_PROMPT.to_string(),
+                user_prompt: user,
+                model,
+                is_correction: false,
             }
         }
     }
@@ -613,6 +634,7 @@ mod tests {
             prompt_inputs: None,
             prior_clean: None,
             refinement_instructions: None,
+            prior_output: None,
         }
     }
     fn correction_input<'a>(
@@ -627,6 +649,21 @@ mod tests {
             prompt_inputs: None,
             prior_clean: Some(prior),
             refinement_instructions: Some(instr),
+            prior_output: None,
+        }
+    }
+    fn file_mode_input<'a>(
+        raw: &'a str,
+        snap: &'a RecordingConfigSnapshot,
+        prior_output: &'a str,
+    ) -> CleanupInput<'a> {
+        CleanupInput {
+            raw_transcript: raw,
+            config_snapshot: snap,
+            prompt_inputs: None,
+            prior_clean: None,
+            refinement_instructions: None,
+            prior_output: Some(prior_output),
         }
     }
 
@@ -664,6 +701,61 @@ mod tests {
             .user_prompt
             .contains("<refinement-instructions>\nkeep the ums\n</refinement-instructions>"));
         assert!(a.model.is_none());
+    }
+
+    #[test]
+    fn assemble_file_mode_uses_file_mode_prompt_when_prior_output_present() {
+        let snap = snap_with(Some("claude-sonnet-4-5"), Some("Shama"));
+        let a = ClaudeCliCleanup::assemble(&file_mode_input(
+            "next we ship it",
+            &snap,
+            "# Notes\n\nWe agreed to ship.",
+        ));
+        // File mode is NOT a correction (no `Failed` outcome semantics).
+        assert!(!a.is_correction);
+        assert_eq!(a.system_prompt, FILE_MODE_CLEANUP_SYSTEM_PROMPT);
+        assert_eq!(a.model.as_deref(), Some("claude-sonnet-4-5"));
+        // The prior-output block wraps the serve `context`, vocab section present.
+        assert!(a
+            .user_prompt
+            .contains("Prior document content (continue from where this ends):\n<prior-output>\n# Notes\n\nWe agreed to ship.\n</prior-output>"));
+        assert!(a.user_prompt.contains("<project-vocabulary>\nShama\n</project-vocabulary>"));
+        assert!(a.user_prompt.contains("<transcription>\nnext we ship it\n</transcription>"));
+    }
+
+    #[test]
+    fn assemble_empty_prior_output_stays_normal_mode() {
+        // Parity with TS `isFileMode = !!priorOutput`: an empty string is falsy.
+        let snap = snap_with(None, None);
+        let input = CleanupInput {
+            raw_transcript: "hello",
+            config_snapshot: &snap,
+            prompt_inputs: None,
+            prior_clean: None,
+            refinement_instructions: None,
+            prior_output: Some(""),
+        };
+        let a = ClaudeCliCleanup::assemble(&input);
+        assert_eq!(a.system_prompt, CLEANUP_SYSTEM_PROMPT);
+        assert!(!a.user_prompt.contains("<prior-output>"));
+    }
+
+    #[test]
+    fn assemble_correction_wins_over_prior_output() {
+        // A correction request that also carried prior_output stays a correction.
+        let snap = snap_with(None, None);
+        let input = CleanupInput {
+            raw_transcript: "raw",
+            config_snapshot: &snap,
+            prompt_inputs: None,
+            prior_clean: Some("prior clean"),
+            refinement_instructions: Some("tighten it"),
+            prior_output: Some("some doc"),
+        };
+        let a = ClaudeCliCleanup::assemble(&input);
+        assert!(a.is_correction);
+        assert_eq!(a.system_prompt, CORRECTION_SYSTEM_PROMPT);
+        assert!(!a.user_prompt.contains("<prior-output>"));
     }
 
     // ---- transport selection ----

@@ -40,6 +40,12 @@ pub struct ServeTranscribe {
     /// Optional `projectPath` form field (FR-G10.6). When set and unregistered,
     /// a one-off snapshot is built and the registry is not mutated.
     pub project_path: Option<String>,
+    /// Optional `context` form field (FR-G10.3 TS-`serve` parity): caller-supplied
+    /// prior document content. `Some(non-empty)` switches the cleanup step to
+    /// **file mode** (continue from the prior content). `None` when absent or
+    /// blank — the handler normalizes whitespace-only values to `None` while
+    /// preserving the original (untrimmed) text, matching the TS server.
+    pub context: Option<String>,
     /// Reply channel for the durable result.
     pub reply: oneshot::Sender<Result<ServeTranscribeResponse>>,
 }
@@ -91,6 +97,7 @@ mod tests {
         let cmd = Command::ServeTranscribe(ServeTranscribe {
             audio_wav: vec![1, 2, 3],
             project_path: None,
+            context: None,
             reply: tx,
         });
         // Drive the reply from the "actor" side.

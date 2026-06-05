@@ -219,6 +219,7 @@ async fn record_transcribe_clean_commits_session_end_to_end() {
         .send(Command::ServeTranscribe(ServeTranscribe {
             audio_wav: b"RIFF....headless-wav".to_vec(),
             project_path: None,
+            context: None,
             reply: reply_tx,
         }))
         .await
@@ -294,6 +295,7 @@ async fn transcription_failure_writes_failed_row_and_errs() {
         .send(Command::ServeTranscribe(ServeTranscribe {
             audio_wav: b"RIFF....bad".to_vec(),
             project_path: None,
+            context: None,
             reply: reply_tx,
         }))
         .await

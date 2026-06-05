@@ -27,6 +27,7 @@ fn normal<'a>(raw: &'a str, s: &'a RecordingConfigSnapshot) -> CleanupInput<'a> 
         prompt_inputs: None,
         prior_clean: None,
         refinement_instructions: None,
+        prior_output: None,
     }
 }
 

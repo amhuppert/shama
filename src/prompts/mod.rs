@@ -29,12 +29,15 @@
 //! keeps (`Global → "Global"`, `Local → "Project"`), matching the TS
 //! `SOURCE_LABELS` entries for the only two layers the GUI resolves (§ 4.0.4).
 //!
-//! **File mode is DEFERRED** (spec § 1.3): the TS file-mode system prompt and
-//! `{PRIOR_OUTPUT}` template are intentionally NOT ported here.
+//! **File mode** (the TS file-mode system prompt and `{PRIOR_OUTPUT}` template)
+//! is otherwise deferred (spec § 1.3) but IS ported in [`file_mode`] for the one
+//! place v1 needs it: the `serve` HTTP API's `context` form field (FR-G10.3
+//! parity). Hotkey/file-output file mode remains deferred.
 
 use crate::domain::snapshot::{FileSource, ResolvedFileSnapshot};
 
 pub mod correction;
+pub mod file_mode;
 
 /// Base sentence prepended to every transcription prompt
 /// (`context.ts::TRANSCRIPTION_BASE`).

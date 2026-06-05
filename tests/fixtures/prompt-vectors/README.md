@@ -30,6 +30,7 @@ to temp files so TS's `existsSync`/`readFileSync` path runs as in production.
 | `global_and_local_sections.json` | Global+local sections, duplicate/blank vocab lines, a `claudeModel`. |
 | `large_over_256kib.json` | Vocabulary large enough that cleanup prompt + system prompt exceeds the **256 KiB** argv cap (§ 6), locking the large-prompt transport path (§ 16.3). |
 | `correction_golden.json` | **GUI-native** (not TS-derived): the correction/refinement prompt (`src/prompts/correction.rs`). The TS CLI has no correction flow, so this is a frozen golden — it has **no** `meta.ts_commit` and is excluded from the pinned-commit scan. Asserted by `correction_golden_prompt_is_frozen`. |
+| `file_mode_golden.json` | **File mode** (`src/prompts/file_mode.rs`): the serve `POST /transcribe` `context` form field → `<prior-output>` cleanup prompt (FR-G10.3 parity). File mode is a TS feature but **postdates the pinned commit** (it lives at TS HEAD `2fd87d82a379c133f9b2648a04183244310f76dc`, recorded in this fixture's `meta.ts_commit`), so it is excluded from the pinned-commit scan and asserted by `file_mode_golden_prompt_is_frozen`. Dumped from the real TS `createCleanupService(...).cleanup(..., priorOutput)` with a fake `spawnFn` (same technique as the others). |
 
 ## Regenerating / updating
 

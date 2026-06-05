@@ -36,12 +36,20 @@ pub struct TranscriptionContext<'a> {
 ///
 /// `prior_clean` and `refinement_instructions` are `Some` only in the
 /// correction flow (FR-G7); for a normal recording both are `None`.
+///
+/// `prior_output` is `Some(non-empty)` only for a `serve` request carrying a
+/// `context` form field (FR-G10.3): caller-supplied prior document content that
+/// switches a *normal* cleanup to **file mode** (the TS `serve` parity
+/// behavior). It is mutually exclusive with the correction flow in practice
+/// (corrections never originate over HTTP); when both are set the correction
+/// flow wins. File mode is otherwise deferred (spec § 1.3).
 pub struct CleanupInput<'a> {
     pub raw_transcript: &'a str,
     pub config_snapshot: &'a RecordingConfigSnapshot,
     pub prompt_inputs: Option<&'a PersistedPromptInputs>,
     pub prior_clean: Option<&'a str>,
     pub refinement_instructions: Option<&'a str>,
+    pub prior_output: Option<&'a str>,
 }
 
 /// Result of a cleanup attempt (spec § 6). The actor — not the backend —
@@ -225,6 +233,7 @@ mod tests {
             prompt_inputs: None,
             prior_clean: Some("old"),
             refinement_instructions: Some("keep the ums"),
+            prior_output: None,
         };
         let out = c.clean(input, CancellationToken::new()).await.unwrap();
         assert_eq!(out, CleanupOutcome::Ok { text: "clean".into() });

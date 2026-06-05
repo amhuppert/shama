@@ -525,7 +525,8 @@ impl StateActor {
             return;
         }
 
-        self.run_normal_pipeline(job, audio).await;
+        // Hotkey clipboard/shell recordings never carry serve `context`.
+        self.run_normal_pipeline(job, audio, None).await;
     }
 
     /// Stop the stream, fully drain its ring, and normalize+encode the captured
@@ -574,10 +575,19 @@ impl StateActor {
     /// listening for cancel/quit at each `await` (§ 9.1, § 5.3 cancel rows).
     /// Serve vs. normal is distinguished by `self.serve_reply` (set in
     /// [`on_serve_transcribe`]), so this takes no extra discriminator.
-    async fn run_normal_pipeline(&mut self, job: RecordingJob, audio: CapturedAudio) {
+    async fn run_normal_pipeline(
+        &mut self,
+        job: RecordingJob,
+        audio: CapturedAudio,
+        prior_output: Option<String>,
+    ) {
         let mode = job.mode;
         let set = PromptSet::for_mode(mode);
         let snapshot = &job.config_snapshot;
+        // `Some(non-empty)` only for a serve request with a `context` form field
+        // (FR-G10.3): it switches cleanup to file mode for both the persisted row
+        // and the prompt sent to Claude.
+        let prior_output = prior_output.as_deref();
 
         // --- Transcribe (Recording → Transcribing) ---
         self.set_phase(Phase::Transcribing);
@@ -588,6 +598,9 @@ impl StateActor {
             set,
             "",
             self.config.settings.prompt.transcription_cap_bytes,
+            // Vocab-only pre-pass: the cleanup body is rebuilt post-transcription,
+            // so file mode is irrelevant here.
+            None,
         );
         let vocab = pre.transcription_prompt.clone();
 
@@ -644,8 +657,13 @@ impl StateActor {
 
         // --- Cleanup (Transcribing → Cleaning) ---
         self.set_phase(Phase::Cleaning);
-        let prompts =
-            assemble_normal_prompts(snapshot, set, &raw, self.config.settings.prompt.transcription_cap_bytes);
+        let prompts = assemble_normal_prompts(
+            snapshot,
+            set,
+            &raw,
+            self.config.settings.prompt.transcription_cap_bytes,
+            prior_output,
+        );
         let persisted = prompts.to_persisted(snapshot, &audio.diagnostics);
 
         let outcome = {
@@ -656,6 +674,7 @@ impl StateActor {
                 prompt_inputs: Some(&persisted),
                 prior_clean: None,
                 refinement_instructions: None,
+                prior_output,
             };
             let fut = backend.clean(input, job.cancel.clone());
             self.await_stage(fut, &job.cancel).await
@@ -1205,6 +1224,7 @@ impl StateActor {
                 prompt_inputs: Some(&persisted),
                 prior_clean: Some(&ctx.prior_clean),
                 refinement_instructions: Some(&ctx.instructions),
+                prior_output: None,
             };
             let fut = backend.clean(input, cancel.clone());
             self.await_stage(fut, &cancel).await
@@ -1440,7 +1460,8 @@ impl StateActor {
         // assumed valid (the client recorded deliberately).
         let audio = CapturedAudio::from_wav(req.audio_wav, self.config.settings.recording.min_capture_ms);
         self.set_phase(Phase::Recording); // brief; run_normal_pipeline advances it
-        self.run_normal_pipeline(job, audio).await;
+        // The `context` form field (FR-G10.3) flows into file-mode cleanup.
+        self.run_normal_pipeline(job, audio, req.context).await;
     }
 
     /// Reply OK to a pending serve request (FR-G10.3).
@@ -2691,6 +2712,7 @@ mod tests {
         h.send(Command::ServeTranscribe(ServeTranscribe {
             audio_wav: vec![1, 2, 3, 4],
             project_path: None,
+            context: None,
             reply: tx,
         }))
         .await;
@@ -2714,6 +2736,7 @@ mod tests {
         h.send(Command::ServeTranscribe(ServeTranscribe {
             audio_wav: vec![1, 2, 3, 4],
             project_path: None,
+            context: None,
             reply: tx,
         }))
         .await;
@@ -2724,6 +2747,53 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("already in progress"));
         assert!(msg.contains("recording"));
+    }
+
+    #[tokio::test]
+    async fn serve_transcribe_context_drives_file_mode_cleanup() {
+        // FR-G10.3 parity: a serve `context` switches cleanup to file mode. We
+        // assert the persisted prompt inputs (which the backend re-derives the
+        // same way) reflect the file-mode system prompt + <prior-output> block.
+        let mut h = HarnessBuilder::new().build().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        h.send(Command::ServeTranscribe(ServeTranscribe {
+            audio_wav: vec![1, 2, 3, 4],
+            project_path: None,
+            context: Some("# Doc\n\nEarlier paragraph.".to_string()),
+            reply: tx,
+        }))
+        .await;
+        let resp = rx.await.unwrap().unwrap();
+        let session = h.store.get_session(resp.session_id).await.unwrap().unwrap();
+        let pi: crate::domain::prompt::PersistedPromptInputs =
+            serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            pi.cleanup_system_prompt,
+            crate::prompts::file_mode::FILE_MODE_CLEANUP_SYSTEM_PROMPT
+        );
+        assert!(pi.cleanup_prompt.contains(
+            "Prior document content (continue from where this ends):\n<prior-output>\n# Doc\n\nEarlier paragraph.\n</prior-output>"
+        ));
+    }
+
+    #[tokio::test]
+    async fn serve_transcribe_without_context_stays_normal_cleanup() {
+        // No `context` ⇒ the normal cleanup system prompt, no <prior-output>.
+        let mut h = HarnessBuilder::new().build().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        h.send(Command::ServeTranscribe(ServeTranscribe {
+            audio_wav: vec![1, 2, 3, 4],
+            project_path: None,
+            context: None,
+            reply: tx,
+        }))
+        .await;
+        let resp = rx.await.unwrap().unwrap();
+        let session = h.store.get_session(resp.session_id).await.unwrap().unwrap();
+        let pi: crate::domain::prompt::PersistedPromptInputs =
+            serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap();
+        assert_eq!(pi.cleanup_system_prompt, crate::prompts::CLEANUP_SYSTEM_PROMPT);
+        assert!(!pi.cleanup_prompt.contains("<prior-output>"));
     }
 
     // =====================================================================

@@ -251,9 +251,10 @@ async fn handle_fallback() -> Response {
 /// [`Command::ServeTranscribe`] through the actor, and maps the durable result
 /// (or 409 conflict / 5xx failure) to the HTTP response.
 async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipart) -> Response {
-    // --- Parse multipart: `audio` (required) + `projectPath` (optional). ---
+    // --- Parse multipart: `audio` (required) + `projectPath` + `context`. ---
     let mut audio_bytes: Option<Vec<u8>> = None;
     let mut project_path: Option<String> = None;
+    let mut context: Option<String> = None;
 
     loop {
         match multipart.next_field().await {
@@ -278,8 +279,19 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
                             }
                         }
                     }
-                    // Unknown fields (e.g. legacy `context`) are ignored — the
-                    // body must still be drained, which `next_field` does.
+                    Some("context") => {
+                        // FR-G10.3 TS-`serve` parity: a blank/whitespace-only
+                        // `context` is treated as absent (TS `context.trim() ?
+                        // context : undefined`); otherwise the ORIGINAL untrimmed
+                        // value is preserved as the file-mode prior document.
+                        if let Ok(t) = field.text().await {
+                            if !t.trim().is_empty() {
+                                context = Some(t);
+                            }
+                        }
+                    }
+                    // Other unknown fields are ignored — the body must still be
+                    // drained, which `next_field` does.
                     _ => {
                         let _ = field.bytes().await;
                     }
@@ -332,6 +344,7 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
     let cmd = Command::ServeTranscribe(ServeTranscribe {
         audio_wav: wav,
         project_path,
+        context,
         reply: reply_tx,
     });
     if st.command_tx.send(cmd).await.is_err() {
@@ -1026,6 +1039,63 @@ mod tests {
         assert_eq!(session.mode, SessionMode::Serve);
         assert_eq!(session.status, SessionStatus::Ok);
         assert_eq!(session.clean_text.as_deref(), Some("Hello, world."));
+    }
+
+    // =====================================================================
+    // FR-G10.3 TS-`serve` parity: the `context` form field drives file-mode
+    // cleanup; a blank/whitespace-only value normalizes to absent (normal mode).
+    // Asserted on the durable `prompt_inputs_json` (the backend re-derives the
+    // same selection), so it holds even with the mocked cleanup backend.
+    // =====================================================================
+    async fn persisted_prompt_inputs(
+        srv: &Server,
+        sid: i64,
+    ) -> crate::domain::prompt::PersistedPromptInputs {
+        let session = srv.store.get_session(sid).await.unwrap().unwrap();
+        serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap()
+    }
+
+    async fn post_with_context(srv: &Server, context: &str) -> i64 {
+        let part = reqwest::multipart::Part::bytes(b"RIFFfake-wav-bytes".to_vec())
+            .file_name("clip.wav")
+            .mime_str("audio/wav")
+            .unwrap();
+        let form = reqwest::multipart::Form::new()
+            .part("audio", part)
+            .text("context", context.to_string());
+        let resp = Server::client()
+            .post(format!("{}/transcribe", srv.base))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        body["sessionId"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn context_form_field_triggers_file_mode_cleanup() {
+        let srv = ServerBuilder::new().start().await;
+        let sid = post_with_context(&srv, "# Spec\n\nThe earlier section.").await;
+        let pi = persisted_prompt_inputs(&srv, sid).await;
+        assert_eq!(
+            pi.cleanup_system_prompt,
+            crate::prompts::file_mode::FILE_MODE_CLEANUP_SYSTEM_PROMPT
+        );
+        assert!(pi.cleanup_prompt.contains(
+            "Prior document content (continue from where this ends):\n<prior-output>\n# Spec\n\nThe earlier section.\n</prior-output>"
+        ));
+    }
+
+    #[tokio::test]
+    async fn blank_context_form_field_stays_normal_cleanup() {
+        let srv = ServerBuilder::new().start().await;
+        // Whitespace-only `context` ⇒ treated as absent (TS `context.trim()`).
+        let sid = post_with_context(&srv, "   \n\t  ").await;
+        let pi = persisted_prompt_inputs(&srv, sid).await;
+        assert_eq!(pi.cleanup_system_prompt, crate::prompts::CLEANUP_SYSTEM_PROMPT);
+        assert!(!pi.cleanup_prompt.contains("<prior-output>"));
     }
 
     // =====================================================================

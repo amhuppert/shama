@@ -276,7 +276,7 @@ impl Default for RetentionPreferences {
 }
 
 /// The fully-parsed `preferences.toml` with compiled-in defaults.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub retention: RetentionPreferences,
@@ -288,8 +288,16 @@ pub struct Preferences {
     pub plaintext_disclosure_acknowledged: bool,
 }
 
-// `Preferences::default()` via derive sets `notifications_enabled = false`,
-// which is wrong; provide an explicit override for the bool default.
+// `Default` is implemented by hand (not derived) because `#[serde(default)]`
+// fills keys missing from a partial `preferences.toml` via `Default::default()`
+// — a derived impl would set `notifications_enabled = false`, silently turning
+// notifications off for any user-edited partial file.
+impl Default for Preferences {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
 impl Preferences {
     /// Compiled-in default preferences (notifications on, retention forever).
     pub fn defaults() -> Self {
@@ -466,6 +474,22 @@ mod tests {
         // A key not present keeps its coded default.
         assert_eq!(cfg.settings.cleanup.timeout_ms, 180_000);
         assert_eq!(cfg.settings.serve.bind_address, "127.0.0.1");
+    }
+
+    #[test]
+    fn partial_preferences_toml_keeps_notifications_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("preferences.toml"),
+            "[retention]\nmode = \"forever\"\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&paths_in(dir.path()));
+        assert_eq!(cfg.preferences_status, LoadStatus::Loaded);
+        // Keys absent from a partial file must keep the *spec* defaults
+        // (`Preferences::defaults()`), not the derived zero-values.
+        assert!(cfg.preferences.notifications_enabled);
+        assert!(!cfg.preferences.plaintext_disclosure_acknowledged);
     }
 
     #[test]

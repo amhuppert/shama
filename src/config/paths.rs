@@ -12,6 +12,9 @@ use std::path::PathBuf;
 
 /// Locked application brand directory name.
 pub const APP_DIR_NAME: &str = "Shama";
+/// XDG (Linux) directory name — same brand, lowercase per XDG convention.
+#[cfg(not(target_os = "macos"))]
+pub const XDG_DIR_NAME: &str = "shama";
 /// Locked bundle identifier / LaunchAgent label.
 pub const BUNDLE_ID: &str = "com.alexhuppert.shama";
 /// Locked Keychain service name.
@@ -74,21 +77,22 @@ impl AppPaths {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let config = dirs::config_dir()
             .unwrap_or_else(|| home.join(".config"))
-            .join("voice-to-text");
+            .join(XDG_DIR_NAME);
         let data = dirs::data_dir()
             .unwrap_or_else(|| home.join(".local/share"))
-            .join("voice-to-text");
-        // $XDG_STATE_HOME/voice-to-text/logs (spec § 5.8).
+            .join(XDG_DIR_NAME);
+        // $XDG_STATE_HOME/shama/logs (spec § 5.8; Shama branding supersedes the
+        // spec's legacy `voice-to-text` strings — see module docs).
         let logs = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/state"))
-            .join("voice-to-text")
+            .join(XDG_DIR_NAME)
             .join("logs");
-        // $XDG_RUNTIME_DIR/voice-to-text (FR-G1.5).
+        // $XDG_RUNTIME_DIR/shama (FR-G1.5).
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir())
-            .join("voice-to-text");
+            .join(XDG_DIR_NAME);
         AppPaths {
             config_dir: config,
             data_dir: data,

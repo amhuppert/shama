@@ -190,13 +190,78 @@ pub struct HistoryUiState {
     pub filter: ProjectFilter,
     pub expanded: Option<i64>,
     pub show_filter_popover: bool,
+    /// Last-measured height of the expanded row (0 when none / unmeasured).
+    /// Feeds the two-height virtualization so the scroll extent and row
+    /// offsets stay correct while a row is expanded; re-measured every frame
+    /// because the revision chain loads asynchronously.
+    pub expanded_height: f32,
 }
 
-/// Per-row height estimate for `ScrollArea::show_rows` virtualization. Collapsed
-/// rows are a fixed height; the expanded row is drawn separately (egui's
-/// `show_rows` needs a uniform height, so we virtualize the *collapsed* rows and
-/// special-case the single expanded row inline).
+/// Per-row height for `ScrollArea::show_rows` virtualization while every row
+/// is collapsed. With a row expanded, `show_rows`' uniform-height assumption
+/// breaks (wrong scroll extent + row offsets), so that case goes through the
+/// two-height layout below instead.
 pub const COLLAPSED_ROW_HEIGHT: f32 = 64.0;
+
+// ---------------------------------------------------------------------------
+// Two-height virtualization (one expanded row among uniform collapsed rows).
+// Pure content-space math, unit-tested below.
+// ---------------------------------------------------------------------------
+
+/// Content-space y offset of row `i` when row `expanded_idx` renders at
+/// `expanded_h`, every other row at `collapsed_h`, and `spacing` between rows.
+fn hetero_row_offset(
+    i: usize,
+    expanded_idx: usize,
+    collapsed_h: f32,
+    expanded_h: f32,
+    spacing: f32,
+) -> f32 {
+    let base = i as f32 * (collapsed_h + spacing);
+    if i > expanded_idx {
+        base + (expanded_h - collapsed_h)
+    } else {
+        base
+    }
+}
+
+/// Total content height for `n` rows with one expanded (no trailing spacing).
+fn hetero_total_height(n: usize, collapsed_h: f32, expanded_h: f32, spacing: f32) -> f32 {
+    if n == 0 {
+        0.0
+    } else {
+        (n - 1) as f32 * (collapsed_h + spacing) + expanded_h
+    }
+}
+
+/// The half-open range of rows intersecting the viewport `[top, bottom]`.
+fn hetero_visible_rows(
+    n: usize,
+    expanded_idx: usize,
+    collapsed_h: f32,
+    expanded_h: f32,
+    spacing: f32,
+    top: f32,
+    bottom: f32,
+) -> (usize, usize) {
+    let mut first = n;
+    let mut last = 0;
+    for i in 0..n {
+        let o = hetero_row_offset(i, expanded_idx, collapsed_h, expanded_h, spacing);
+        let h = if i == expanded_idx { expanded_h } else { collapsed_h };
+        if o + h >= top && o <= bottom {
+            if first == n {
+                first = i;
+            }
+            last = i + 1;
+        }
+    }
+    if first == n {
+        (0, 0)
+    } else {
+        (first, last)
+    }
+}
 
 /// Draw the History window body. Returns an action if the user did something.
 /// `retention_label` is the configured retention (e.g. "forever").
@@ -310,23 +375,88 @@ pub fn show_history(
     }
 
     let list_height = ui.available_height() - 44.0; // reserve footer
-    ScrollArea::vertical()
+    let scroll = ScrollArea::vertical()
         .max_height(list_height)
-        .auto_shrink([false, false])
-        .show_rows(ui, COLLAPSED_ROW_HEIGHT, visible.len(), |ui, range| {
-            for i in range {
-                let row = &visible[i];
-                let expanded = state.expanded == Some(row.session_id);
-                if let Some(a) = history_row(ui, row, expanded) {
-                    match &a {
-                        HistoryAction::ToggleExpand(id) => {
-                            state.expanded = if expanded { None } else { Some(*id) };
-                        }
-                        _ => action = Some(a.clone()),
+        .auto_shrink([false, false]);
+    // Route a rendered row's action: expansion toggles mutate `state` (the
+    // caller detects the change and loads the detail); the rest bubble up.
+    fn route(
+        a: HistoryAction,
+        expanded: bool,
+        state: &mut HistoryUiState,
+        action: &mut Option<HistoryAction>,
+    ) {
+        match &a {
+            HistoryAction::ToggleExpand(id) => {
+                state.expanded = if expanded { None } else { Some(*id) };
+                state.expanded_height = 0.0; // re-measure the next expansion
+            }
+            _ => *action = Some(a),
+        }
+    }
+    let expanded_idx = state
+        .expanded
+        .and_then(|id| visible.iter().position(|r| r.session_id == id));
+    match expanded_idx {
+        None => {
+            // Uniform rows: egui's stock virtualization.
+            scroll.show_rows(ui, COLLAPSED_ROW_HEIGHT, visible.len(), |ui, range| {
+                for i in range {
+                    if let Some(a) = history_row(ui, &visible[i], false) {
+                        route(a, false, state, &mut action);
                     }
                 }
-            }
-        });
+            });
+        }
+        Some(eidx) => {
+            // One expanded row: `show_rows`' uniform height would corrupt the
+            // scroll extent and the offsets of every row after it, so lay out
+            // with the expanded row's measured height (estimated on the first
+            // frame, corrected once measured).
+            let spacing_y = ui.spacing().item_spacing.y;
+            let expanded_h = state.expanded_height.max(COLLAPSED_ROW_HEIGHT);
+            scroll.show_viewport(ui, |ui, viewport| {
+                let n = visible.len();
+                let total = hetero_total_height(n, COLLAPSED_ROW_HEIGHT, expanded_h, spacing_y);
+                ui.set_height(total);
+                let (first, last) = hetero_visible_rows(
+                    n,
+                    eidx,
+                    COLLAPSED_ROW_HEIGHT,
+                    expanded_h,
+                    spacing_y,
+                    viewport.min.y,
+                    viewport.max.y,
+                );
+                let top = ui.max_rect().top();
+                let y_min =
+                    top + hetero_row_offset(first, eidx, COLLAPSED_ROW_HEIGHT, expanded_h, spacing_y);
+                let y_max = top
+                    + if last < n {
+                        hetero_row_offset(last, eidx, COLLAPSED_ROW_HEIGHT, expanded_h, spacing_y)
+                    } else {
+                        total
+                    };
+                let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.skip_ahead_auto_ids(first);
+                    for (i, item) in visible.iter().enumerate().take(last).skip(first) {
+                        let is_expanded = i == eidx;
+                        let y_before = ui.cursor().top();
+                        if let Some(a) = history_row(ui, item, is_expanded) {
+                            route(a, is_expanded, state, &mut action);
+                        }
+                        if is_expanded {
+                            // Measure for the next frame's layout (spacing was
+                            // already advanced past, so subtract it back out).
+                            let measured = ui.cursor().top() - y_before - spacing_y;
+                            state.expanded_height = measured.max(COLLAPSED_ROW_HEIGHT);
+                        }
+                    }
+                });
+            });
+        }
+    }
 
     // --- Footer ---
     // `.hist-foot` is `[lock · retention · path] [flex spacer] Clear history`.
@@ -730,6 +860,36 @@ mod tests {
             duration_label: "0:11".into(),
             revisions: vec![],
         }
+    }
+
+    #[test]
+    fn hetero_layout_places_rows_after_the_expanded_one() {
+        // 5 rows, row 1 expanded at 300px; collapsed 64 + spacing 6 → stride 70.
+        let (c, e, s) = (64.0, 300.0, 6.0);
+        assert_eq!(hetero_row_offset(0, 1, c, e, s), 0.0);
+        assert_eq!(hetero_row_offset(1, 1, c, e, s), 70.0);
+        // Row 2 starts after the expanded row: 70 + 300 + 6.
+        assert_eq!(hetero_row_offset(2, 1, c, e, s), 376.0);
+        assert_eq!(hetero_row_offset(3, 1, c, e, s), 446.0);
+        // Scroll extent covers the expanded height, not 5 uniform rows.
+        assert_eq!(hetero_total_height(5, c, e, s), 4.0 * 70.0 + 300.0);
+        assert_eq!(hetero_total_height(0, c, e, s), 0.0);
+    }
+
+    #[test]
+    fn hetero_visible_range_tracks_real_offsets_not_uniform_math() {
+        let (c, e, s) = (64.0, 300.0, 6.0);
+        // Viewport over the expanded row's tail: with uniform 64px math row
+        // index ≈ 380/70 ≥ 5 (nothing rendered); the real layout still has
+        // rows 1..5 on screen.
+        let (first, last) = hetero_visible_rows(5, 1, c, e, s, 300.0, 600.0);
+        assert_eq!((first, last), (1, 5));
+        // Top of the list: row 0 plus the expanded row fill the viewport
+        // (row 2 starts at 376, below the 200px bottom).
+        let (first, last) = hetero_visible_rows(5, 1, c, e, s, 0.0, 200.0);
+        assert_eq!((first, last), (0, 2));
+        // Empty list.
+        assert_eq!(hetero_visible_rows(0, 0, c, e, s, 0.0, 600.0), (0, 0));
     }
 
     #[test]

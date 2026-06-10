@@ -83,6 +83,44 @@ fn history_projects_mixed_snapshot() {
 }
 
 #[test]
+fn history_expanded_row_snapshot() {
+    // One row expanded (with a loaded revision chain) among collapsed rows:
+    // the two-height virtualization must place the rows *after* the expanded
+    // one below its real height — no overlap, no clipped tail.
+    let mut rows = vec![
+        row(6, Some("ai-resources"), Some("AI Resources"), false, "First collapsed row."),
+        row(5, Some("ai-resources"), Some("AI Resources"), false, "The expanded session."),
+        row(4, None, None, false, "Row directly below the expanded one."),
+        row(3, None, None, false, "Another collapsed row."),
+        row(2, None, None, false, "Yet another collapsed row."),
+        row(1, None, None, false, "Last row — must stay reachable."),
+    ];
+    rows[1].revisions = vec![
+        shama::ui::history::RevisionVm {
+            source: "original",
+            timestamp: "2:48 PM".into(),
+            instructions: String::new(),
+            text: "The expanded session.".into(),
+        },
+        shama::ui::history::RevisionVm {
+            source: "typed",
+            timestamp: "2:49 PM".into(),
+            instructions: "make it shorter".into(),
+            text: "Expanded session.".into(),
+        },
+    ];
+    let mut state = HistoryUiState {
+        expanded: Some(5),
+        ..Default::default()
+    };
+    let projects = filter_projects();
+    let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
+        show_history(ui, &rows, &mut state, &projects, "forever");
+    });
+    harness.snapshot("history_expanded_row");
+}
+
+#[test]
 fn history_filter_popover_open_snapshot() {
     let rows = mixed_rows();
     let mut state = HistoryUiState {

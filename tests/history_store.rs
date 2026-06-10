@@ -435,3 +435,46 @@ async fn latest_revision_query_returns_newest_then_falls_back_to_clean_text() {
     assert_eq!(by_id(sid).latest_clean_text.as_deref(), Some("rev-new"));
     assert_eq!(by_id(no_rev).latest_clean_text.as_deref(), Some("only-clean"));
 }
+
+// ---- DB errors must propagate, not read as "session not found" ------------
+
+#[tokio::test]
+async fn corrupt_enum_column_is_an_error_not_session_not_found() {
+    let p = paths();
+    let (store, _) = HistoryStore::open_at(
+        p.db.clone(),
+        p.wal.clone(),
+        p.shm.clone(),
+        Arc::new(RecordingNotifier::default()),
+    )
+    .await
+    .unwrap();
+
+    let sid = store.insert_session(ok_session(1, "clean")).await.unwrap();
+
+    // A genuinely absent session is still `Ok(None)` — that is the contract.
+    assert!(store.get_session(sid + 999).await.unwrap().is_none());
+    assert!(store.latest_clean_text(sid + 999).await.unwrap().is_none());
+
+    // Corrupt the status enum string and put a BLOB where text belongs (as a
+    // future schema version or disk corruption could), bypassing the CHECK
+    // constraint.
+    store
+        .conn()
+        .call(move |c| {
+            c.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+            c.execute(
+                "UPDATE sessions SET status = 'mystery', clean_text = x'00ff' WHERE id = ?1",
+                [sid],
+            )?;
+            c.execute_batch("PRAGMA ignore_check_constraints = OFF;")?;
+            Ok::<_, tokio_rusqlite::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // The corrupt row must surface as an error, not be swallowed into
+    // `Ok(None)` ("session not found").
+    assert!(store.get_session(sid).await.is_err());
+    assert!(store.latest_clean_text(sid).await.is_err());
+}

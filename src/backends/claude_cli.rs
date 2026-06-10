@@ -442,6 +442,10 @@ mod unix_spawn {
                 _ = cancel.cancelled() => {
                     Self::terminate_group(pid, req.sigkill_after, &mut child).await;
                     abort(stdin_task);
+                    // Drop nothing silently: the reader tasks would otherwise
+                    // run detached until the killed child's pipes hit EOF.
+                    stdout_task.abort();
+                    stderr_task.abort();
                     return Err(AppError::Cancelled);
                 }
                 _ = tokio::time::sleep(req.timeout) => {

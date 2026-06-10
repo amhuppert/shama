@@ -208,6 +208,11 @@ struct Services {
     /// Threaded to the eframe shell so it can build the main-thread `NSSound`
     /// pool (`NSSound` is `!Send`, so the pool cannot live in a platform backend).
     sounds_dir: std::path::PathBuf,
+    /// The actor supervisor's `JoinHandle`, taken by `run_eframe` *before* the
+    /// services move into the eframe closure, so the exit path can wait for the
+    /// actor's §5.3 durable persistence to finish before dropping the runtime
+    /// (dropping the runtime cancels in-flight async tasks — FR-G1.4/FR-G9.4).
+    actor_done: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// A [`WipeNotifier`] that routes the schema-wipe notice to the OS notification
@@ -342,7 +347,7 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
     // Supervisor: the actor task is fatal-on-panic (§ 5.8). We watch its
     // JoinHandle and, on a panic, flush + exit non-zero so launchd restarts.
     let actor_handle = tokio::spawn(actor.run());
-    spawn_actor_supervisor(actor_handle, shutdown.clone());
+    let actor_done = spawn_actor_supervisor(actor_handle, shutdown.clone());
 
     // --- Load + apply persisted hotkey bindings (FR-G2.1) and forward → Command.
     // The versioned `app_meta.hotkeys_json` envelope is the source of truth; a
@@ -433,6 +438,7 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
         hotkey_conflicts,
         hotkey_bindings,
         sounds_dir: paths.sounds_dir(),
+        actor_done: Some(actor_done),
     })
 }
 
@@ -571,11 +577,13 @@ impl CleanupBackend for MissingClaudeCleanup {
 /// SQLite (handled by the store's bg thread on process exit) and exit non-zero
 /// so launchd restarts (`KeepAlive { Crashed, SuccessfulExit=false }`, § 5.8).
 /// A clean exit is the normal shutdown path (the run loop returned), so we just
-/// flip the shutdown flag for the eframe loop.
+/// flip the shutdown flag for the eframe loop. Returns the supervisor task's
+/// handle: it completes when the actor has fully wound down, so the exit path
+/// can await it before tearing the runtime down.
 fn spawn_actor_supervisor(
     actor_handle: tokio::task::JoinHandle<()>,
     shutdown: ShutdownFlag,
-) {
+) -> tokio::task::JoinHandle<()> {
     let policy = SupervisionPolicy;
     tokio::spawn(async move {
         let join = actor_handle.await;
@@ -592,7 +600,7 @@ fn spawn_actor_supervisor(
                 shutdown.store(true, Ordering::SeqCst);
             }
         }
-    });
+    })
 }
 
 // ===========================================================================
@@ -875,9 +883,12 @@ fn focused_overlay_position(_win_width: f64) -> Option<egui::Pos2> {
 
 fn run_eframe(
     runtime: tokio::runtime::Runtime,
-    services: Services,
+    mut services: Services,
     guard: InstanceGuard,
 ) -> Result<()> {
+    // Taken out before `services` moves into the eframe closure: the exit path
+    // below awaits it so the actor finishes its durable persistence first.
+    let actor_done = services.actor_done.take();
     let viewport = egui::ViewportBuilder::default()
         // The root window is the Setup/Fix-deps surface; it is small and only
         // shown when needed (the app is tray-first). NB: eframe 0.34 ignores
@@ -929,6 +940,19 @@ fn run_eframe(
     // shutdown, then drop the runtime (joins workers) and the guard (unlinks the
     // socket, FR-G1.5).
     shutdown_for_creator.store(true, Ordering::SeqCst);
+    // Wait (bounded) for the actor to finish its §5.3 durable persistence —
+    // `on_exit` sent `QuitConfirmed`, but dropping the runtime would *cancel*
+    // the actor task at its next await, racing the cancelled/cleanup_fallback
+    // row write (FR-G1.4/FR-G9.4). The bound covers a worst-case main-thread
+    // proxy hard-timeout (2 s) with margin; on timeout we proceed regardless.
+    if let Some(done) = actor_done {
+        let waited = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), done).await
+        });
+        if waited.is_err() {
+            tracing::warn!("actor did not wind down within 5s of exit; proceeding");
+        }
+    }
     drop(guard);
     // Drop the runtime last so in-flight flushes complete (FR-G1.4).
     drop(runtime);
@@ -965,6 +989,10 @@ enum UiIntent {
     ReloadHistory,
     /// Close the Correction window (× / Esc) → cancel the flow.
     CloseCorrection,
+    /// Quit-confirmation dialog: accepted (cancel in-flight work durably, quit).
+    QuitConfirm,
+    /// Quit-confirmation dialog: declined (keep working, nothing cancelled).
+    QuitDismiss,
 }
 
 /// Shared, async-loaded data the eframe loop reads each frame but which is
@@ -1054,6 +1082,12 @@ struct ShamaApp {
     correction_focus_pending: Arc<AtomicBool>,
     /// Cached last phase to detect Idle→busy edges (indicator + tray refresh).
     last_phase: Phase,
+    /// Tray "Quit" was clicked while work was in flight → the FR-G9.3/9.4
+    /// confirmation dialog is up (its viewport renders while this is true).
+    quit_confirm_open: bool,
+    /// One-shot front-on-open for the quit-confirmation viewport (same
+    /// Accessory-policy dance as `correction_focus_pending`).
+    quit_confirm_focus_pending: Arc<AtomicBool>,
     /// The currently-showing result toast + its auto-dismiss deadline (§ 5.6).
     toast: Option<ui::toast::ActiveToast>,
     /// UI-side event subscription drained each tick → toast + window opens.
@@ -1220,6 +1254,8 @@ impl ShamaApp {
             history_focus_pending: Arc::new(AtomicBool::new(false)),
             correction_focus_pending: Arc::new(AtomicBool::new(false)),
             last_phase,
+            quit_confirm_open: false,
+            quit_confirm_focus_pending: Arc::new(AtomicBool::new(false)),
             toast: None,
             event_rx,
             history_ui: Arc::new(std::sync::Mutex::new(ui::history::HistoryUiState::default())),
@@ -1450,6 +1486,7 @@ impl ShamaApp {
         let store = self.services.store.clone();
         let projects = self.services.projects.clone();
         let shared = self.shared.clone();
+        let ctx = self.egui_ctx.clone();
         tokio::spawn(async move {
             let session = store.get_session(session_id).await.ok().flatten();
             let detail = store.session_detail(session_id).await.ok().flatten();
@@ -1466,6 +1503,9 @@ impl ShamaApp {
                 if let Ok(mut guard) = shared.correction_target.lock() {
                     *guard = Some(target);
                 }
+                // Wake the UI so the correction window renders its target
+                // instead of staying blank until the next unrelated event.
+                ctx.request_repaint();
             }
         });
     }
@@ -1634,17 +1674,11 @@ impl ShamaApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             let rows = shared.history_rows.lock().map(|g| g.clone()).unwrap_or_default();
+            // Registered projects plus removed-but-referenced ones, so rows
+            // showing the "· removed" chip stay filterable.
             let filter_projects: Vec<ui::history::FilterProject> = projects
                 .read()
-                .map(|g| {
-                    g.iter()
-                        .map(|p| ui::history::FilterProject {
-                            id: p.id.clone(),
-                            name: p.name.clone(),
-                            removed: false,
-                        })
-                        .collect()
-                })
+                .map(|g| ui::viewmodel::filter_projects(&rows, &g))
                 .unwrap_or_default();
 
             let mut state = ui_state.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1804,8 +1838,7 @@ impl ShamaApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             let mut state = corr_ui.lock().map(|g| g.clone()).unwrap_or_default();
-            let show_hint = matches!(flags, ui::correction::CorrectionFlags { dictating: false, applying: false, transcribing: false })
-                && !state.text.trim().is_empty();
+            let show_hint = state.show_transcribed_hint(flags);
             let mut action = None;
             egui::CentralPanel::default().show(ctx, |ui| {
                 let time = ui.ctx().input(|i| i.time);
@@ -1850,8 +1883,66 @@ impl ShamaApp {
                 UiIntent::ReloadHistory => self.spawn_history_load(),
                 UiIntent::LoadSessionDetail(id) => self.spawn_session_detail_load(id),
                 UiIntent::CloseCorrection => { /* Cancel command already sent */ }
+                UiIntent::QuitConfirm => {
+                    // FR-G9.4: cancel-in-flight durable behavior is the actor's
+                    // (`QuitConfirmed` trips the stage token mid-stage); the UI
+                    // side closes eframe via the shutdown flag.
+                    self.quit_confirm_open = false;
+                    let _ = self.services.command_tx.try_send(Command::QuitConfirmed);
+                    self.services.shutdown.store(true, Ordering::SeqCst);
+                }
+                UiIntent::QuitDismiss => self.quit_confirm_open = false,
             }
         }
+    }
+
+    /// Render the FR-G9.3/9.4 quit-confirmation dialog as a small always-on-top
+    /// viewport while `quit_confirm_open`. The message is phase-specific (§ 5.3
+    /// Quit column). If the in-flight work finishes while the dialog is up,
+    /// there is nothing left to protect — the requested quit completes at once.
+    #[allow(deprecated)] // ctx-based CentralPanel::show, same as the other viewports
+    fn render_quit_confirm(&mut self, ctx: &egui::Context) {
+        if !self.quit_confirm_open {
+            return;
+        }
+        let phase = self.services.state_rx.borrow().phase.clone();
+        let Some(message) = ui::confirm::quit_confirm_message(&phase) else {
+            self.quit_confirm_open = false;
+            let _ = self.services.command_tx.try_send(Command::QuitConfirmed);
+            self.services.shutdown.store(true, Ordering::SeqCst);
+            return;
+        };
+        let viewport_id = egui::ViewportId::from_hash_of("shama-quit-confirm");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Quit Shama?")
+            .with_inner_size([ui::confirm::WIDTH, ui::confirm::HEIGHT])
+            .with_resizable(false)
+            .with_always_on_top();
+        let intents = self.ui_intent_tx.clone();
+        let focus_pending = self.quit_confirm_focus_pending.clone();
+        ctx.show_viewport_deferred(viewport_id, builder, move |ctx, _class| {
+            // Front-on-open (Accessory policy, see `quit_confirm_focus_pending`).
+            if focus_pending.swap(false, Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            let mut action = None;
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action = ui::confirm::show_quit_confirm(ui, message);
+            });
+            match action {
+                Some(ui::confirm::QuitConfirmAction::ConfirmQuit) => {
+                    let _ = intents.send(UiIntent::QuitConfirm);
+                }
+                Some(ui::confirm::QuitConfirmAction::KeepWorking) => {
+                    let _ = intents.send(UiIntent::QuitDismiss);
+                }
+                None => {}
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
+                // The dialog's × is a decline: nothing gets cancelled.
+                let _ = intents.send(UiIntent::QuitDismiss);
+            }
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -1929,16 +2020,22 @@ impl ShamaApp {
                 ui::tray::MenuAction::OpenHistory => self.open_history(),
                 ui::tray::MenuAction::OpenSetup => self.setup_open = true,
                 ui::tray::MenuAction::Quit => {
-                    // Drive a clean shutdown: ask the actor to cancel-and-quit
-                    // (FR-G9.4 durable behavior) and flip the shutdown flag, which
-                    // the shutdown check immediately below in this same `logic`
-                    // pass turns into a root `Close` → eframe exits → `on_exit`
-                    // flushes SQLite (FR-G1.4). This is the tray-first quit path;
-                    // the root window's × only *hides* (it is not app-exit), and
-                    // `Command::Quit` to the actor is a no-op while Idle, so the UI
-                    // owns termination here.
-                    let _ = self.services.command_tx.try_send(Command::QuitConfirmed);
-                    self.services.shutdown.store(true, Ordering::SeqCst);
+                    // FR-G9.3/9.4: quitting while work is in flight asks first
+                    // (the dialog sends `QuitConfirmed` on accept; declining
+                    // cancels nothing). With nothing in flight, drive a clean
+                    // shutdown immediately: ask the actor to quit and flip the
+                    // shutdown flag, which the shutdown check in this same
+                    // `logic` pass turns into a root `Close` → eframe exits →
+                    // `on_exit` flushes SQLite (FR-G1.4). This is the
+                    // tray-first quit path; the root window's × only *hides*.
+                    let phase = self.services.state_rx.borrow().phase.clone();
+                    if ui::confirm::quit_confirm_message(&phase).is_some() {
+                        self.quit_confirm_open = true;
+                        self.quit_confirm_focus_pending.store(true, Ordering::SeqCst);
+                    } else {
+                        let _ = self.services.command_tx.try_send(Command::QuitConfirmed);
+                        self.services.shutdown.store(true, Ordering::SeqCst);
+                    }
                     return;
                 }
                 _ => {}
@@ -2135,6 +2232,7 @@ impl eframe::App for ShamaApp {
         }
         self.render_history(ctx);
         self.render_correction(ctx);
+        self.render_quit_confirm(ctx);
     }
 
     /// Root-viewport painting (§ 4.0.3 Setup / Fix-deps surface). Tray-first apps

@@ -93,6 +93,15 @@ impl CorrectionState {
             self.text = format!("{} {}", self.text.trim(), transcribed);
         }
     }
+
+    /// Whether the green "transcribed — edit before applying" hint applies:
+    /// only once a dictated transcript was injected this correction session,
+    /// and not while a new dictation is live (mirrors `correction.jsx`, where
+    /// the hint is gated on `transcribedInstr && !dictating`). Hand-typed text
+    /// must not claim it was transcribed.
+    pub fn show_transcribed_hint(&self, flags: CorrectionFlags) -> bool {
+        self.last_injected.is_some() && !flags.dictating
+    }
 }
 
 /// Phase-derived flags for the Correction UI (handoff §11 "States"). Pure so it
@@ -400,6 +409,26 @@ mod tests {
         );
         let idle = CorrectionFlags::from_phase(&Phase::CorrectingAwaitingInstructions);
         assert!(!idle.applying && !idle.dictating && !idle.transcribing);
+    }
+
+    #[test]
+    fn transcribed_hint_requires_an_injected_dictation_not_typed_text() {
+        let awaiting = CorrectionFlags::from_phase(&Phase::CorrectingAwaitingInstructions);
+        let dictating = CorrectionFlags::from_phase(&Phase::CorrectingRecordingInstr);
+
+        // Hand-typed text alone must NOT claim it was transcribed.
+        let typed = CorrectionState {
+            text: "make it shorter".into(),
+            ..Default::default()
+        };
+        assert!(!typed.show_transcribed_hint(awaiting));
+
+        // After a dictation is injected the hint shows — but not while a new
+        // dictation is live.
+        let mut dictated = CorrectionState::default();
+        dictated.inject_dictation("spoken fix");
+        assert!(dictated.show_transcribed_hint(awaiting));
+        assert!(!dictated.show_transcribed_hint(dictating));
     }
 
     #[test]

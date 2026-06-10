@@ -24,6 +24,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,6 +102,8 @@ pub struct SingleInstanceGuard {
     /// which the loop observes via a disconnected channel.
     _stop: Arc<()>,
     rx: mpsc::Receiver<FocusRequest>,
+    /// Set by the accept thread when it exits (see [`Self::accept_loop_stopped`]).
+    accept_done: Arc<AtomicBool>,
 }
 
 impl SingleInstanceGuard {
@@ -113,6 +116,13 @@ impl SingleInstanceGuard {
     /// The actor pumps this on its tick and brings the Setup window forward.
     pub fn try_recv(&self) -> Option<FocusRequest> {
         self.rx.try_recv().ok()
+    }
+
+    /// A flag the accept thread sets when it exits. Clone before dropping the
+    /// guard to observe that the loop wound down (it polls, so expect it within
+    /// ~one poll interval of the drop).
+    pub fn accept_loop_stopped(&self) -> Arc<AtomicBool> {
+        self.accept_done.clone()
     }
 }
 
@@ -184,24 +194,36 @@ fn create_runtime_dir_0700(dir: &Path) -> Result<()> {
         .map_err(AppError::Io)
 }
 
+/// How often the accept loop wakes to check for shutdown when idle. Guard drop
+/// is observed within about one interval.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Spawn the resident accept loop and return the owning guard.
 fn spawn_owner(listener: UnixListener, socket_path: PathBuf) -> SingleInstanceGuard {
     let (tx, rx) = mpsc::channel::<FocusRequest>();
     let stop = Arc::new(());
     let stop_weak = Arc::downgrade(&stop);
+    let accept_done = Arc::new(AtomicBool::new(false));
+    let done = accept_done.clone();
 
     std::thread::Builder::new()
         .name("shama-single-instance".into())
         .spawn(move || {
-            // A short accept timeout lets us notice the guard being dropped
+            // Nonblocking accept + poll: a blocking `accept()` could pin this
+            // thread past guard drop until the next connection arrived, so we
+            // wake every interval to notice the guard being dropped
             // (stop_weak upgraded == None) and exit promptly.
-            let _ = listener.set_nonblocking(false);
-            for conn in listener.incoming() {
+            let _ = listener.set_nonblocking(true);
+            loop {
                 if stop_weak.upgrade().is_none() {
                     break;
                 }
-                match conn {
-                    Ok(stream) => {
+                match listener.accept() {
+                    Ok((stream, _addr)) => {
+                        // The accepted stream inherits nonblocking; restore
+                        // blocking reads (read_focus_request sets its own
+                        // short read timeout).
+                        let _ = stream.set_nonblocking(false);
                         if let Some(req) = read_focus_request(stream) {
                             // If the receiver is gone, the guard was dropped; stop.
                             if tx.send(req).is_err() {
@@ -209,16 +231,18 @@ fn spawn_owner(listener: UnixListener, socket_path: PathBuf) -> SingleInstanceGu
                             }
                         }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        // Idle: nothing to accept.
+                        std::thread::sleep(ACCEPT_POLL_INTERVAL);
+                    }
                     Err(_) => {
-                        // Transient accept error: brief backoff, then continue
-                        // unless we're shutting down.
+                        // Transient accept error: brief backoff, then re-check
+                        // the stop signal at the top of the loop.
                         std::thread::sleep(Duration::from_millis(20));
-                        if stop_weak.upgrade().is_none() {
-                            break;
-                        }
                     }
                 }
             }
+            done.store(true, Ordering::SeqCst);
         })
         .expect("spawn single-instance accept loop");
 
@@ -226,6 +250,7 @@ fn spawn_owner(listener: UnixListener, socket_path: PathBuf) -> SingleInstanceGu
         socket_path,
         _stop: stop,
         rx,
+        accept_done,
     }
 }
 
@@ -347,6 +372,26 @@ mod tests {
         // Acquire must unlink the stale file (connect fails) and bind fresh.
         let outcome = SingleInstance::acquire(&sock).unwrap();
         assert!(matches!(outcome, SingleInstanceOutcome::Owner(_)));
+    }
+
+    #[test]
+    fn accept_thread_exits_promptly_after_guard_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("instance.sock");
+        let guard = match SingleInstance::acquire(&sock).unwrap() {
+            SingleInstanceOutcome::Owner(g) => g,
+            SingleInstanceOutcome::AlreadyRunning => panic!("first acquire should own"),
+        };
+        let stopped = guard.accept_loop_stopped();
+        drop(guard);
+        // The loop polls; expect exit within a few intervals (generous bound).
+        for _ in 0..100 {
+            if stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("accept thread still running 1s after guard drop");
     }
 
     #[test]

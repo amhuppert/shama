@@ -367,10 +367,13 @@ impl HistoryStore {
                    FROM sessions s
                    LEFT JOIN latest ON latest.session_id = s.id AND latest.rn = 1
                    WHERE s.id = ?1";
-                let found = c
-                    .query_row(sql, [session_id], |r| r.get::<_, Option<String>>(0))
-                    .ok();
-                Ok(found)
+                // Only "no such session" maps to `None`; any other error (type
+                // mismatch, I/O fault) must propagate, not read as absent.
+                match c.query_row(sql, [session_id], |r| r.get::<_, Option<String>>(0)) {
+                    Ok(text) => Ok(Some(text)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(e) => Err(e),
+                }
             })
             .await
             .map_err(map_tokio_sqlite)
@@ -380,7 +383,15 @@ impl HistoryStore {
     pub async fn get_session(&self, session_id: i64) -> Result<Option<Session>> {
         let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1");
         self.conn
-            .call(move |c| Ok(c.query_row(&sql, [session_id], map_session_row).ok()))
+            .call(
+                // Only "no such session" maps to `None`; a corrupt row (bad
+                // status/mode enum string) must propagate as an error.
+                move |c| match c.query_row(&sql, [session_id], map_session_row) {
+                    Ok(s) => Ok(Some(s)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(e) => Err(e),
+                },
+            )
             .await
             .map_err(map_tokio_sqlite)
     }

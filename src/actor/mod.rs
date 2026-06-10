@@ -221,6 +221,10 @@ pub struct StateActor {
     correction_cancel: Option<CancellationToken>,
     /// Reply channel for an in-flight `serve` request (FR-G10.3).
     serve_reply: Option<tokio::sync::oneshot::Sender<Result<ServeTranscribeResponse>>>,
+    /// Set when a `QuitConfirmed` is consumed *mid-stage* by [`Self::await_stage`]
+    /// (the command never reaches [`Self::handle`], so the run loop checks this
+    /// flag to end after the stage finalizes its §5.3 durable persistence).
+    quit_pending: bool,
 }
 
 /// Handles returned by [`StateActor::new`] so callers (L5 / tests) can drive the
@@ -261,6 +265,7 @@ impl StateActor {
             correction_audio: None,
             correction_cancel: None,
             serve_reply: None,
+            quit_pending: false,
         };
         let handles = ActorHandles {
             command_tx: cmd_tx,
@@ -369,6 +374,12 @@ impl StateActor {
                 RunEvent::Cmd(Some(cmd)) => {
                     if self.handle(cmd).await {
                         break; // QuitConfirmed
+                    }
+                    if self.quit_pending {
+                        // A QuitConfirmed was consumed mid-stage by
+                        // `await_stage` (inside the pipeline this `handle`
+                        // drove); its durable persistence is done — stop now.
+                        break;
                     }
                 }
                 RunEvent::Cmd(None) => break, // all senders dropped
@@ -874,7 +885,11 @@ impl StateActor {
             }
             Phase::CorrectingRecordingInstr => {
                 // Discard refinement recording + write cancelled attempt, then
-                // return to AwaitingInstructions (§ 5.3 row).
+                // return to AwaitingInstructions (§ 5.3 row). Release the armed
+                // capture stream too (§ 5.7) — the mic must not stay live (and
+                // the drain tick must not keep accumulating) while the user
+                // edits instructions.
+                self.discard_recording_session();
                 self.write_cancelled_correction(AttemptSource::DictatedAborted, None)
                     .await;
                 self.correction_audio = None;
@@ -1591,10 +1606,12 @@ impl StateActor {
     // =======================================================================
 
     /// Await a backend future while concurrently servicing the command channel
-    /// so a `Cancel`/`Quit` can trip `cancel` mid-stage (module docs). Commands
-    /// that are *not* cancel/quit during a stage are ignored with the busy
-    /// notification (§ 5.3: the actor never accepts a hotkey state change while a
-    /// job is in progress). Returns the backend's result once it resolves.
+    /// so a `Cancel`/`QuitConfirmed` can trip `cancel` mid-stage (module docs);
+    /// an unconfirmed `Quit` is noted but does not cancel (FR-G9.3/9.4 — the
+    /// confirmation UI decides). Commands that are *not* cancel/quit during a
+    /// stage are ignored with the busy notification (§ 5.3: the actor never
+    /// accepts a hotkey state change while a job is in progress). Returns the
+    /// backend's result once it resolves.
     async fn await_stage<F, T>(&mut self, fut: F, cancel: &CancellationToken) -> Result<T>
     where
         F: std::future::Future<Output = Result<T>>,
@@ -1612,9 +1629,21 @@ impl StateActor {
                             // returns Cancelled, which the caller maps to the
                             // state-specific persistence.
                         }
-                        Some(Command::Quit) | Some(Command::QuitConfirmed) => {
+                        Some(Command::Quit) => {
+                            // The unconfirmed quit *request* (FR-G9.3/9.4): the
+                            // L4 surface owns the confirmation and sends
+                            // `QuitConfirmed` on accept. Cancelling here would
+                            // abort the user's in-flight work before they
+                            // confirmed anything, so the stage keeps running.
+                            tracing::debug!("quit requested during busy stage; awaiting confirmation");
+                        }
+                        Some(Command::QuitConfirmed) => {
                             // Trip + keep awaiting so the in-flight result is
-                            // finalized; the run loop ends after this stage.
+                            // finalized with its §5.3 durable persistence, and
+                            // flag the run loop to end after this stage (the
+                            // command is consumed here and never reaches
+                            // `handle`, so the flag carries the quit out).
+                            self.quit_pending = true;
                             cancel.cancel();
                         }
                         Some(Command::ServeTranscribe(req)) => {
@@ -2562,6 +2591,121 @@ mod tests {
         let attempts = h.store.list_correction_attempts(sid).await.unwrap();
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].status, AttemptStatus::Cancelled);
+    }
+
+    /// A transcriber that succeeds after a real (small) delay, so a pre-queued
+    /// command is serviced by `await_stage` while the stage is in flight.
+    struct SlowOkTranscriber;
+    #[async_trait::async_trait]
+    impl TranscriptionBackend for SlowOkTranscriber {
+        async fn transcribe(
+            &self,
+            _audio: AudioBytes,
+            _ctx: &TranscriptionContext<'_>,
+            cancel: CancellationToken,
+        ) -> Result<RawTranscript> {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                    Ok(RawTranscript("slow but fine".into()))
+                }
+                _ = cancel.cancelled() => Err(AppError::Cancelled),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quit_confirmed_mid_stage_finalizes_durably_and_stops_the_run_loop() {
+        // §5.3 Quit column / FR-G9.4: a `QuitConfirmed` arriving while a
+        // pipeline stage is awaiting must (1) trip the stage so the durable
+        // cancelled row is written, and (2) terminate the actor's run loop —
+        // not leave it running with the quit silently consumed.
+        let fake = Arc::new(FakeCapture::delivering(
+            CaptureFormat { sample_rate: 16_000, channels: 1 },
+            vec![0.1; 8_000],
+        ));
+        let h = HarnessBuilder::new()
+            .transcription(Arc::new(BlockingTranscriber))
+            .audio_capture(fake)
+            .build()
+            .await;
+        let cmd_tx = h.handles.command_tx.clone();
+        let store = h.store.clone();
+
+        // Drive the real run loop: record → stop (pipeline blocks in the
+        // transcriber) → QuitConfirmed mid-stage.
+        cmd_tx.try_send(Command::StartRecording(Mode::Clipboard)).unwrap();
+        cmd_tx.try_send(Command::StopRecording).unwrap();
+        cmd_tx.try_send(Command::QuitConfirmed).unwrap();
+        let run = tokio::spawn(h.actor.run());
+
+        // The actor must stop on its own — `cmd_tx` stays alive, so this only
+        // completes if the quit was honored (not via channel-close).
+        tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("actor run loop did not stop after QuitConfirmed mid-stage")
+            .unwrap();
+        drop(cmd_tx);
+
+        // The §5.3 durable row was persisted before the loop ended.
+        let rows = store.list_history(None, 10, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session.status, SessionStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_quit_mid_stage_does_not_cancel_the_job() {
+        // FR-G9.3/9.4: a bare `Quit` (the *request*) while a stage is running
+        // must not abort the user's work — the L4 surface owns the
+        // confirmation and only `QuitConfirmed` cancels.
+        let mut h = HarnessBuilder::new()
+            .transcription(Arc::new(SlowOkTranscriber))
+            .build()
+            .await;
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        h.supply(1500);
+        // Pre-queue the unconfirmed Quit so `await_stage` services it while
+        // the transcriber is in flight.
+        h.queue(Command::Quit);
+        h.send(Command::StopRecording).await;
+
+        // The pipeline ran to a successful completion (not Cancelled) and the
+        // actor is not flagged to stop.
+        assert_eq!(h.phase(), Phase::Idle);
+        assert!(!h.actor.quit_pending);
+        let sid = h.state().last_session_id.expect("session committed");
+        let session = h.store.get_session(sid).await.unwrap().unwrap();
+        assert_eq!(session.status, SessionStatus::Ok);
+        assert_eq!(session.raw_text.as_deref(), Some("slow but fine"));
+    }
+
+    #[tokio::test]
+    async fn cancel_dictation_recording_releases_live_capture_session() {
+        // § 5.7: cancelling the dictated-instruction sub-recording must release
+        // the mic (drop the armed session) and stop the drain tick, exactly
+        // like cancelling a normal recording — not leave the stream live for
+        // the rest of the correction flow.
+        let fake = Arc::new(FakeCapture::delivering(
+            CaptureFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            vec![0.1; 8_000],
+        ));
+        let mut h = HarnessBuilder::new().audio_capture(fake).build().await;
+        let sid = seed_ok_session(&h.store).await;
+        h.actor.state.last_session_id = Some(sid);
+        h.send(Command::CorrectLast).await;
+        h.send(Command::StartDictateInstructions).await;
+        assert_eq!(h.phase(), Phase::CorrectingRecordingInstr);
+        assert!(h.actor.recording_session.is_some());
+        assert!(h.actor.recording_started.is_some());
+
+        h.send(Command::Cancel).await;
+        assert_eq!(h.phase(), Phase::CorrectingAwaitingInstructions);
+        // Mic released, drain tick disarmed, ring buffer cleared.
+        assert!(h.actor.recording_session.is_none());
+        assert!(h.actor.recording_started.is_none());
+        assert!(h.actor.recording_samples.is_empty());
     }
 
     #[tokio::test]

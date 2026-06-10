@@ -10,6 +10,7 @@ pub mod widgets;
 
 pub mod icons;
 
+pub mod confirm;
 pub mod correction;
 pub mod history;
 pub mod indicator;

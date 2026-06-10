@@ -156,6 +156,36 @@ pub fn history_row_vm(row: &HistoryRow, projects: &[ValidProject]) -> HistoryRow
     }
 }
 
+/// Build the History filter-popover project list: every registered project,
+/// plus any project id still referenced by the loaded rows but no longer in
+/// the registry (flagged `removed`, matching the rows' "· removed" chip), so
+/// sessions from removed projects stay filterable.
+pub fn filter_projects(
+    rows: &[HistoryRowVm],
+    projects: &[ValidProject],
+) -> Vec<super::history::FilterProject> {
+    let mut out: Vec<super::history::FilterProject> = projects
+        .iter()
+        .map(|p| super::history::FilterProject {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            removed: false,
+        })
+        .collect();
+    for row in rows {
+        if let (true, Some(id), Some(name)) = (row.project_removed, &row.project_id, &row.project_name) {
+            if !out.iter().any(|f| &f.id == id) {
+                out.push(super::history::FilterProject {
+                    id: id.clone(),
+                    name: name.clone(),
+                    removed: true,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Pull a serve `projectPath` out of a session's config-snapshot JSON, if any.
 /// Best-effort: an absent/!string field yields `None`.
 fn serve_path_from_snapshot(json: &str) -> Option<String> {
@@ -395,6 +425,45 @@ mod tests {
             name: name.into(),
             voice_json_path: PathBuf::from("/tmp/voice.json"),
         }
+    }
+
+    #[test]
+    fn filter_projects_includes_removed_projects_referenced_by_rows() {
+        let registry = vec![vp("p1", "Project One")];
+        let row_for = |id: Option<&str>| {
+            let (project_name, project_removed) = resolve_project(id, &registry);
+            crate::ui::history::HistoryRowVm {
+                session_id: 1,
+                timestamp: "May 30, 2:48 PM".into(),
+                project_id: id.map(str::to_string),
+                project_name,
+                project_removed,
+                mode: SessionMode::Clipboard,
+                status: SessionStatus::Ok,
+                serve_path: None,
+                latest_text: None,
+                clean_text: None,
+                raw_text: None,
+                error_message: None,
+                duration_label: "0:11".into(),
+                revisions: vec![],
+            }
+        };
+        let rows = vec![
+            row_for(Some("p1")),
+            row_for(Some("gone")), // no longer registered
+            row_for(Some("gone")), // duplicate must not produce two entries
+            row_for(None),         // no-project rows add nothing
+        ];
+
+        let filters = filter_projects(&rows, &registry);
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[0].id, "p1");
+        assert!(!filters[0].removed);
+        // The removed project is filterable, labeled by its retained id.
+        assert_eq!(filters[1].id, "gone");
+        assert_eq!(filters[1].name, "gone");
+        assert!(filters[1].removed);
     }
 
     #[test]

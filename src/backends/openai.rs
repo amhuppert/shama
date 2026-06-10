@@ -232,8 +232,14 @@ impl OpenAiTranscription {
                 return ra.min(self.policy.total_timeout);
             }
         }
+        self.jittered_base_backoff()
+    }
+
+    /// The configured base backoff plus jitter in [0, base), shared by the
+    /// HTTP-error and transport-error retry paths so two clients don't retry
+    /// in lockstep.
+    fn jittered_base_backoff(&self) -> Duration {
         let base = self.policy.retry_backoff;
-        // Jitter in [0, base) so two clients don't retry in lockstep.
         let jitter_ms = if base.is_zero() {
             0
         } else {
@@ -296,7 +302,7 @@ impl TranscriptionBackend for OpenAiTranscription {
                     tracing::warn!(error = %e, attempt, "transcription transport error");
                     let is_last = attempt + 1 >= max_attempts;
                     if !is_last {
-                        let wait = self.policy.retry_backoff;
+                        let wait = self.jittered_base_backoff();
                         tokio::select! {
                             _ = self.sleeper.sleep(wait) => {}
                             _ = cancel.cancelled() => return Err(AppError::Cancelled),
@@ -654,6 +660,36 @@ mod tests {
             .unwrap();
         assert_eq!(out, RawTranscript("late".into()));
         assert_eq!(exec.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn transport_error_backoff_is_jittered_like_http_backoff() {
+        // The transport-error retry path must use the same jittered backoff as
+        // the HTTP-error path (FR-G5.11 "500 ms jittered"), so concurrent
+        // clients don't retry in lockstep. Jitter is in [0, base): every wait
+        // lands in [base, 2*base), and across many draws they are not all equal.
+        let mut waits = Vec::new();
+        for _ in 0..16 {
+            let (b, _, sleeper) = backend(
+                vec![Err(AppError::Transcription("timeout".into())), ok_resp("late")],
+                TranscriptionPolicy::default(),
+            );
+            b.transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
+                .await
+                .unwrap();
+            waits.extend(sleeper.waits.lock().unwrap().iter().copied());
+        }
+        assert_eq!(waits.len(), 16);
+        for w in &waits {
+            assert!(
+                *w >= Duration::from_millis(500) && *w < Duration::from_millis(1000),
+                "wait {w:?} outside jittered [base, 2*base)"
+            );
+        }
+        assert!(
+            waits.iter().any(|w| *w != waits[0]),
+            "16 identical backoffs — transport path is not jittered"
+        );
     }
 
     #[tokio::test]

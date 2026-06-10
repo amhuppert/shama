@@ -57,6 +57,20 @@ use crate::error::AppError;
 /// the build-time `CARGO_PKG_VERSION` so it tracks `Cargo.toml`.
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Maximum accepted `POST /transcribe` request-body size (64 MiB).
+///
+/// axum applies a **2 MiB** default request-body limit to every route, and the
+/// `Multipart` extractor enforces it. A recorded clip easily exceeds that — a
+/// few minutes of WebM/Opus is several MiB — so the default silently rejected
+/// longer dictations: the oversized body is refused and the connection reset
+/// mid-upload, which a client `fetch` surfaces as an opaque `TypeError: fetch
+/// failed` (no HTTP status, no history row written). We raise the cap well above
+/// any realistic dictation (~an hour of Opus); OpenAI's own 25 MB file limit is
+/// the effective downstream ceiling and produces a proper `transcribe_failed`
+/// row for anything larger. The bound is retained (not disabled) as basic
+/// OOM/DoS protection for the unauthenticated loopback API (NFR-G8).
+pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Router state (DI seam) — cloned per request by axum.
 // ---------------------------------------------------------------------------
@@ -121,6 +135,11 @@ pub fn router(state: ServerState) -> Router {
         .route("/transcribe", post(handle_transcribe))
         .route("/health", get(handle_health))
         .fallback(any(handle_fallback))
+        // Raise axum's 2 MiB default body cap so larger clips aren't rejected
+        // (and the connection reset) before the handler runs (see
+        // [`MAX_UPLOAD_BYTES`]). Applies to every route; only `/transcribe`
+        // carries a body.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .layer(axum::middleware::from_fn(move |req, next| {
             let origin = cors_origin.clone();
             cors_layer(origin, verbose, req, next)
@@ -987,6 +1006,28 @@ mod tests {
                 .unwrap();
             reqwest::multipart::Form::new().part("audio", part)
         }
+    }
+
+    // A clip larger than axum's 2 MiB default body limit must still be accepted
+    // (regression: longer dictations were rejected with a connection reset that
+    // a client `fetch` reported as an opaque "fetch failed", losing the audio
+    // with no history row). The body is well over 2 MiB but under
+    // [`MAX_UPLOAD_BYTES`]; the fake transcriber ignores the bytes.
+    #[tokio::test]
+    async fn post_transcribe_accepts_clip_larger_than_axum_default_limit() {
+        let srv = ServerBuilder::new().start().await;
+        let big = vec![0u8; 3 * 1024 * 1024]; // 3 MiB > axum's 2 MiB default
+        let resp = Server::client()
+            .post(format!("{}/transcribe", srv.base))
+            .multipart(Server::audio_form_with("clip.webm", "audio/webm", big))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "ok");
+        // A durable session row was written (proves it reached the pipeline).
+        assert_eq!(srv.session_count().await, 1);
     }
 
     #[tokio::test]

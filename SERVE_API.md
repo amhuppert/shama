@@ -52,6 +52,14 @@ endpoint.
 
 Unknown fields are accepted and ignored — the body is still drained so the request parses.
 
+**Body size:** the total request body is capped at **64 MiB** (`MAX_UPLOAD_BYTES`),
+well above any realistic clip (~an hour of WebM/Opus). This deliberately overrides
+axum's 2 MiB default, which would otherwise reject longer recordings by resetting
+the connection mid-upload — a client `fetch` sees that as an opaque
+`TypeError: fetch failed` with no HTTP status and no history row. OpenAI's own
+25 MB file limit is the effective downstream ceiling; a clip that passes this cap
+but exceeds OpenAI's limit fails as a normal `transcribe_failed` (with a row).
+
 **Success — `200 OK`**
 
 ```json

@@ -335,7 +335,7 @@ mod tests {
         // ±1.0 map to the symmetric rails ±32767, not beyond.
         assert_eq!(out.samples[1], i16::MIN + 1); // −32767
         assert_eq!(out.samples[2], i16::MAX); // +32767
-        // None counted as a saturation (none exceeded |1.0|).
+                                              // None counted as a saturation (none exceeded |1.0|).
         assert_eq!(out.saturated_samples, 0);
         assert!(out.saturation_diagnostic().is_none());
     }

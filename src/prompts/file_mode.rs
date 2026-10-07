@@ -119,8 +119,10 @@ pub struct FileModeCleanupPromptInputs<'a> {
 pub fn build_file_mode_cleanup_prompt(inputs: &FileModeCleanupPromptInputs<'_>) -> String {
     let context_section = build_file_sections(inputs.context_files, SectionType::Context);
     let vocabulary_section = build_file_sections(inputs.vocabulary_files, SectionType::Vocabulary);
-    let instructions_section =
-        build_file_sections(inputs.instructions_files, SectionType::AdditionalInstructions);
+    let instructions_section = build_file_sections(
+        inputs.instructions_files,
+        SectionType::AdditionalInstructions,
+    );
 
     format!(
         "{context_section}{vocabulary_section}Prior document content (continue from where this ends):\n<prior-output>\n{prior}\n</prior-output>\n\nTranscribed Text:\n<transcription>\n{transcription}\n</transcription>\n\n{instructions_section}",
@@ -199,7 +201,9 @@ mod tests {
         // The real prior-output slot got the real value...
         assert!(out.contains("<prior-output>\nREAL PRIOR\n</prior-output>"));
         // ...and the transcript's literal tokens survived untouched.
-        assert!(out.contains("<transcription>\n{PRIOR_OUTPUT} and {TRANSCRIPTION}\n</transcription>"));
+        assert!(
+            out.contains("<transcription>\n{PRIOR_OUTPUT} and {TRANSCRIPTION}\n</transcription>")
+        );
     }
 
     #[test]

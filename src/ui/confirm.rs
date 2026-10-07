@@ -40,7 +40,7 @@ pub fn quit_confirm_message(phase: &Phase) -> Option<&'static str> {
         Phase::CorrectingTranscribingInstr | Phase::CorrectingCleaning => {
             Some("Cancel the correction attempt and quit?")
         }
-        Phase::Idle | Phase::Error => None,
+        Phase::Idle => None,
     }
 }
 
@@ -77,8 +77,14 @@ pub fn show_quit_confirm(ui: &mut Ui, message: &str) -> Option<QuitConfirmAction
         if widgets::button(ui, "Quit", BtnVariant::Danger, BtnSize::Default, true).clicked() {
             action = Some(QuitConfirmAction::ConfirmQuit);
         }
-        if widgets::button(ui, "Keep working", BtnVariant::Default, BtnSize::Default, true)
-            .clicked()
+        if widgets::button(
+            ui,
+            "Keep working",
+            BtnVariant::Default,
+            BtnSize::Default,
+            true,
+        )
+        .clicked()
         {
             action = Some(QuitConfirmAction::KeepWorking);
         }
@@ -96,17 +102,22 @@ mod tests {
 
     #[test]
     fn quit_confirm_message_covers_every_busy_phase_and_skips_idle() {
-        // § 5.3 Quit column: every busy phase confirms; Idle/Error quit at once.
-        assert!(quit_confirm_message(&Phase::Recording).unwrap().contains("Discard"));
-        assert!(quit_confirm_message(&Phase::Transcribing).unwrap().contains("transcription"));
+        // § 5.3 Quit column: every busy phase confirms; Idle quits at once.
+        assert!(quit_confirm_message(&Phase::Recording)
+            .unwrap()
+            .contains("Discard"));
+        assert!(quit_confirm_message(&Phase::Transcribing)
+            .unwrap()
+            .contains("transcription"));
         // FR-G9.4: cleaning warns about the clipboard fallback, not discard.
         let cleaning = quit_confirm_message(&Phase::Cleaning).unwrap();
         assert!(cleaning.contains("clipboard"));
         assert!(quit_confirm_message(&Phase::CorrectingAwaitingInstructions).is_some());
-        assert!(quit_confirm_message(&Phase::CorrectingRecordingInstr).unwrap().contains("Discard"));
+        assert!(quit_confirm_message(&Phase::CorrectingRecordingInstr)
+            .unwrap()
+            .contains("Discard"));
         assert!(quit_confirm_message(&Phase::CorrectingTranscribingInstr).is_some());
         assert!(quit_confirm_message(&Phase::CorrectingCleaning).is_some());
         assert!(quit_confirm_message(&Phase::Idle).is_none());
-        assert!(quit_confirm_message(&Phase::Error).is_none());
     }
 }

@@ -23,16 +23,27 @@ pub enum UiEvent {
     SessionCommitted {
         session_id: i64,
         status: SessionStatus,
+        copied: bool,
     },
     /// A correction revision was committed.
     CorrectionCommitted {
         session_id: i64,
         correction_id: i64,
+        copied: bool,
     },
+    ResultUnsaved {
+        text: String,
+        copied: bool,
+    },
+    CorrectionAttemptFailed,
+    HistoryRequested,
+    HistoryChanged,
     /// A dictated refinement instruction finished transcribing (FR-G7.5). The
     /// `text` is the transcribed instruction; the UI injects it into the
     /// correction field for review/edit before Apply.
-    DictationTranscribed { text: String },
+    DictationTranscribed {
+        text: String,
+    },
     /// The active project changed (tray radio or persistence hydrate).
     ActiveProjectChanged,
     /// An error/warning to surface (toast/notification + log).
@@ -59,6 +70,7 @@ mod tests {
         let a = UiEvent::SessionCommitted {
             session_id: 7,
             status: SessionStatus::Ok,
+            copied: true,
         };
         assert_eq!(a.clone(), a);
         let e = UiEvent::Error {

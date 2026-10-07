@@ -13,15 +13,15 @@
 //! `main.rs`; see [`resolve_claude_path`], [`resolve_api_key`],
 //! [`evaluate_dependencies`], and [`RegistrySnapshotResolver`].
 
+use crate::projects::ProjectCatalog;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
 
 use crate::actor::SnapshotResolver;
 use crate::config::paths::{KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE};
 use crate::config::AppConfig;
 use crate::domain::ids::ProjectId;
-use crate::error::{AppError, Result};
 use crate::domain::snapshot::RecordingConfigSnapshot;
+use crate::error::{AppError, Result};
 use crate::projects::{
     parse_registry, resolve_snapshot, LayerInput, OsFileReader, ResolveInputs, ValidProject,
     VoiceJson,
@@ -30,7 +30,7 @@ use crate::projects::{
 /// `app_meta.claude_path` key — the auto-detected probe cache (spec § 4.0.2 /
 /// § 4.0.3 "App-level settings"). Kept here (not just in the store) because the
 /// bootstrap reads/writes it directly during dependency resolution.
-pub const APP_META_CLAUDE_PATH: &str = "claude_path";
+pub use crate::history::store::APP_META_CLAUDE_PATH;
 
 /// The explicit development gate that lets a **release** build read
 /// `OPENAI_API_KEY` from the environment (spec § 4.0.2). Debug builds always
@@ -260,10 +260,7 @@ fn is_executable_file(p: &Path) -> bool {
 /// `cached` is the current `app_meta.claude_path` value (passed in, not read
 /// here, so the function stays pure). The first hit wins; `from_cache` marks
 /// whether the caller needs to persist the (new) value.
-pub fn resolve_claude_path(
-    probe: &dyn ExecProbe,
-    cached: Option<&str>,
-) -> ResolvedClaude {
+pub fn resolve_claude_path(probe: &dyn ExecProbe, cached: Option<&str>) -> ResolvedClaude {
     // 1) Cached absolute path, still valid.
     if let Some(c) = cached.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(c);
@@ -416,17 +413,13 @@ pub struct RegistrySnapshotResolver {
     /// App-level fallbacks from `settings.toml`/`preferences.toml`.
     config: AppConfig,
     /// Current registry projects (swapped by the FR-G4.3 poll).
-    projects: Arc<RwLock<Vec<ValidProject>>>,
+    projects: ProjectCatalog,
 }
 
 impl RegistrySnapshotResolver {
     /// Build a resolver from the global voice.json path + parsed app config.
     /// `projects` is shared with the registry poll so updates are visible here.
-    pub fn new(
-        global_voice_json: PathBuf,
-        config: AppConfig,
-        projects: Arc<RwLock<Vec<ValidProject>>>,
-    ) -> Self {
+    pub fn new(global_voice_json: PathBuf, config: AppConfig, projects: ProjectCatalog) -> Self {
         RegistrySnapshotResolver {
             global_voice_json,
             config,
@@ -468,11 +461,7 @@ impl RegistrySnapshotResolver {
         // that directory (or treat the path itself as the voice.json file).
         if let Some(p) = serve_project_path {
             let base = PathBuf::from(p);
-            let vj = if base
-                .file_name()
-                .map(|f| f == "voice.json")
-                .unwrap_or(false)
-            {
+            let vj = if base.file_name().map(|f| f == "voice.json").unwrap_or(false) {
                 base
             } else {
                 base.join("voice.json")
@@ -482,9 +471,11 @@ impl RegistrySnapshotResolver {
         }
         // Active registered project: look up its voice.json from the registry.
         let id = active_project?;
-        let projects = self.projects.read().ok()?;
-        let proj = projects.iter().find(|p| &p.id == id)?;
-        Some((proj.voice_json_path.clone(), Some(proj.name.clone())))
+        let entry = self.projects.lookup(id)?;
+        if entry.removed {
+            return None;
+        }
+        Some((entry.project.voice_json_path, Some(entry.project.name)))
     }
 }
 
@@ -664,7 +655,10 @@ mod tests {
         // §4.0.2: missing key is a hard blocker; after the Setup field writes a
         // key to the Keychain, a recheck (re-resolve + evaluate) un-gates.
         let kc = MutableKeychain::default();
-        let claude = ResolvedClaude { path: Some(PathBuf::from("/usr/bin/claude")), from_cache: false };
+        let claude = ResolvedClaude {
+            path: Some(PathBuf::from("/usr/bin/claude")),
+            from_cache: false,
+        };
         let cfg = AppConfig::default();
 
         // Absent → Missing → Blocked (requires the Setup gate).
@@ -675,7 +669,8 @@ mod tests {
         assert!(report.requires_setup_gate());
 
         // Write the key (the Setup action) + re-resolve → Keychain → Ok.
-        kc.write(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, "sk-live-123").unwrap();
+        kc.write(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, "sk-live-123")
+            .unwrap();
         let after = resolve_api_key(&kc, None, false);
         assert_eq!(after.source, ApiKeySource::Keychain);
         let report = evaluate_dependencies(&after, &claude, &cfg);
@@ -745,7 +740,10 @@ mod tests {
             .with_path("/nowhere")
             .with_exec("/opt/homebrew/bin/claude");
         let r = resolve_claude_path(&probe, None);
-        assert_eq!(r.path.as_deref(), Some(Path::new("/opt/homebrew/bin/claude")));
+        assert_eq!(
+            r.path.as_deref(),
+            Some(Path::new("/opt/homebrew/bin/claude"))
+        );
     }
 
     #[test]
@@ -827,14 +825,13 @@ mod tests {
         )
         .unwrap();
 
-        let projects = Arc::new(RwLock::new(Vec::new()));
+        let projects = ProjectCatalog::default();
         let resolver = RegistrySnapshotResolver::new(
             dir.path().join("no-global-voice.json"),
             AppConfig::default(),
             projects,
         );
-        let (snap, _diag) =
-            resolver.resolve(None, Some(proj_dir.to_str().unwrap()));
+        let (snap, _diag) = resolver.resolve(None, Some(proj_dir.to_str().unwrap()));
         // The serve path's voice.json was resolved and recorded on the snapshot.
         assert_eq!(snap.claude_model.as_deref(), Some("claude-sonnet-4-5"));
         assert!(snap
@@ -852,11 +849,11 @@ mod tests {
         let vj = dir.path().join("myproj-voice.json");
         std::fs::write(&vj, r#"{"claudeModel":"claude-opus"}"#).unwrap();
 
-        let projects = Arc::new(RwLock::new(vec![ValidProject {
+        let projects = ProjectCatalog::from_projects(vec![ValidProject {
             id: "p1".into(),
             name: "Project One".into(),
             voice_json_path: vj.clone(),
-        }]));
+        }]);
         let resolver = RegistrySnapshotResolver::new(
             dir.path().join("global.json"),
             AppConfig::default(),
@@ -875,7 +872,7 @@ mod tests {
         let resolver = RegistrySnapshotResolver::new(
             dir.path().join("global.json"),
             AppConfig::default(),
-            Arc::new(RwLock::new(Vec::new())),
+            ProjectCatalog::default(),
         );
         let (snap, _d) = resolver.resolve(None, None);
         assert!(snap.project_name.is_none());

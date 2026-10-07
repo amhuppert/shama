@@ -11,8 +11,7 @@
 //! The end-to-end audio is carried via the `serve` command path
 //! ([`Command::ServeTranscribe`]) because it threads encoded bytes straight through
 //! the running actor's pipeline and returns the durable result over a oneshot —
-//! a true headless trace that needs no `cpal` device and no `supply_audio` hook
-//! (which is only reachable on the actor's own task). The hotkey/clipboard path
+//! a headless trace that needs no cpal device. The hotkey/clipboard path
 //! is covered by the colocated `#[cfg(test)]` actor unit tests in
 //! `src/actor/mod.rs`; here we exercise the *spawned* run loop the binary uses.
 
@@ -24,12 +23,12 @@ use tokio_util::sync::CancellationToken;
 
 use shama::actor::{ActorBackends, SnapshotResolver, StateActor};
 use shama::backends::{
-    AudioBytes, CleanupBackend, CleanupInput, CleanupOutcome, RawTranscript, TranscriptionBackend,
+    AudioBytes, CleanupBackend, PreparedCleanup, RawTranscript, TranscriptionBackend,
     TranscriptionContext,
 };
 use shama::config::AppConfig;
 use shama::domain::commands::{Command, ServeStatus, ServeTranscribe};
-use shama::domain::ids::{Mode, ProjectId};
+use shama::domain::ids::ProjectId;
 use shama::domain::snapshot::RecordingConfigSnapshot;
 use shama::domain::state::{AppState, Phase};
 use shama::history::models::{SessionMode, SessionStatus};
@@ -63,15 +62,11 @@ impl TranscriptionBackend for FakeTranscriber {
 }
 
 struct FakeCleanup {
-    outcome: CleanupOutcome,
+    outcome: String,
 }
 #[async_trait::async_trait]
 impl CleanupBackend for FakeCleanup {
-    async fn clean(
-        &self,
-        _input: CleanupInput<'_>,
-        _cancel: CancellationToken,
-    ) -> Result<CleanupOutcome> {
+    async fn clean(&self, _input: &PreparedCleanup, _cancel: CancellationToken) -> Result<String> {
         Ok(self.outcome.clone())
     }
 }
@@ -147,11 +142,15 @@ async fn boot(
         notification: Arc::new(NoopNotifier),
         feedback: Arc::new(NoopSound),
         snapshot_resolver: Arc::new(FixedResolver(RecordingConfigSnapshot::default())),
-        audio_capture: None, // injected via supply_audio in this headless test
+        audio_capture: Arc::new(shama_capture_unavailable::Capture), // serve uploads never open a microphone
     };
 
-    let (actor, handles) =
-        StateActor::new(backends, store.clone(), AppConfig::default(), AppState::default());
+    let (actor, handles) = StateActor::new(
+        backends,
+        store.clone(),
+        AppConfig::default(),
+        AppState::default(),
+    );
     let command_tx = handles.command_tx.clone();
     let state_rx = handles.state_rx.clone();
     let event_rx = handles.event_tx.subscribe();
@@ -194,23 +193,10 @@ async fn record_transcribe_clean_commits_session_end_to_end() {
             fail: None,
         }),
         Arc::new(FakeCleanup {
-            outcome: CleanupOutcome::Ok {
-                text: "Hello, world.".into(),
-            },
+            outcome: "Hello, world.".into(),
         }),
     )
     .await;
-
-    // Sanity: the spawned run loop services commands — a StartRecording from the
-    // command funnel advances the published phase to Recording (the hotkey path).
-    h.command_tx
-        .send(Command::StartRecording(Mode::Clipboard))
-        .await
-        .unwrap();
-    wait_state(&mut h.state_rx, |s| s.phase == Phase::Recording).await;
-    // Cancel it (discard) so the pipeline is free for the serve trace.
-    h.command_tx.send(Command::Cancel).await.unwrap();
-    wait_state(&mut h.state_rx, |s| s.phase == Phase::Idle).await;
 
     // Full record→transcribe→clean→commit via the serve path (carries encoded audio
     // straight through the running actor and replies with the durable result).
@@ -218,7 +204,7 @@ async fn record_transcribe_clean_commits_session_end_to_end() {
     h.command_tx
         .send(Command::ServeTranscribe(ServeTranscribe {
             audio: b"RIFF....headless-wav".to_vec(),
-            audio_format: shama::audio::AudioFormat::wav(),
+            audio_format: shama::audio::UploadFormat::wav(),
             project_path: None,
             context: None,
             reply: reply_tx,
@@ -236,7 +222,7 @@ async fn record_transcribe_clean_commits_session_end_to_end() {
     assert_eq!(resp.status, ServeStatus::Ok);
     assert_eq!(resp.raw_text, "hello world");
     assert_eq!(resp.clean_text, "Hello, world.");
-    assert!(resp.session_id > 0);
+    assert!(resp.session_id.unwrap() > 0);
 
     // Back to Idle after commit.
     wait_state(&mut h.state_rx, |s| s.phase == Phase::Idle).await;
@@ -247,7 +233,7 @@ async fn record_transcribe_clean_commits_session_end_to_end() {
         if matches!(
             ev,
             shama::domain::events::UiEvent::SessionCommitted { session_id, .. }
-                if session_id == resp.session_id
+                if Some(session_id) == resp.session_id
         ) {
             saw_commit = true;
         }
@@ -257,7 +243,7 @@ async fn record_transcribe_clean_commits_session_end_to_end() {
     // The durable SQLite row matches (mode=serve, status=ok, cleaned text).
     let session = h
         .store
-        .get_session(resp.session_id)
+        .get_session(resp.session_id.unwrap())
         .await
         .unwrap()
         .expect("session row");
@@ -267,11 +253,14 @@ async fn record_transcribe_clean_commits_session_end_to_end() {
     assert_eq!(session.raw_text.as_deref(), Some("hello world"));
 
     // The clipboard received the cleaned text (§ 9.1 step 7).
-    assert_eq!(h.clipboard.last.lock().unwrap().as_deref(), Some("Hello, world."));
+    assert_eq!(
+        h.clipboard.last.lock().unwrap().as_deref(),
+        Some("Hello, world.")
+    );
 
     // last_session_id now points at the committed session (correction-eligible).
     let final_state = h.state_rx.borrow().clone();
-    assert_eq!(final_state.last_session_id, Some(resp.session_id));
+    assert_eq!(final_state.last_session_id, resp.session_id);
 }
 
 /// A transcription failure produces a `transcribe_failed` durable row and a
@@ -284,9 +273,7 @@ async fn transcription_failure_writes_failed_row_and_errs() {
             fail: Some("openai 500".into()),
         }),
         Arc::new(FakeCleanup {
-            outcome: CleanupOutcome::Ok {
-                text: "unused".into(),
-            },
+            outcome: "unused".into(),
         }),
     )
     .await;
@@ -295,7 +282,7 @@ async fn transcription_failure_writes_failed_row_and_errs() {
     h.command_tx
         .send(Command::ServeTranscribe(ServeTranscribe {
             audio: b"RIFF....bad".to_vec(),
-            audio_format: shama::audio::AudioFormat::wav(),
+            audio_format: shama::audio::UploadFormat::wav(),
             project_path: None,
             context: None,
             reply: reply_tx,
@@ -317,4 +304,13 @@ async fn transcription_failure_writes_failed_row_and_errs() {
         .iter()
         .any(|r| r.session.status == SessionStatus::TranscribeFailed));
     assert!(!rows.iter().any(|r| r.session.status == SessionStatus::Ok));
+}
+
+mod shama_capture_unavailable {
+    pub struct Capture;
+    impl shama::audio::capture::AudioCapture for Capture {
+        fn open(&self) -> shama::Result<shama::audio::capture::CaptureSession> {
+            panic!("serve must not open the microphone")
+        }
+    }
 }

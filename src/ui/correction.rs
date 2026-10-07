@@ -25,9 +25,9 @@ use egui::Ui;
 use crate::domain::ids::Mode;
 use crate::domain::state::Phase;
 
+use super::icons::{self, Glyph};
 use super::theme::{accent, bg, radius, text};
 use super::widgets::{self, font, BtnSize, BtnVariant, ChipTint};
-use super::icons::{self, Glyph};
 
 /// Window width (handoff §17: "Correction 460px wide").
 pub const WIDTH: f32 = 460.0;
@@ -69,6 +69,7 @@ pub enum CorrectionAction {
 /// and user edits are never lost on a failed attempt (handoff §11 promise).
 #[derive(Clone, Default, Debug)]
 pub struct CorrectionState {
+    pub dictate_hotkey: Option<String>,
     /// The current instructions text (typed and/or dictated).
     pub text: String,
     /// The last dictated transcript we injected, so re-renders don't re-append.
@@ -129,10 +130,7 @@ impl CorrectionFlags {
     /// Whether Apply is allowed: non-empty instructions, not applying, not
     /// dictating/transcribing (mirrors `correction.jsx` `canSubmit`).
     pub fn can_submit(&self, instructions: &str) -> bool {
-        !instructions.trim().is_empty()
-            && !self.applying
-            && !self.dictating
-            && !self.transcribing
+        !instructions.trim().is_empty() && !self.applying && !self.dictating && !self.transcribing
     }
 }
 
@@ -186,8 +184,16 @@ pub fn show_correction(
             );
             match (&target.project_name, target.project_removed) {
                 (Some(name), removed) => {
-                    let tint = if removed { ChipTint::RemovedNeutral } else { ChipTint::Neutral };
-                    let label = if removed { format!("{name} · removed") } else { name.clone() };
+                    let tint = if removed {
+                        ChipTint::RemovedNeutral
+                    } else {
+                        ChipTint::Neutral
+                    };
+                    let label = if removed {
+                        format!("{name} · removed")
+                    } else {
+                        name.clone()
+                    };
                     widgets::chip(ui, &label, tint);
                 }
                 (None, _) => {
@@ -253,9 +259,25 @@ pub fn show_correction(
     // Dictate toggle + transcribed hint + chord hint.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 9.0;
-        let dictate_label = if flags.dictating { "Stop dictating" } else { "Dictate instructions" };
-        let dictate_variant = if flags.dictating { BtnVariant::Primary } else { BtnVariant::Default };
-        if widgets::button(ui, dictate_label, dictate_variant, BtnSize::Small, !flags.applying).clicked() {
+        let dictate_label = if flags.dictating {
+            "Stop dictating"
+        } else {
+            "Dictate instructions"
+        };
+        let dictate_variant = if flags.dictating {
+            BtnVariant::Primary
+        } else {
+            BtnVariant::Default
+        };
+        if widgets::button(
+            ui,
+            dictate_label,
+            dictate_variant,
+            BtnSize::Small,
+            !flags.applying,
+        )
+        .clicked()
+        {
             action = Some(if flags.dictating {
                 CorrectionAction::StopDictate
             } else {
@@ -274,7 +296,9 @@ pub fn show_correction(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Keycaps (icon-rendered) rather than a plain-text "⌃⌥R" hint, whose
             // ⌃/⌥ glyphs aren't in egui's built-in fonts (they'd render as tofu).
-            widgets::keycap_strip(ui, "⌃⌥R", widgets::KeycapSize::Menu, false);
+            if let Some(chord) = &state.dictate_hotkey {
+                widgets::keycap_strip(ui, chord, widgets::KeycapSize::Menu, false);
+            }
         });
     });
 
@@ -364,26 +388,47 @@ fn applying_button(ui: &mut Ui, time: f64, reduced_motion: bool) {
         widgets::mono(font::BODY_MONO),
         text::INVERSE,
     );
-    let desired = egui::Vec2::new(galley.size().x + 18.0 + pad.x * 2.0, galley.size().y + pad.y * 2.0);
+    let desired = egui::Vec2::new(
+        galley.size().x + 18.0 + pad.x * 2.0,
+        galley.size().y + pad.y * 2.0,
+    );
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(super::theme::radius::MD), accent::CYAN);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(super::theme::radius::MD),
+        accent::CYAN,
+    );
     // Inverse spinner on the left.
     let spin_center = egui::Pos2::new(rect.left() + pad.x + 6.5, rect.center().y);
     // Draw a dark track + inverse arc.
-    painter.circle_stroke(spin_center, 6.0, egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(6, 9, 15, 77)));
-    let t = if reduced_motion { 0.0 } else { (time / 0.8) % 1.0 };
+    painter.circle_stroke(
+        spin_center,
+        6.0,
+        egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(6, 9, 15, 77)),
+    );
+    let t = if reduced_motion {
+        0.0
+    } else {
+        (time / 0.8) % 1.0
+    };
     let start = (t as f32) * std::f32::consts::TAU;
     for s in 0..8 {
         let a0 = start + std::f32::consts::FRAC_PI_2 * (s as f32 / 8.0);
         let a1 = start + std::f32::consts::FRAC_PI_2 * ((s + 1) as f32 / 8.0);
         painter.line_segment(
-            [spin_center + egui::Vec2::angled(a0) * 6.0, spin_center + egui::Vec2::angled(a1) * 6.0],
+            [
+                spin_center + egui::Vec2::angled(a0) * 6.0,
+                spin_center + egui::Vec2::angled(a1) * 6.0,
+            ],
             egui::Stroke::new(2.0, text::INVERSE),
         );
     }
     painter.galley(
-        egui::Pos2::new(rect.left() + pad.x + 18.0, rect.center().y - galley.size().y / 2.0),
+        egui::Pos2::new(
+            rect.left() + pad.x + 18.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
         galley,
         text::INVERSE,
     );
@@ -397,15 +442,27 @@ mod tests {
     fn flags_derive_from_phase() {
         assert_eq!(
             CorrectionFlags::from_phase(&Phase::CorrectingCleaning),
-            CorrectionFlags { applying: true, dictating: false, transcribing: false }
+            CorrectionFlags {
+                applying: true,
+                dictating: false,
+                transcribing: false
+            }
         );
         assert_eq!(
             CorrectionFlags::from_phase(&Phase::CorrectingRecordingInstr),
-            CorrectionFlags { applying: false, dictating: true, transcribing: false }
+            CorrectionFlags {
+                applying: false,
+                dictating: true,
+                transcribing: false
+            }
         );
         assert_eq!(
             CorrectionFlags::from_phase(&Phase::CorrectingTranscribingInstr),
-            CorrectionFlags { applying: false, dictating: false, transcribing: true }
+            CorrectionFlags {
+                applying: false,
+                dictating: false,
+                transcribing: true
+            }
         );
         let idle = CorrectionFlags::from_phase(&Phase::CorrectingAwaitingInstructions);
         assert!(!idle.applying && !idle.dictating && !idle.transcribing);
@@ -437,7 +494,7 @@ mod tests {
         assert!(awaiting.can_submit("make it shorter"));
         assert!(!awaiting.can_submit("   ")); // whitespace only
         assert!(!awaiting.can_submit("")); // empty
-        // Cannot submit while applying / dictating / transcribing.
+                                           // Cannot submit while applying / dictating / transcribing.
         assert!(!CorrectionFlags::from_phase(&Phase::CorrectingCleaning).can_submit("x"));
         assert!(!CorrectionFlags::from_phase(&Phase::CorrectingRecordingInstr).can_submit("x"));
         assert!(!CorrectionFlags::from_phase(&Phase::CorrectingTranscribingInstr).can_submit("x"));
@@ -458,14 +515,22 @@ mod tests {
 
     #[test]
     fn dictation_appends_to_typed_text() {
-        let mut s = CorrectionState { text: "keep names".into(), last_injected: None };
+        let mut s = CorrectionState {
+            text: "keep names".into(),
+            last_injected: None,
+            ..Default::default()
+        };
         s.inject_dictation("drop filler words");
         assert_eq!(s.text, "keep names drop filler words");
     }
 
     #[test]
     fn empty_dictation_is_ignored() {
-        let mut s = CorrectionState { text: "x".into(), last_injected: None };
+        let mut s = CorrectionState {
+            text: "x".into(),
+            last_injected: None,
+            ..Default::default()
+        };
         s.inject_dictation("");
         assert_eq!(s.text, "x");
     }
@@ -475,7 +540,11 @@ mod tests {
         // The core promise: after a failure the viewport state retains the text.
         // We model "failure" as the phase returning to AwaitingInstructions with
         // the same CorrectionState — the text field is never cleared by the UI.
-        let mut s = CorrectionState { text: "this is a name not a verb".into(), last_injected: None };
+        let mut s = CorrectionState {
+            text: "this is a name not a verb".into(),
+            last_injected: None,
+            ..Default::default()
+        };
         let flags = CorrectionFlags::from_phase(&Phase::CorrectingAwaitingInstructions);
         // can_submit stays true so the user can Retry with the same words.
         assert!(flags.can_submit(&s.text));

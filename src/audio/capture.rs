@@ -67,6 +67,7 @@ struct RingShared {
     tail: AtomicUsize,
     /// Set once if the producer ever found insufficient room (spec § 5.7).
     overflow: AtomicBool,
+    stream_failed: AtomicBool,
 }
 
 // SAFETY: access is disciplined as SPSC — only the producer writes `buf`
@@ -89,6 +90,7 @@ fn ring(capacity: usize) -> (RingProducer, RingConsumer) {
         head: AtomicUsize::new(0),
         tail: AtomicUsize::new(0),
         overflow: AtomicBool::new(false),
+        stream_failed: AtomicBool::new(false),
     });
     (
         RingProducer {
@@ -104,6 +106,11 @@ pub struct RingProducer {
 }
 
 impl RingProducer {
+    /// Latch callback failure without allocating or locking on the audio thread.
+    pub fn fail_stream(&self) {
+        self.shared.stream_failed.store(true, Ordering::Release);
+    }
+
     /// Push an interleaved block. RT-safe: no allocation, no locking. Returns
     /// `true` if the whole block was written; on insufficient free space it
     /// writes **nothing**, sets the overflow flag, and returns `false` (spec
@@ -125,7 +132,8 @@ impl RingProducer {
                 *s.buf[idx].get() = v;
             }
         }
-        s.head.store(head.wrapping_add(samples.len()), Ordering::Release);
+        s.head
+            .store(head.wrapping_add(samples.len()), Ordering::Release);
         true
     }
 }
@@ -136,6 +144,10 @@ pub struct RingConsumer {
 }
 
 impl RingConsumer {
+    pub fn stream_failed(&self) -> bool {
+        self.shared.stream_failed.load(Ordering::Acquire)
+    }
+
     /// Drain all currently-available samples into `out` (appended). Returns the
     /// number of samples moved.
     pub fn drain_into(&self, out: &mut Vec<f32>) -> usize {
@@ -322,9 +334,11 @@ mod cpal_impl {
 
     impl StreamControl for CpalStreamControl {
         fn play(&mut self) -> Result<()> {
-            self.stream
-                .play()
-                .map_err(|e| crate::error::AppError::Audio(format!("stream play: {e}")))
+            self.stream.play().map_err(|e| {
+                crate::error::AppError::Capture(crate::error::CaptureFailure::Unavailable(
+                    e.to_string(),
+                ))
+            })
         }
         fn pause(&mut self) -> Result<()> {
             self.stream
@@ -336,12 +350,16 @@ mod cpal_impl {
     impl AudioCapture for CpalCapture {
         fn open(&self) -> Result<CaptureSession> {
             let host = cpal::default_host();
-            let device = host
-                .default_input_device()
-                .ok_or_else(|| crate::error::AppError::Audio("no default input device".into()))?;
-            let default_cfg = device
-                .default_input_config()
-                .map_err(|e| crate::error::AppError::Audio(format!("default input config: {e}")))?;
+            let device = host.default_input_device().ok_or_else(|| {
+                crate::error::AppError::Capture(crate::error::CaptureFailure::Unavailable(
+                    "no default input device".into(),
+                ))
+            })?;
+            let default_cfg = device.default_input_config().map_err(|e| {
+                crate::error::AppError::Capture(crate::error::CaptureFailure::Unavailable(
+                    e.to_string(),
+                ))
+            })?;
 
             // cpal 0.17: `SampleRate`/`ChannelCount` are plain u32/u16 aliases.
             let native = negotiate(default_cfg.sample_rate(), default_cfg.channels());
@@ -358,10 +376,10 @@ mod cpal_impl {
                 Err(native_err) => {
                     let ranges = collect_ranges(&device);
                     let Some(fb) = fallback_config(&ranges) else {
-                        return Err(crate::error::AppError::Audio(format!(
-                            "audio device incompatible (native build failed: {native_err}; \
-                             no 16 kHz/mono fallback)"
-                        )));
+                        return Err(crate::error::CaptureFailure::Incompatible(format!(
+                            "native build failed: {native_err}; no 16 kHz/mono fallback"
+                        ))
+                        .into());
                     };
                     // Rebuild the ring for the fallback format and a fresh producer.
                     let (fb_producer, fb_consumer) = ring(fb.ring_capacity());
@@ -375,7 +393,11 @@ mod cpal_impl {
                         })
                         .map(|r| r.with_sample_rate(FALLBACK_SAMPLE_RATE))
                         .ok_or_else(|| {
-                            crate::error::AppError::Audio("audio device incompatible".into())
+                            crate::error::AppError::Capture(
+                                crate::error::CaptureFailure::Incompatible(
+                                    "no fallback format".into(),
+                                ),
+                            )
                         })?;
                     let control = build_stream(&device, &fb_cfg, fb_producer)?;
                     Ok(CaptureSession {
@@ -412,7 +434,8 @@ mod cpal_impl {
         producer: RingProducer,
     ) -> Result<CpalStreamControl> {
         let stream_cfg: cpal::StreamConfig = cfg.config();
-        let err_fn = |e| tracing::error!(error = %e, "cpal input stream error");
+        let error_signal = producer.shared.clone();
+        let err_fn = move |_e| error_signal.stream_failed.store(true, Ordering::Release);
         let sample_format = cfg.sample_format();
 
         // One arm per cpal sample type → push f32. `Sample::to_float_sample`
@@ -486,21 +509,21 @@ pub(crate) mod test_support {
     /// A fake stream control that records play/pause and, when "played", pushes
     /// the scripted block into the ring (stands in for the cpal callback thread).
     pub(crate) struct FakeControl {
-        pub(crate) producer: Option<RingProducer>,
+        pub(crate) producer: Arc<Mutex<Option<RingProducer>>>,
         pub(crate) scripted: Vec<f32>,
         pub(crate) events: Arc<Mutex<Vec<&'static str>>>,
     }
     impl StreamControl for FakeControl {
         fn play(&mut self) -> Result<()> {
             self.events.lock().unwrap().push("play");
-            if let Some(p) = &self.producer {
+            if let Some(p) = &*self.producer.lock().unwrap() {
                 p.push(&self.scripted);
             }
             Ok(())
         }
         fn pause(&mut self) -> Result<()> {
             self.events.lock().unwrap().push("pause");
-            self.producer = None; // stop delivering
+            *self.producer.lock().unwrap() = None; // stop delivering
             Ok(())
         }
     }
@@ -512,9 +535,20 @@ pub(crate) mod test_support {
         pub(crate) scripted: Vec<f32>,
         pub(crate) events: Arc<Mutex<Vec<&'static str>>>,
         pub(crate) open_error: Option<String>,
+        pub(crate) fail_after_samples: bool,
+        producer: Arc<Mutex<Option<RingProducer>>>,
         pub(crate) opens: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl FakeCapture {
+        pub fn push(&self, samples: &[f32]) {
+            assert!(self
+                .producer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .push(samples));
+        }
         /// A capture that delivers `scripted` f32 samples at `format` on arm.
         pub(crate) fn delivering(format: CaptureFormat, scripted: Vec<f32>) -> Self {
             FakeCapture {
@@ -522,6 +556,8 @@ pub(crate) mod test_support {
                 scripted,
                 events: Arc::new(Mutex::new(Vec::new())),
                 open_error: None,
+                fail_after_samples: false,
+                producer: Arc::new(Mutex::new(None)),
                 opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
@@ -535,6 +571,8 @@ pub(crate) mod test_support {
                 scripted: Vec::new(),
                 events: Arc::new(Mutex::new(Vec::new())),
                 open_error: Some(message.to_string()),
+                fail_after_samples: false,
+                producer: Arc::new(Mutex::new(None)),
                 opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
@@ -546,11 +584,15 @@ pub(crate) mod test_support {
                 return Err(crate::error::AppError::Audio(msg.clone()));
             }
             let (producer, consumer) = ring(self.format.ring_capacity());
+            if self.fail_after_samples {
+                producer.fail_stream();
+            }
+            *self.producer.lock().unwrap() = Some(producer);
             Ok(CaptureSession {
                 format: self.format,
                 consumer,
                 control: Box::new(FakeControl {
-                    producer: Some(producer),
+                    producer: self.producer.clone(),
                     scripted: self.scripted.clone(),
                     events: self.events.clone(),
                 }),
@@ -598,7 +640,7 @@ mod tests {
     fn ring_overflow_flags_and_drops_whole_block_not_partial() {
         let (p, c) = ring(4);
         assert!(p.push(&[1.0, 2.0])); // 2 used, 2 free
-        // A 3-sample block does not fit in 2 free slots → reject whole block.
+                                      // A 3-sample block does not fit in 2 free slots → reject whole block.
         assert!(!p.push(&[3.0, 4.0, 5.0]));
         assert!(c.overflowed(), "overflow must be flagged");
         // The earlier samples are intact; the rejected block wrote nothing
@@ -850,7 +892,9 @@ mod tests {
 
         // 16 kHz mono so normalize is a pass-through (deterministic length). One
         // second of a mid-amplitude tone-ish ramp; well above the 300 ms floor.
-        let scripted: Vec<f32> = (0..16_000).map(|i| ((i % 200) as f32 / 200.0) * 0.5).collect();
+        let scripted: Vec<f32> = (0..16_000)
+            .map(|i| ((i % 200) as f32 / 200.0) * 0.5)
+            .collect();
         let events = Arc::new(Mutex::new(Vec::new()));
         let cap = FakeCapture {
             format: CaptureFormat {
@@ -879,9 +923,9 @@ mod tests {
         assert_eq!(norm.samples.len(), 16_000);
         assert_eq!(norm.duration_ms, 1000);
 
-        let encoded = encode_wav_16k_mono(&norm.samples, 16 * 1024 * 1024).unwrap();
+        let encoded = encode_wav_16k_mono(&norm.samples).unwrap();
         // The bytes must be a valid 16 kHz mono i16 WAV (hound-decodable).
-        let reader = hound::WavReader::new(std::io::Cursor::new(encoded.bytes())).unwrap();
+        let reader = hound::WavReader::new(std::io::Cursor::new(encoded.as_slice())).unwrap();
         let spec = reader.spec();
         assert_eq!(spec.channels, 1);
         assert_eq!(spec.sample_rate, 16_000);

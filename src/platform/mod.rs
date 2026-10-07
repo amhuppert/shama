@@ -11,20 +11,21 @@
 //! sending [`MainThreadCommand`]s to the proxy rather than making OS handles
 //! `Send` (§ 5.5).
 
-use std::time::Duration;
-
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::domain::events::ErrorLevel;
 use crate::domain::ids::HotkeyId;
-use crate::error::{AppError, Result};
+use crate::error::Result;
 
 // Platform implementations (L2b). macOS variants are gated behind
 // `target_os = "macos"`; the `fallback` module supplies Noop-backed impls so the
 // crate builds (and the pure-logic test-suite runs) everywhere else.
+pub mod clipboard;
 pub mod fallback;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(unix)]
+pub mod single_instance;
 
 // ===========================================================================
 // Value types
@@ -180,41 +181,6 @@ pub struct HotkeyEvent {
     pub id: HotkeyId,
 }
 
-/// Static configuration for the prewarmed indicator viewport (FR-G3.1).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct IndicatorConfig {
-    /// Stable title used for the decorationless viewport.
-    pub title: String,
-}
-
-impl Default for IndicatorConfig {
-    fn default() -> Self {
-        IndicatorConfig {
-            title: "Shama Indicator".to_string(),
-        }
-    }
-}
-
-/// Mutable state pushed to the indicator each tick (FR-G3.2).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct IndicatorState {
-    /// Phase label (e.g. `Recording`, `Transcribing`, `Cleaning`, `Refining`).
-    pub phase_label: String,
-    /// Elapsed mm:ss text.
-    pub elapsed: String,
-    /// Active project name, always shown (FR-G3.2). Empty when none.
-    pub project_name: String,
-    /// Whether to render the `shell` mode badge (FR-G11.2).
-    pub shell_badge: bool,
-    /// Whether the Cancel control is offered (FR-G3.6).
-    pub cancel_available: bool,
-}
-
-/// Opaque handle to a created indicator overlay (FR-G3.1). The concrete macOS
-/// impl maps this to an `NSPanel`-wrapped viewport id.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct OverlayHandle(pub u64);
-
 /// LaunchAgent installation status (FR-G1.2 / § 8).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LaunchStatus {
@@ -261,6 +227,13 @@ pub enum FeedbackSoundEvent {
 // Traits (spec § 8, verbatim signatures)
 // ===========================================================================
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyAccess {
+    Ready,
+    PermissionRequired,
+    Unavailable,
+}
+
 pub trait HotkeyBackend: Send + Sync {
     fn register(&mut self, id: HotkeyId, accel: Accelerator) -> Result<()>;
     fn unregister(&mut self, id: HotkeyId);
@@ -270,25 +243,13 @@ pub trait HotkeyBackend: Send + Sync {
     /// `NSEvent` global monitor needs `NSApplication` to exist and the run loop
     /// to pump). Idempotent. Default: no-op — backends whose `register` is
     /// self-sufficient need not override it.
-    fn arm(&self) {}
-}
-
-pub trait OverlayBackend: Send + Sync {
-    /// Create a hidden/prewarmed viewport.
-    fn prepare_indicator(&self, cfg: IndicatorConfig) -> Result<OverlayHandle>;
-    fn show(&self, handle: &OverlayHandle) -> Result<()>;
-    fn update(&self, handle: &OverlayHandle, state: IndicatorState);
-    fn dismiss(&self, handle: OverlayHandle);
+    fn arm(&self) -> HotkeyAccess {
+        HotkeyAccess::Ready
+    }
 }
 
 pub trait ClipboardBackend: Send + Sync {
     fn set_text(&self, s: &str) -> Result<()>;
-}
-
-pub trait AutoInsertBackend: Send + Sync {
-    /// v1 macOS impl returns false (not implemented).
-    fn supported(&self) -> bool;
-    fn insert_text(&self, s: &str) -> Result<()>;
 }
 
 pub trait LaunchAgentBackend: Send + Sync {
@@ -313,182 +274,32 @@ pub trait FeedbackSoundBackend: Send + Sync {
 // Main-thread proxy (§ 5.5)
 // ===========================================================================
 
-/// A discriminated command executed on the eframe/main thread (§ 5.5).
-///
-/// Each variant carries its request payload and a `oneshot::Sender` for the
-/// reply. Trait impls `.await` the receiver; the eframe loop drains this
-/// channel at the start of each tick, runs each command on the main thread, and
-/// replies via the oneshot. Every handler must complete quickly — the proxy
-/// never blocks the eframe loop on Tokio work.
+/// Best-effort main-thread work. Sending never waits on the UI loop.
 pub enum MainThreadCommand {
-    /// Create/prewarm the indicator viewport.
-    PrepareIndicator {
-        cfg: IndicatorConfig,
-        reply: oneshot::Sender<Result<OverlayHandle>>,
-    },
-    /// Show the indicator.
-    ShowIndicator {
-        handle: OverlayHandle,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    /// Push new indicator state (fire-and-forget; reply confirms receipt).
-    UpdateIndicator {
-        handle: OverlayHandle,
-        state: IndicatorState,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    /// Dismiss the indicator.
-    DismissIndicator {
-        handle: OverlayHandle,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    /// Post an OS notification.
     Notify {
         level: NoticeLevel,
         title: String,
         body: String,
-        reply: oneshot::Sender<Result<()>>,
     },
-    /// Play a feedback sound.
     PlaySound {
         event: FeedbackSoundEvent,
         beep_enabled: bool,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    /// Rebuild the tray menu / badge to reflect current state (FR-G8).
-    RefreshTray {
-        reply: oneshot::Sender<Result<()>>,
     },
 }
 
-/// Send half of the main-thread proxy, cloned into every main-thread-pinned
-/// trait impl (§ 5.5).
 #[derive(Clone)]
 pub struct MainThreadProxy {
     tx: mpsc::UnboundedSender<MainThreadCommand>,
-    warn_after: Duration,
-    hard_timeout: Duration,
 }
-
 impl MainThreadProxy {
-    /// Default warn-after deadline (§ 5.5, `main_thread_proxy.warn_after_ms`).
-    pub const DEFAULT_WARN_AFTER: Duration = Duration::from_millis(500);
-    /// Default hard timeout (§ 5.5, `main_thread_proxy.hard_timeout_ms`).
-    pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_millis(2_000);
-
-    /// Build a proxy + the receiver the eframe loop drains. Pass durations from
-    /// [`crate::config::MainThreadProxySettings`].
-    pub fn new(
-        warn_after: Duration,
-        hard_timeout: Duration,
-    ) -> (Self, mpsc::UnboundedReceiver<MainThreadCommand>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (
-            MainThreadProxy {
-                tx,
-                warn_after,
-                hard_timeout,
-            },
-            rx,
-        )
-    }
-
-    /// Build a proxy with the spec defaults (500 ms warn, 2 s hard timeout).
     pub fn with_defaults() -> (Self, mpsc::UnboundedReceiver<MainThreadCommand>) {
-        Self::new(Self::DEFAULT_WARN_AFTER, Self::DEFAULT_HARD_TIMEOUT)
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx }, rx)
     }
-
-    pub fn warn_after(&self) -> Duration {
-        self.warn_after
-    }
-
-    pub fn hard_timeout(&self) -> Duration {
-        self.hard_timeout
-    }
-
-    /// Fire-and-forget enqueue of a main-thread command, ignoring the reply.
-    ///
-    /// Used by the best-effort, non-blocking trait methods whose synchronous
-    /// signatures cannot `.await` a reply (e.g. [`NotificationBackend::notify`],
-    /// [`FeedbackSoundBackend::play`], and every [`OverlayBackend`] op, which
-    /// must not stall the actor — FR-G3.1's 50 ms budget). The caller supplies a
-    /// throwaway [`oneshot::Sender<Result<T>>`]; we never await it (the handler
-    /// still replies on the main thread, but the receiver is dropped here).
-    /// Generic over the reply payload `T` so it serves both unit-reply commands
-    /// and `PrepareIndicator`'s `OverlayHandle` reply. Returns `false` only if
-    /// the eframe loop is gone (channel closed), so callers can log a
-    /// best-effort miss without surfacing a pipeline error.
-    pub fn dispatch_detached<T, F>(&self, build: F) -> bool
-    where
-        F: FnOnce(oneshot::Sender<Result<T>>) -> MainThreadCommand,
-    {
-        let (reply_tx, _reply_rx) = oneshot::channel::<Result<T>>();
-        let cmd = build(reply_tx);
-        self.tx.send(cmd).is_ok()
-    }
-
-    /// Dispatch a command built from a reply [`oneshot::Receiver`], awaiting the
-    /// reply with the configured warn/hard-timeout policy (§ 5.5).
-    ///
-    /// `build` receives the reply sender and returns the [`MainThreadCommand`]
-    /// to enqueue. On hard timeout this returns [`AppError::MainThreadTimeout`]
-    /// rather than blocking indefinitely (e.g. if the eframe loop is stuck in a
-    /// slow paint).
-    pub async fn dispatch<T, F>(&self, build: F) -> Result<T>
-    where
-        F: FnOnce(oneshot::Sender<Result<T>>) -> MainThreadCommand,
-    {
-        let (reply_tx, reply_rx) = oneshot::channel::<Result<T>>();
-        let cmd = build(reply_tx);
-        self.tx
-            .send(cmd)
-            .map_err(|_| AppError::Platform("main-thread proxy channel closed".into()))?;
-
-        // Warn (don't fail) after `warn_after`, hard-timeout after `hard_timeout`.
-        let warn = tokio::time::sleep(self.warn_after);
-        tokio::pin!(warn);
-        tokio::pin!(reply_rx);
-
-        // First, race the reply against the warn deadline.
-        tokio::select! {
-            biased;
-            res = &mut reply_rx => return finish(res),
-            _ = &mut warn => {
-                tracing::warn!(
-                    warn_after_ms = self.warn_after.as_millis() as u64,
-                    "main-thread proxy call exceeded warn threshold"
-                );
-            }
-        }
-
-        // Then race the remaining time up to the hard timeout.
-        let remaining = self.hard_timeout.saturating_sub(self.warn_after);
-        match tokio::time::timeout(remaining, &mut reply_rx).await {
-            Ok(res) => finish(res),
-            Err(_) => {
-                tracing::warn!(
-                    hard_timeout_ms = self.hard_timeout.as_millis() as u64,
-                    "main-thread proxy call hard-timed-out"
-                );
-                Err(AppError::MainThreadTimeout)
-            }
-        }
+    pub fn send(&self, command: MainThreadCommand) -> bool {
+        self.tx.send(command).is_ok()
     }
 }
-
-/// Collapse the oneshot receive result into the inner `Result`.
-fn finish<T>(res: std::result::Result<Result<T>, oneshot::error::RecvError>) -> Result<T> {
-    match res {
-        Ok(inner) => inner,
-        Err(_) => Err(AppError::Platform(
-            "main-thread proxy dropped the reply".into(),
-        )),
-    }
-}
-
-// ===========================================================================
-// Noop fallback impls (compile everywhere; used on non-macOS and in tests)
-// ===========================================================================
 
 /// No-op hotkey backend. Holds a live broadcast sender so `events()` returns a
 /// receiver that simply never yields.
@@ -524,22 +335,7 @@ impl HotkeyBackend for NoopHotkeyBackend {
     }
 }
 
-/// No-op overlay backend (returns a fixed handle; show/update/dismiss are inert).
-#[derive(Default)]
-pub struct NoopOverlayBackend;
-
-impl OverlayBackend for NoopOverlayBackend {
-    fn prepare_indicator(&self, _cfg: IndicatorConfig) -> Result<OverlayHandle> {
-        Ok(OverlayHandle(0))
-    }
-    fn show(&self, _handle: &OverlayHandle) -> Result<()> {
-        Ok(())
-    }
-    fn update(&self, _handle: &OverlayHandle, _state: IndicatorState) {}
-    fn dismiss(&self, _handle: OverlayHandle) {}
-}
-
-/// No-op clipboard backend (drops text). Real backend is `arboard`.
+/// Clipboard test double. Production uses SystemClipboard.
 #[derive(Default)]
 pub struct NoopClipboardBackend;
 
@@ -549,20 +345,7 @@ impl ClipboardBackend for NoopClipboardBackend {
     }
 }
 
-/// Auto-insert stub: unsupported in v1 (FR-G5.6 / § 8).
-#[derive(Default)]
-pub struct NoopAutoInsertBackend;
-
-impl AutoInsertBackend for NoopAutoInsertBackend {
-    fn supported(&self) -> bool {
-        false
-    }
-    fn insert_text(&self, _s: &str) -> Result<()> {
-        Err(AppError::Platform("auto-insert not supported in v1".into()))
-    }
-}
-
-/// No-op LaunchAgent backend (reports `Unknown`).
+/// Launch-at-login test double.
 #[derive(Default)]
 pub struct NoopLaunchAgentBackend;
 
@@ -606,10 +389,7 @@ mod tests {
             Accelerator::default_for(HotkeyId::RecordClipboard),
             Accelerator::new(Modifiers::CTRL_ALT, "Space")
         );
-        assert_eq!(
-            Accelerator::default_for(HotkeyId::RecordShell).code,
-            "KeyS"
-        );
+        assert_eq!(Accelerator::default_for(HotkeyId::RecordShell).code, "KeyS");
         assert_eq!(Accelerator::default_for(HotkeyId::CorrectLast).code, "KeyR");
         assert_eq!(Accelerator::default_for(HotkeyId::OpenHistory).code, "KeyV");
         // All defaults use Ctrl+Alt, never the colliding TS F9/Cmd chords.
@@ -642,7 +422,12 @@ mod tests {
     #[test]
     fn parse_chord_handles_modifiers_digits_and_aliases() {
         // Cmd/Shift + a digit.
-        let mods = Modifiers { ctrl: false, alt: false, shift: true, meta: true };
+        let mods = Modifiers {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            meta: true,
+        };
         assert_eq!(
             Accelerator::parse_chord("Shift+Cmd+5"),
             Some(Accelerator::new(mods, "Digit5"))
@@ -677,82 +462,5 @@ mod tests {
         backend.emit(HotkeyId::OpenHistory);
         let ev = rx.try_recv().unwrap();
         assert_eq!(ev.id, HotkeyId::OpenHistory);
-    }
-
-    #[test]
-    fn noop_autoinsert_unsupported() {
-        let b = NoopAutoInsertBackend;
-        assert!(!b.supported());
-        assert!(b.insert_text("x").is_err());
-    }
-
-    #[test]
-    fn noop_overlay_roundtrip_compiles() {
-        let o = NoopOverlayBackend;
-        let h = o.prepare_indicator(IndicatorConfig::default()).unwrap();
-        assert_eq!(h, OverlayHandle(0));
-        o.show(&h).unwrap();
-        o.update(
-            &h,
-            IndicatorState {
-                phase_label: "Recording".into(),
-                elapsed: "00:01".into(),
-                project_name: "Shama".into(),
-                shell_badge: false,
-                cancel_available: true,
-            },
-        );
-        o.dismiss(h);
-    }
-
-    #[test]
-    fn proxy_defaults_are_500ms_and_2s() {
-        let (proxy, _rx) = MainThreadProxy::with_defaults();
-        assert_eq!(proxy.warn_after(), Duration::from_millis(500));
-        assert_eq!(proxy.hard_timeout(), Duration::from_millis(2_000));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn proxy_dispatch_returns_reply_when_main_thread_responds() {
-        let (proxy, mut rx) = MainThreadProxy::with_defaults();
-        // Simulate the eframe loop draining and replying.
-        let handle = tokio::spawn(async move {
-            if let Some(cmd) = rx.recv().await {
-                match cmd {
-                    MainThreadCommand::RefreshTray { reply } => {
-                        let _ = reply.send(Ok(()));
-                    }
-                    _ => panic!("unexpected command"),
-                }
-            }
-        });
-        let out = proxy
-            .dispatch(|reply| MainThreadCommand::RefreshTray { reply })
-            .await;
-        assert!(out.is_ok());
-        handle.await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn proxy_dispatch_hard_times_out_when_main_thread_stuck() {
-        let (proxy, _rx) = MainThreadProxy::with_defaults();
-        // Never drain `_rx`: the reply never comes. Time is paused, so the
-        // timeout fires deterministically once we advance the clock.
-        let fut = proxy.dispatch(|reply| MainThreadCommand::RefreshTray { reply });
-        tokio::pin!(fut);
-        // Advance past the hard timeout.
-        tokio::time::advance(Duration::from_millis(2_500)).await;
-        let out = fut.await;
-        assert!(matches!(out, Err(AppError::MainThreadTimeout)));
-    }
-
-    #[tokio::test]
-    async fn proxy_dispatch_errors_when_loop_gone() {
-        let (proxy, rx) = MainThreadProxy::with_defaults();
-        drop(rx); // eframe loop never started / shut down
-        let out: Result<()> = proxy
-            .dispatch(|reply| MainThreadCommand::RefreshTray { reply })
-            .await;
-        assert!(matches!(out, Err(AppError::Platform(_))));
     }
 }

@@ -232,9 +232,10 @@ pub fn make_fonts() -> FontDefinitions {
     for (alias, file) in brand {
         if let Some(bytes) = font_file(file) {
             let key = format!("{alias}-file");
-            fonts
-                .font_data
-                .insert(key.clone(), std::sync::Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                key.clone(),
+                std::sync::Arc::new(FontData::from_owned(bytes)),
+            );
             loaded.push((alias, key));
         }
     }

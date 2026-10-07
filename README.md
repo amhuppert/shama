@@ -130,8 +130,7 @@ Useful env knobs:
 
 - `RUST_LOG=shama=debug` — verbose tracing to stderr (e.g.
   `RUST_LOG=shama=debug cargo run`). Default level is `info` (debug) / `warn`
-  (release). Sensitive prompt/transcript payloads are redacted by char-count
-  unless `logging.full_sensitive_payloads` is set in `settings.toml`.
+  (release). Sensitive prompt/transcript payloads are redacted by char-count.
 - `VOICE_TO_TEXT_DEV_ENV_FALLBACK=1` — allow the `OPENAI_API_KEY` env fallback
   in a **release** build (§ 4.0.2). Not needed for `cargo run` (debug).
 
@@ -163,7 +162,7 @@ projects can be added/removed without a restart (`registry.poll_interval_ms`).
 Enabled by default on `127.0.0.1:7880` (`settings.toml` `[serve]`). It funnels
 every request through the same state-actor as the hotkeys, so exactly one audio
 pipeline runs at a time. `POST /transcribe` (multipart `audio` WAV + optional
-`projectPath`) returns `{ rawText, cleanText, status, sessionId }`;
+`projectPath`) returns `{ rawText, cleanText, status, sessionId, historySaved }`;
 `GET /health` returns `{ status, version, activeJob }`.
 
 ## Manual release checklist

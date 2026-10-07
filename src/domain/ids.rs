@@ -102,6 +102,33 @@ pub enum HotkeySource {
     Serve,
 }
 
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Clipboard => "clipboard",
+            Mode::Shell => "shell",
+            Mode::Serve => "serve",
+        }
+    }
+
+    // Inherent `from_str` (not `std::str::FromStr`): it returns the crate's
+    // `Result<Self>` (`crate::AppError::Sqlite`) so call sites can `?` on a column
+    // decode without a separate `Err` associated type or a trait import.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> crate::Result<Self> {
+        Ok(match s {
+            "clipboard" => Mode::Clipboard,
+            "shell" => Mode::Shell,
+            "serve" => Mode::Serve,
+            other => {
+                return Err(crate::AppError::Sqlite(format!(
+                    "invalid sessions.mode: {other:?}"
+                )))
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

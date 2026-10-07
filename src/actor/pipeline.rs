@@ -4,7 +4,7 @@
 //! attempt lifecycle").
 //!
 //! Everything here is **pure** (no I/O, no `await`): it turns a
-//! [`RecordingConfigSnapshot`] + a backend [`CleanupOutcome`] into the exact
+//! [`RecordingConfigSnapshot`] + a backend result into the exact
 //! [`NewSession`] / [`NewCorrection`] / [`NewCorrectionAttempt`] rows the store
 //! persists, and into the [`IndicatorState`] the overlay renders. Keeping it
 //! pure is what lets the actor's §16.1 traces assert byte-exact persistence and
@@ -14,31 +14,28 @@
 //! rows) lives in [`super::StateActor`]; this module is the decision table it
 //! consults so the rules are unit-testable in isolation.
 
-use crate::backends::CleanupOutcome;
-use crate::config::Settings;
+use crate::backends::{CleanupOperation, PreparedCleanup};
 use crate::domain::ids::Mode;
 use crate::domain::prompt::PersistedPromptInputs;
 use crate::domain::snapshot::{RecordingConfigSnapshot, ResolvedFileSnapshot};
 use crate::domain::state::Phase;
-use crate::history::models::{
-    AttemptSource, AttemptStatus, CorrectionSource, SessionMode, SessionStatus,
-};
+use crate::error::Result;
+use crate::history::models::{AttemptSource, AttemptStatus, CorrectionSource, SessionStatus};
 use crate::history::queries::{NewCorrection, NewCorrectionAttempt, NewSession};
-use crate::platform::IndicatorState;
+use crate::prompts::correction::CORRECTION_SYSTEM_PROMPT;
 use crate::prompts::correction::{build_correction_prompt, CorrectionPromptInputs};
 use crate::prompts::file_mode::{
     build_file_mode_cleanup_prompt, FileModeCleanupPromptInputs, FILE_MODE_CLEANUP_SYSTEM_PROMPT,
 };
 use crate::prompts::{
-    build_cleanup_prompt, build_transcription_prompt, cap_transcription_prompt, CleanupPromptInputs,
-    CLEANUP_SYSTEM_PROMPT,
+    build_cleanup_prompt, build_transcription_prompt, cap_transcription_prompt,
+    CleanupPromptInputs, CLEANUP_SYSTEM_PROMPT,
 };
-use crate::prompts::correction::CORRECTION_SYSTEM_PROMPT;
 
 /// The transcription model id persisted on every session (FR-G5.2). Mirrors
 /// [`crate::backends::openai::MODEL`]; duplicated here as a `&str` so the pure
 /// layer does not pull in the reqwest-backed backend module.
-pub const TRANSCRIPTION_MODEL: &str = "gpt-4o-transcribe";
+pub use crate::backends::openai::MODEL as TRANSCRIPTION_MODEL;
 
 /// Which file-set of a [`RecordingConfigSnapshot`] a pipeline pass reads.
 ///
@@ -97,12 +94,7 @@ pub struct AssembledPrompts {
     /// Capped vocabulary prompt for OpenAI, or `None` when no terms resolved
     /// (the FR-G7.5.a degrade signal — `None` means "no vocabulary").
     pub transcription_prompt: Option<String>,
-    /// Claude `--system-prompt` body (the verbatim cleanup system prompt).
-    pub cleanup_system_prompt: String,
-    /// The cleanup `-p` body assembled from the snapshot's file sections.
-    pub cleanup_prompt: String,
-    /// Resolved Claude model for `--model`, if configured.
-    pub claude_model: Option<String>,
+    pub cleanup: PreparedCleanup,
     /// Diagnostics accumulated during assembly (e.g. transcription cap notes).
     pub diagnostics: Vec<String>,
 }
@@ -119,8 +111,8 @@ impl AssembledPrompts {
         diagnostics.extend_from_slice(extra_diagnostics);
         PersistedPromptInputs {
             transcription_prompt: self.transcription_prompt.clone(),
-            cleanup_system_prompt: self.cleanup_system_prompt.clone(),
-            cleanup_prompt: self.cleanup_prompt.clone(),
+            cleanup_system_prompt: self.cleanup.system_prompt.clone(),
+            cleanup_prompt: self.cleanup.user_prompt.clone(),
             config_snapshot_json: serde_json::to_value(snapshot).ok(),
             diagnostics,
         }
@@ -191,9 +183,16 @@ pub fn assemble_normal_prompts(
 
     AssembledPrompts {
         transcription_prompt,
-        cleanup_system_prompt,
-        cleanup_prompt,
-        claude_model: set.claude_model(snapshot).map(str::to_owned),
+        cleanup: PreparedCleanup {
+            system_prompt: cleanup_system_prompt,
+            user_prompt: cleanup_prompt,
+            model: set.claude_model(snapshot).map(str::to_owned),
+            operation: if prior_output.filter(|p| !p.is_empty()).is_some() {
+                CleanupOperation::File
+            } else {
+                CleanupOperation::Normal
+            },
+        },
         diagnostics,
     }
 }
@@ -218,9 +217,12 @@ pub fn assemble_correction_prompts(
     });
     AssembledPrompts {
         transcription_prompt: None,
-        cleanup_system_prompt: CORRECTION_SYSTEM_PROMPT.to_string(),
-        cleanup_prompt,
-        claude_model: set.claude_model(snapshot).map(str::to_owned),
+        cleanup: PreparedCleanup {
+            system_prompt: CORRECTION_SYSTEM_PROMPT.to_string(),
+            user_prompt: cleanup_prompt,
+            model: set.claude_model(snapshot).map(str::to_owned),
+            operation: CleanupOperation::Correction,
+        },
         diagnostics: Vec::new(),
     }
 }
@@ -228,12 +230,8 @@ pub fn assemble_correction_prompts(
 /// Build the `NewSession` row for a **successful or fallback** normal recording
 /// from the cleanup outcome (spec § 9.1 step 7, § 5.3 durable lifecycle).
 ///
-/// - [`CleanupOutcome::Ok`] → `status = 'ok'`, `clean_text = <cleaned>`.
-/// - [`CleanupOutcome::Fallback`] → `status = 'cleanup_fallback'`,
-///   `clean_text = raw_text`, `cleanup_fallback = 1`, error persisted.
-/// - [`CleanupOutcome::Failed`] is *not valid for a normal recording* (the
-///   backend returns `Fallback` there); it is mapped defensively to a fallback
-///   row carrying the error so the actor never loses raw text.
+/// Success stores the cleaned text. Any cleanup error (including cancellation)
+/// stores raw text with `cleanup_fallback` and the diagnostic.
 // A `sessions` row has many columns by schema (§ 7); a builder taking them all
 // is clearer than a partially-defaulted struct that could silently drop a field.
 #[allow(clippy::too_many_arguments)]
@@ -243,28 +241,19 @@ pub fn session_from_cleanup(
     mode: Mode,
     raw_text: String,
     duration_ms: i64,
-    outcome: &CleanupOutcome,
+    outcome: &Result<String>,
     prompts: &AssembledPrompts,
     snapshot: &RecordingConfigSnapshot,
     extra_diagnostics: &[String],
 ) -> NewSession {
     let prompt_inputs = prompts.to_persisted(snapshot, extra_diagnostics);
     let (status, clean_text, cleanup_fallback, error_message) = match outcome {
-        CleanupOutcome::Ok { text } => {
-            (SessionStatus::Ok, Some(text.clone()), false, None)
-        }
-        CleanupOutcome::Fallback { text: _, error } => (
+        Ok(text) => (SessionStatus::Ok, Some(text.clone()), false, None),
+        Err(error) => (
             SessionStatus::CleanupFallback,
             Some(raw_text.clone()),
             true,
-            Some(error.clone()),
-        ),
-        CleanupOutcome::Failed { error } => (
-            // Defensive: normal recordings never lose raw text (§ 5.3).
-            SessionStatus::CleanupFallback,
-            Some(raw_text.clone()),
-            true,
-            Some(error.clone()),
+            Some(error.to_string()),
         ),
     };
 
@@ -276,8 +265,8 @@ pub fn session_from_cleanup(
         clean_text,
         duration_ms,
         transcription_model: TRANSCRIPTION_MODEL.to_string(),
-        cleanup_model: prompts.claude_model.clone(),
-        mode: SessionMode::from(mode),
+        cleanup_model: prompts.cleanup.model.clone(),
+        mode,
         cleanup_fallback,
         config_snapshot_json: serde_json::to_string(snapshot).ok(),
         prompt_inputs_json: serde_json::to_string(&prompt_inputs).ok(),
@@ -304,7 +293,10 @@ pub fn diagnostic_session(
     snapshot: &RecordingConfigSnapshot,
 ) -> NewSession {
     debug_assert!(
-        matches!(status, SessionStatus::TranscribeFailed | SessionStatus::Cancelled),
+        matches!(
+            status,
+            SessionStatus::TranscribeFailed | SessionStatus::Cancelled
+        ),
         "diagnostic_session is only for transcribe_failed / cancelled"
     );
     NewSession {
@@ -316,7 +308,7 @@ pub fn diagnostic_session(
         duration_ms,
         transcription_model: TRANSCRIPTION_MODEL.to_string(),
         cleanup_model: None,
-        mode: SessionMode::from(mode),
+        mode,
         cleanup_fallback: false,
         config_snapshot_json: serde_json::to_string(snapshot).ok(),
         prompt_inputs_json: None,
@@ -336,15 +328,15 @@ pub struct CorrectionWrite {
     pub revision: Option<NewCorrection>,
 }
 
-/// Map a correction-cleanup [`CleanupOutcome`] to the durable rows
+/// Map a correction-cleanup result to the durable rows
 /// (spec § 9.4 / § 5.3). The correction source ([`AttemptSource::Typed`] /
 /// [`AttemptSource::Dictated`]) is decided by whether the instructions were
 /// dictated; an aborted dictation uses [`AttemptSource::DictatedAborted`] via
 /// [`cancelled_correction_attempt`] instead.
 ///
-/// - [`CleanupOutcome::Ok`] → attempt `ok` + a `corrections` revision; clipboard
+/// - `Ok(text)` → attempt `ok` + a `corrections` revision; clipboard
 ///   is updated by the caller.
-/// - [`CleanupOutcome::Failed`] (and the defensive `Fallback`) → attempt
+/// - `Err(error)` → attempt
 ///   `cleanup_failed`, **no** revision, clipboard/last_session_id/latest revision
 ///   untouched (FR-G7.6).
 pub fn correction_from_cleanup(
@@ -353,13 +345,15 @@ pub fn correction_from_cleanup(
     created_at: i64,
     instructions: String,
     source: AttemptSource,
-    outcome: &CleanupOutcome,
+    outcome: &Result<String>,
     cleanup_model: Option<String>,
 ) -> CorrectionWrite {
     match outcome {
-        CleanupOutcome::Ok { text } => {
+        Ok(text) => {
             let correction_source = match source {
-                AttemptSource::Dictated | AttemptSource::DictatedAborted => CorrectionSource::Dictated,
+                AttemptSource::Dictated | AttemptSource::DictatedAborted => {
+                    CorrectionSource::Dictated
+                }
                 AttemptSource::Typed => CorrectionSource::Typed,
             };
             CorrectionWrite {
@@ -382,14 +376,14 @@ pub fn correction_from_cleanup(
                 }),
             }
         }
-        CleanupOutcome::Failed { error } | CleanupOutcome::Fallback { error, .. } => CorrectionWrite {
+        Err(error) => CorrectionWrite {
             attempt: NewCorrectionAttempt {
                 session_id,
                 started_at,
                 status: AttemptStatus::CleanupFailed,
                 instructions_source: source,
                 instructions: Some(instructions),
-                error_message: Some(error.clone()),
+                error_message: Some(error.to_string()),
             },
             revision: None,
         },
@@ -486,36 +480,6 @@ pub fn evaluate_correctability(
     }
 }
 
-/// Format elapsed milliseconds as `mm:ss` for the indicator (FR-G3.2).
-pub fn format_elapsed(elapsed_ms: u64) -> String {
-    let total_secs = elapsed_ms / 1000;
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    format!("{mins:02}:{secs:02}")
-}
-
-/// Derive the [`IndicatorState`] pushed to the overlay for a phase (FR-G3.2 /
-/// FR-G3.6 / FR-G11.2). Returns `None` for phases where the pill is hidden
-/// (`Idle`, `Error`, `Correcting::AwaitingInstructions`).
-pub fn indicator_state(
-    phase: &Phase,
-    elapsed_ms: u64,
-    project_name: Option<&str>,
-    mode: Mode,
-    cancel_available: bool,
-) -> Option<IndicatorState> {
-    let phase_label = phase.indicator_label()?;
-    Some(IndicatorState {
-        phase_label: phase_label.to_string(),
-        elapsed: format_elapsed(elapsed_ms),
-        project_name: project_name.unwrap_or("").to_string(),
-        shell_badge: mode == Mode::Shell,
-        cancel_available,
-    })
-}
-
-/// The notification message for a hotkey that is ignored in the current phase
-/// (spec § 5.3 hotkey table, FR-G2.3/2.4/2.5). `None` means the hotkey is *not*
 /// ignored in this phase (the actor acts on it instead).
 pub fn ignored_hotkey_message(phase: &Phase) -> Option<&'static str> {
     match phase {
@@ -524,19 +488,16 @@ pub fn ignored_hotkey_message(phase: &Phase) -> Option<&'static str> {
         Phase::CorrectingAwaitingInstructions => Some("correction in progress"),
         Phase::CorrectingRecordingInstr => Some("refinement recording in progress"),
         Phase::CorrectingTranscribingInstr | Phase::CorrectingCleaning => Some("still processing"),
-        Phase::Idle | Phase::Error => None,
+        Phase::Idle => None,
     }
-}
-
-/// Resolve the effective in-memory WAV spill threshold (§ 5.7).
-pub fn in_memory_threshold(settings: &Settings) -> usize {
-    settings.recording.in_memory_threshold_bytes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::snapshot::FileSource;
+    use crate::history::models::SessionMode;
+    use crate::AppError;
 
     fn snap_with_vocab(terms: &str) -> RecordingConfigSnapshot {
         RecordingConfigSnapshot {
@@ -569,9 +530,12 @@ mod tests {
             p.transcription_prompt.as_deref(),
             Some("Accurately transcribe the spoken audio. Domain vocabulary: egui, Shama.")
         );
-        assert_eq!(p.claude_model.as_deref(), Some("claude-sonnet-4-5"));
-        assert!(p.cleanup_system_prompt.starts_with("You are a transcription editor."));
-        assert!(p.cleanup_prompt.contains("hello world"));
+        assert_eq!(p.cleanup.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(p
+            .cleanup
+            .system_prompt
+            .starts_with("You are a transcription editor."));
+        assert!(p.cleanup.user_prompt.contains("hello world"));
     }
 
     #[test]
@@ -603,8 +567,12 @@ mod tests {
             ..Default::default()
         };
         let p = assemble_normal_prompts(&snap, PromptSet::Shell, "raw", 8 * 1024, None);
-        assert!(p.transcription_prompt.as_deref().unwrap().contains("shellterm"));
-        assert_eq!(p.claude_model.as_deref(), Some("shell-model"));
+        assert!(p
+            .transcription_prompt
+            .as_deref()
+            .unwrap()
+            .contains("shellterm"));
+        assert_eq!(p.cleanup.model.as_deref(), Some("shell-model"));
     }
 
     #[test]
@@ -629,29 +597,43 @@ mod tests {
             Some("# Draft\n\nFirst paragraph."),
         );
         assert!(p
-            .cleanup_system_prompt
+            .cleanup
+            .system_prompt
             .contains("The cleaned text will be appended to an existing document."));
-        assert!(p.cleanup_prompt.contains(
+        assert!(p.cleanup.user_prompt.contains(
             "Prior document content (continue from where this ends):\n<prior-output>\n# Draft\n\nFirst paragraph.\n</prior-output>"
         ));
-        assert!(p.cleanup_prompt.contains("<transcription>\nkeep going\n</transcription>"));
+        assert!(p
+            .cleanup
+            .user_prompt
+            .contains("<transcription>\nkeep going\n</transcription>"));
         // Empty prior_output stays normal mode (TS `!!priorOutput`).
-        let n = assemble_normal_prompts(&snap, PromptSet::Clipboard, "keep going", 8 * 1024, Some(""));
-        assert!(n.cleanup_system_prompt.starts_with("You are a transcription editor. Your ONLY job"));
-        assert!(!n.cleanup_prompt.contains("<prior-output>"));
+        let n = assemble_normal_prompts(
+            &snap,
+            PromptSet::Clipboard,
+            "keep going",
+            8 * 1024,
+            Some(""),
+        );
+        assert!(n
+            .cleanup
+            .system_prompt
+            .starts_with("You are a transcription editor. Your ONLY job"));
+        assert!(!n.cleanup.user_prompt.contains("<prior-output>"));
     }
 
     #[test]
     fn session_from_ok_outcome_is_status_ok_with_clean_text() {
         let snap = snap_with_vocab("egui");
-        let prompts = assemble_normal_prompts(&snap, PromptSet::Clipboard, "raw words", 8 * 1024, None);
+        let prompts =
+            assemble_normal_prompts(&snap, PromptSet::Clipboard, "raw words", 8 * 1024, None);
         let s = session_from_cleanup(
             100,
             Some("p1".into()),
             Mode::Clipboard,
             "raw words".into(),
             1234,
-            &CleanupOutcome::Ok { text: "Clean words.".into() },
+            &Ok("Clean words.".into()),
             &prompts,
             &snap,
             &[],
@@ -681,10 +663,7 @@ mod tests {
             Mode::Serve,
             "raw".into(),
             500,
-            &CleanupOutcome::Fallback {
-                text: "ignored".into(),
-                error: "claude exited 1".into(),
-            },
+            &Err(AppError::Cleanup("claude exited 1".into())),
             &prompts,
             &snap,
             &[],
@@ -692,7 +671,7 @@ mod tests {
         assert_eq!(s.status, SessionStatus::CleanupFallback);
         assert_eq!(s.clean_text.as_deref(), Some("raw")); // raw is the fallback
         assert!(s.cleanup_fallback);
-        assert_eq!(s.error_message.as_deref(), Some("claude exited 1"));
+        assert_eq!(s.error_message.as_deref(), Some("cleanup: claude exited 1"));
         assert_eq!(s.mode, SessionMode::Serve);
     }
 
@@ -723,7 +702,7 @@ mod tests {
             150,
             "make it formal".into(),
             AttemptSource::Typed,
-            &CleanupOutcome::Ok { text: "Formal text.".into() },
+            &Ok("Formal text.".into()),
             Some("claude-sonnet-4-5".into()),
         );
         assert_eq!(w.attempt.status, AttemptStatus::Ok);
@@ -742,10 +721,13 @@ mod tests {
             150,
             "spoken".into(),
             AttemptSource::Dictated,
-            &CleanupOutcome::Ok { text: "Revised.".into() },
+            &Ok("Revised.".into()),
             None,
         );
-        assert_eq!(w.revision.unwrap().instructions_source, CorrectionSource::Dictated);
+        assert_eq!(
+            w.revision.unwrap().instructions_source,
+            CorrectionSource::Dictated
+        );
     }
 
     #[test]
@@ -756,11 +738,14 @@ mod tests {
             150,
             "nope".into(),
             AttemptSource::Typed,
-            &CleanupOutcome::Failed { error: "claude timeout".into() },
+            &Err(AppError::Cleanup("claude timeout".into())),
             None,
         );
         assert_eq!(w.attempt.status, AttemptStatus::CleanupFailed);
-        assert_eq!(w.attempt.error_message.as_deref(), Some("claude timeout"));
+        assert_eq!(
+            w.attempt.error_message.as_deref(),
+            Some("cleanup: claude timeout")
+        );
         assert!(w.revision.is_none());
     }
 
@@ -780,12 +765,22 @@ mod tests {
         );
         // Degraded: no snapshot.
         assert_eq!(
-            evaluate_correctability(SessionStatus::CleanupFallback, Some("raw"), Some("clean"), false),
+            evaluate_correctability(
+                SessionStatus::CleanupFallback,
+                Some("raw"),
+                Some("clean"),
+                false
+            ),
             Correctability::DegradedNoContext
         );
         // Disabled: transcribe_failed (FR-G7.5.d).
         assert!(matches!(
-            evaluate_correctability(SessionStatus::TranscribeFailed, Some("raw"), Some("clean"), true),
+            evaluate_correctability(
+                SessionStatus::TranscribeFailed,
+                Some("raw"),
+                Some("clean"),
+                true
+            ),
             Correctability::Disabled { .. }
         ));
         // Disabled: missing raw.
@@ -801,47 +796,19 @@ mod tests {
     }
 
     #[test]
-    fn format_elapsed_pads_mm_ss() {
-        assert_eq!(format_elapsed(0), "00:00");
-        assert_eq!(format_elapsed(5_000), "00:05");
-        assert_eq!(format_elapsed(65_000), "01:05");
-        assert_eq!(format_elapsed(600_000), "10:00");
-    }
-
-    #[test]
-    fn indicator_state_hidden_for_idle_and_awaiting() {
-        assert!(indicator_state(&Phase::Idle, 0, Some("P"), Mode::Clipboard, false).is_none());
-        assert!(indicator_state(
-            &Phase::CorrectingAwaitingInstructions,
-            0,
-            Some("P"),
-            Mode::Clipboard,
-            false
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn indicator_state_shell_badge_and_labels() {
-        let s = indicator_state(&Phase::Recording, 65_000, Some("Proj"), Mode::Shell, true).unwrap();
-        assert_eq!(s.phase_label, "Recording");
-        assert_eq!(s.elapsed, "01:05");
-        assert_eq!(s.project_name, "Proj");
-        assert!(s.shell_badge);
-        assert!(s.cancel_available);
-
-        let refining =
-            indicator_state(&Phase::CorrectingCleaning, 0, None, Mode::Clipboard, true).unwrap();
-        assert_eq!(refining.phase_label, "Refining");
-        assert_eq!(refining.project_name, "");
-        assert!(!refining.shell_badge);
-    }
-
-    #[test]
     fn ignored_hotkey_messages_match_state_table() {
-        assert_eq!(ignored_hotkey_message(&Phase::Recording), Some("recording in progress"));
-        assert_eq!(ignored_hotkey_message(&Phase::Transcribing), Some("still processing"));
-        assert_eq!(ignored_hotkey_message(&Phase::Cleaning), Some("still processing"));
+        assert_eq!(
+            ignored_hotkey_message(&Phase::Recording),
+            Some("recording in progress")
+        );
+        assert_eq!(
+            ignored_hotkey_message(&Phase::Transcribing),
+            Some("still processing")
+        );
+        assert_eq!(
+            ignored_hotkey_message(&Phase::Cleaning),
+            Some("still processing")
+        );
         assert_eq!(
             ignored_hotkey_message(&Phase::CorrectingAwaitingInstructions),
             Some("correction in progress")
@@ -851,6 +818,5 @@ mod tests {
             Some("refinement recording in progress")
         );
         assert_eq!(ignored_hotkey_message(&Phase::Idle), None);
-        assert_eq!(ignored_hotkey_message(&Phase::Error), None);
     }
 }

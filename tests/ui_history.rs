@@ -66,8 +66,16 @@ fn mixed_rows() -> Vec<HistoryRowVm> {
 /// The filter popover's project list (registered projects only + a removed one).
 fn filter_projects() -> Vec<FilterProject> {
     vec![
-        FilterProject { id: "ai-resources".into(), name: "AI Resources".into(), removed: false },
-        FilterProject { id: "voice-to-text".into(), name: "voice-to-text".into(), removed: true },
+        FilterProject {
+            id: "ai-resources".into(),
+            name: "AI Resources".into(),
+            removed: false,
+        },
+        FilterProject {
+            id: "voice-to-text".into(),
+            name: "voice-to-text".into(),
+            removed: true,
+        },
     ]
 }
 
@@ -77,7 +85,14 @@ fn history_projects_mixed_snapshot() {
     let mut state = HistoryUiState::default();
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
-        show_history(ui, &rows, &mut state, &projects, "forever");
+        show_history(
+            ui,
+            &rows,
+            &mut state,
+            &projects,
+            "forever",
+            "~/Library/Application Support/Shama/history.sqlite",
+        );
     });
     harness.snapshot("history_projects_mixed");
 }
@@ -88,8 +103,20 @@ fn history_expanded_row_snapshot() {
     // the two-height virtualization must place the rows *after* the expanded
     // one below its real height — no overlap, no clipped tail.
     let mut rows = vec![
-        row(6, Some("ai-resources"), Some("AI Resources"), false, "First collapsed row."),
-        row(5, Some("ai-resources"), Some("AI Resources"), false, "The expanded session."),
+        row(
+            6,
+            Some("ai-resources"),
+            Some("AI Resources"),
+            false,
+            "First collapsed row.",
+        ),
+        row(
+            5,
+            Some("ai-resources"),
+            Some("AI Resources"),
+            false,
+            "The expanded session.",
+        ),
         row(4, None, None, false, "Row directly below the expanded one."),
         row(3, None, None, false, "Another collapsed row."),
         row(2, None, None, false, "Yet another collapsed row."),
@@ -115,7 +142,14 @@ fn history_expanded_row_snapshot() {
     };
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
-        show_history(ui, &rows, &mut state, &projects, "forever");
+        show_history(
+            ui,
+            &rows,
+            &mut state,
+            &projects,
+            "forever",
+            "~/Library/Application Support/Shama/history.sqlite",
+        );
     });
     harness.snapshot("history_expanded_row");
 }
@@ -129,7 +163,14 @@ fn history_filter_popover_open_snapshot() {
     };
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
-        show_history(ui, &rows, &mut state, &projects, "forever");
+        show_history(
+            ui,
+            &rows,
+            &mut state,
+            &projects,
+            "forever",
+            "~/Library/Application Support/Shama/history.sqlite",
+        );
     });
     harness.snapshot("history_filter_popover_open");
 }
@@ -138,14 +179,22 @@ fn history_filter_popover_open_snapshot() {
 fn history_filtered_to_project_snapshot() {
     // Filter scoped to "AI Resources" → only its session shows; header count and
     // the filter-button label reflect the active project.
-    let rows = mixed_rows();
+    // The store query supplies the filtered page to the renderer.
+    let rows = vec![mixed_rows().remove(0)];
     let mut state = HistoryUiState {
         filter: ProjectFilter::Project("ai-resources".into()),
         ..Default::default()
     };
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
-        show_history(ui, &rows, &mut state, &projects, "forever");
+        show_history(
+            ui,
+            &rows,
+            &mut state,
+            &projects,
+            "forever",
+            "~/Library/Application Support/Shama/history.sqlite",
+        );
     });
     harness.snapshot("history_filtered_to_project");
 }

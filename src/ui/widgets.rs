@@ -239,11 +239,7 @@ pub fn button(
             StrokeKind::Outside,
         );
     }
-    painter.galley(
-        rect.center() - galley.size() / 2.0,
-        galley,
-        fade(fg, alpha),
-    );
+    painter.galley(rect.center() - galley.size() / 2.0, galley, fade(fg, alpha));
     // Expose the label to the AccessKit tree so the button is reachable by
     // screen readers and by UI-automation harnesses (`egui_kittest` queries by
     // this label). Custom-painted widgets emit no accessibility node otherwise.
@@ -262,18 +258,38 @@ fn button_colors(variant: BtnVariant, hovered: bool, active: bool) -> (Color32, 
             } else {
                 bg::RAISED
             };
-            let border_c = if hovered { border::STRONG } else { border::DEFAULT };
+            let border_c = if hovered {
+                border::STRONG
+            } else {
+                border::DEFAULT
+            };
             (fill, Stroke::new(1.0, border_c), text::PRIMARY)
         }
         BtnVariant::Primary => {
             // Cyan fill; slight brighten on hover (filter brightness in CSS).
-            let fill = if hovered { brighten(accent::CYAN, 0.08) } else { accent::CYAN };
+            let fill = if hovered {
+                brighten(accent::CYAN, 0.08)
+            } else {
+                accent::CYAN
+            };
             (fill, Stroke::NONE, text::INVERSE)
         }
         BtnVariant::Ghost => {
-            let fill = if hovered { bg::RAISED } else { Color32::TRANSPARENT };
-            let border_c = if hovered { border::SUBTLE } else { Color32::TRANSPARENT };
-            let fg = if hovered { text::PRIMARY } else { text::SECONDARY };
+            let fill = if hovered {
+                bg::RAISED
+            } else {
+                Color32::TRANSPARENT
+            };
+            let border_c = if hovered {
+                border::SUBTLE
+            } else {
+                Color32::TRANSPARENT
+            };
+            let fg = if hovered {
+                text::PRIMARY
+            } else {
+                text::SECONDARY
+            };
             (fill, Stroke::new(1.0, border_c), fg)
         }
         BtnVariant::Danger => {
@@ -283,7 +299,11 @@ fn button_colors(variant: BtnVariant, hovered: bool, active: bool) -> (Color32, 
             } else {
                 bg::RAISED
             };
-            let border_c = if hovered { accent::RED_DIM } else { border::DEFAULT };
+            let border_c = if hovered {
+                accent::RED_DIM
+            } else {
+                border::DEFAULT
+            };
             (fill, Stroke::new(1.0, border_c), accent::RED_TEXT)
         }
     }
@@ -338,9 +358,7 @@ impl ChipTint {
 pub fn chip(ui: &mut Ui, label: &str, tint: ChipTint) -> Response {
     let (fill, border_c, fg) = tint.colors();
     let px = font::CHIP;
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), mono(px), fg);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), mono(px), fg);
     let pad = Vec2::new(8.0, 2.0);
     let desired = galley.size() + pad * 2.0;
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
@@ -451,7 +469,11 @@ pub fn keycap(ui: &mut Ui, glyph: &str, size: KeycapSize, captured: bool) -> Res
         KeycapSize::Menu => (22.0, 21.0, font::KEYCAP_MENU, 5.0),
         KeycapSize::Large => (30.0, 30.0, font::KEYCAP, 9.0),
     };
-    let fg = if captured { accent::CYAN } else { text::PRIMARY };
+    let fg = if captured {
+        accent::CYAN
+    } else {
+        text::PRIMARY
+    };
     // macOS modifier symbols (⌃⌥⌘⇧) aren't in egui's built-in fonts (they'd
     // render as tofu □), so paint them as vector icons; other labels (letters,
     // "Space", digits) are plain text.
@@ -521,7 +543,11 @@ pub fn ghost_icon_button(ui: &mut Ui, glyph: super::icons::Glyph) -> Response {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), bg::RAISED);
     }
-    let color = if hovered { text::PRIMARY } else { text::SECONDARY };
+    let color = if hovered {
+        text::PRIMARY
+    } else {
+        text::SECONDARY
+    };
     super::icons::paint(
         ui.painter(),
         glyph,
@@ -606,7 +632,13 @@ fn meter_bar_geometry(width: f32, n: usize) -> (f32, f32) {
 /// (`pill.css .pill-c .meter .bar { flex: 1 }`) stretches the bars to **fill**
 /// the meter with a fixed 2px gap (see [`meter_bar_geometry`]). Each bar keeps
 /// the 2px corner radius and the live cyan glow; height via [`meter_bar_fraction`].
-pub fn level_meter(painter: &egui::Painter, rect: Rect, mode: MeterMode, time: f64, reduced_motion: bool) {
+pub fn level_meter(
+    painter: &egui::Painter,
+    rect: Rect,
+    mode: MeterMode,
+    time: f64,
+    reduced_motion: bool,
+) {
     let n = METER_BARS;
     let (bar_w, gap) = meter_bar_geometry(rect.width(), n);
     let (col, glow_c) = match mode {
@@ -618,10 +650,7 @@ pub fn level_meter(painter: &egui::Painter, rect: Rect, mode: MeterMode, time: f
         let h = (rect.height() * frac).clamp(2.0, rect.height());
         let x = rect.left() + i as f32 * (bar_w + gap);
         let cx = x + bar_w / 2.0;
-        let bar = Rect::from_center_size(
-            Pos2::new(cx, rect.center().y),
-            Vec2::new(bar_w, h),
-        );
+        let bar = Rect::from_center_size(Pos2::new(cx, rect.center().y), Vec2::new(bar_w, h));
         if let Some(g) = glow_c {
             painter.rect_filled(bar.expand(1.0), CornerRadius::same(2), fade(g, 0.5));
         }
@@ -636,12 +665,22 @@ pub fn level_meter(painter: &egui::Painter, rect: Rect, mode: MeterMode, time: f
 /// Paint a processing spinner (rotating 2px arc, cyan leading edge) centered in
 /// a `diameter`-px box. `time` drives the 0.8s rotation; honors `reduced_motion`
 /// by holding still (handoff §05).
-pub fn spinner(painter: &egui::Painter, center: Pos2, diameter: f32, time: f64, reduced_motion: bool) {
+pub fn spinner(
+    painter: &egui::Painter,
+    center: Pos2,
+    diameter: f32,
+    time: f64,
+    reduced_motion: bool,
+) {
     let r = diameter / 2.0 - 1.0;
     // Track ring.
     painter.circle_stroke(center, r, Stroke::new(2.0, border::STRONG));
     // Rotating cyan arc (~90°), approximated by short segments.
-    let t = if reduced_motion { 0.0 } else { (time / 0.8) % 1.0 };
+    let t = if reduced_motion {
+        0.0
+    } else {
+        (time / 0.8) % 1.0
+    };
     let start = (t as f32) * std::f32::consts::TAU;
     let arc = std::f32::consts::FRAC_PI_2; // 90°
     let steps = 10;
@@ -671,7 +710,11 @@ pub fn section_label(ui: &mut Ui, label_text: &str) -> Response {
 
 /// A small tertiary hint line (`.corr-hint`, `.meta`).
 pub fn hint(ui: &mut Ui, s: &str) -> Response {
-    ui.label(RichText::new(s).font(mono(font::HINT)).color(text::TERTIARY))
+    ui.label(
+        RichText::new(s)
+            .font(mono(font::HINT))
+            .color(text::TERTIARY),
+    )
 }
 
 /// Draw a recessed "text well" frame (`--bg-base`, 1px `--border-subtle`,
@@ -721,7 +764,11 @@ pub fn fade(c: Color32, factor: f32) -> Color32 {
 /// Brighten an opaque color toward white by `amount` (0..1) — CSS
 /// `filter: brightness()` analog for the primary-button hover.
 pub fn brighten(c: Color32, amount: f32) -> Color32 {
-    let lift = |v: u8| (v as f32 + (255.0 - v as f32) * amount).round().clamp(0.0, 255.0) as u8;
+    let lift = |v: u8| {
+        (v as f32 + (255.0 - v as f32) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     Color32::from_rgb(lift(c.r()), lift(c.g()), lift(c.b()))
 }
 
@@ -824,7 +871,10 @@ mod tests {
         assert_eq!(gap, 2.0);
         // Bars + gaps reconstruct the full width (no wide leftover gap).
         let total = bar_w * n as f32 + gap * (n as f32 - 1.0);
-        assert!((total - width).abs() < 0.01, "bars must fill width: {total} vs {width}");
+        assert!(
+            (total - width).abs() < 0.01,
+            "bars must fill width: {total} vs {width}"
+        );
         // Wider meter → wider bars (flex), unlike the old hardcoded 2.5px.
         let (bar_w_wide, _) = meter_bar_geometry(400.0, n);
         assert!(bar_w_wide > bar_w);

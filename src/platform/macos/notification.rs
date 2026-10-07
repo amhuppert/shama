@@ -3,7 +3,7 @@
 //! Uses [`notify_rust`] (the § 8 matrix explicitly allows "`notify-rust` if
 //! simpler" over hand-rolled `UserNotifications`). Posting a banner touches
 //! AppKit / the notification center, which is main-thread-affine, so the call
-//! is routed through [`MainThreadProxy::dispatch_detached`] (§ 5.5) and executed
+//! is routed through [`MainThreadProxy::send`] (§ 5.5) and executed
 //! by the eframe loop's `Notify` handler. Notifications are best-effort: a
 //! dropped/closed proxy is logged, never surfaced as a pipeline error.
 //!
@@ -31,12 +31,9 @@ impl NotificationBackend for MacosNotificationBackend {
     fn notify(&self, level: NoticeLevel, title: &str, body: &str) {
         let title = title.to_owned();
         let body = body.to_owned();
-        let ok = self.proxy.dispatch_detached(move |reply| MainThreadCommand::Notify {
-            level,
-            title,
-            body,
-            reply,
-        });
+        let ok = self
+            .proxy
+            .send(MainThreadCommand::Notify { level, title, body });
         if !ok {
             tracing::debug!(?level, "notification dropped: main-thread proxy closed");
         }
@@ -59,9 +56,46 @@ pub fn build_notification(
     n
 }
 
+/// Concrete main-thread delivery; this operation has no queue sender.
+pub fn deliver_notice(level: NoticeLevel, title: &str, body: &str) -> crate::Result<()> {
+    deliver_with(level, title, body, |notification| {
+        notification
+            .show()
+            .map(|_| ())
+            .map_err(|e| crate::AppError::Platform(e.to_string()))
+    })
+}
+
+fn deliver_with(
+    level: NoticeLevel,
+    title: &str,
+    body: &str,
+    show: impl FnOnce(&mut notify_rust::Notification) -> crate::Result<()>,
+) -> crate::Result<()> {
+    show(&mut build_notification(level, title, body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_post_produces_one_delivery_and_leaves_queue_empty() {
+        let (proxy, mut receiver) = MainThreadProxy::with_defaults();
+        MacosNotificationBackend::new(proxy).notify(NoticeLevel::Warn, "Shama", "test notice");
+        let MainThreadCommand::Notify { level, title, body } = receiver.try_recv().unwrap() else {
+            panic!("expected notice")
+        };
+        let mut delivered = 0;
+        deliver_with(level, &title, &body, |notice| {
+            assert_eq!(notice.body, "test notice");
+            delivered += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(delivered, 1);
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[test]
     fn build_notification_sets_appname_summary_body() {

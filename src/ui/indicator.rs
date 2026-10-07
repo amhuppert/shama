@@ -94,7 +94,7 @@ impl PillPresentation {
                 live: false,
             },
             // indicator_label() already returned None for these.
-            Phase::Idle | Phase::Error | Phase::CorrectingAwaitingInstructions => unreachable!(),
+            Phase::Idle | Phase::CorrectingAwaitingInstructions => unreachable!(),
         };
         Some(p)
     }
@@ -116,14 +116,14 @@ pub struct PillModel {
 
 impl PillModel {
     /// Project a [`PillModel`] from app state, or `None` when the pill is hidden.
-    pub fn from_state(state: &AppState) -> Option<Self> {
+    pub fn from_state(state: &AppState, project_name: Option<String>) -> Option<Self> {
         let presentation = PillPresentation::for_phase(&state.phase)?;
         Some(PillModel {
             presentation,
             elapsed_ms: state.elapsed_ms,
-            project_name: state.active_project_name.clone(),
+            project_name,
             shell_mode: state.mode == Mode::Shell,
-            cancel_available: state.cancel_available,
+            cancel_available: state.phase.cancel_available(),
         })
     }
 }
@@ -190,17 +190,20 @@ pub fn show_pill(
             // Spacer.
             ui.add_space(ui.available_width() - timer_width(ui, model) - cancel_width(model));
             // Timer (cyan when live, secondary when processing; tabular mono).
-            let timer_col = if p.live { accent::CYAN } else { text::SECONDARY };
+            let timer_col = if p.live {
+                accent::CYAN
+            } else {
+                text::SECONDARY
+            };
             ui.label(
                 egui::RichText::new(widgets::format_elapsed(model.elapsed_ms))
                     .font(widgets::mono(font::BODY_MONO))
                     .color(timer_col),
             );
             // Cancel button (22px circle, ghost → hover red tint).
-            if model.cancel_available
-                && cancel_button(ui, time).clicked() {
-                    action = Some(PillAction::Cancel);
-                }
+            if model.cancel_available && cancel_button(ui, time).clicked() {
+                action = Some(PillAction::Cancel);
+            }
         });
 
         // --- Row 2: full-width meter ---
@@ -214,7 +217,12 @@ pub fn show_pill(
             ui.spacing_mut().item_spacing.x = 7.0;
             // Folder glyph (tertiary).
             let (fr, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-            super::icons::paint(ui.painter(), super::icons::Glyph::Folder, fr, text::TERTIARY);
+            super::icons::paint(
+                ui.painter(),
+                super::icons::Glyph::Folder,
+                fr,
+                text::TERTIARY,
+            );
             // Project name (ellipsized, tertiary).
             let proj = model
                 .project_name
@@ -283,7 +291,11 @@ fn cancel_button(ui: &mut Ui, _time: f64) -> egui::Response {
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 89)),
         );
     }
-    let col = if hovered { accent::RED_TEXT } else { text::TERTIARY };
+    let col = if hovered {
+        accent::RED_TEXT
+    } else {
+        text::TERTIARY
+    };
     // 13px × glyph.
     let g = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
     super::icons::paint(painter, super::icons::Glyph::X, g, col);
@@ -295,7 +307,12 @@ fn shell_badge(ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-        super::icons::paint(ui.painter(), super::icons::Glyph::Terminal, ir, accent::VIOLET);
+        super::icons::paint(
+            ui.painter(),
+            super::icons::Glyph::Terminal,
+            ir,
+            accent::VIOLET,
+        );
         ui.label(
             egui::RichText::new("shell")
                 .font(widgets::mono(font::CHIP))
@@ -347,16 +364,16 @@ mod tests {
     }
 
     #[test]
-    fn pill_hidden_in_idle_error_awaiting() {
+    fn pill_hidden_in_idle_and_awaiting() {
         assert!(PillPresentation::for_phase(&Phase::Idle).is_none());
-        assert!(PillPresentation::for_phase(&Phase::Error).is_none());
+
         assert!(PillPresentation::for_phase(&Phase::CorrectingAwaitingInstructions).is_none());
         // And the model projection is correspondingly None.
         let s = AppState {
             phase: Phase::CorrectingAwaitingInstructions,
             ..Default::default()
         };
-        assert!(PillModel::from_state(&s).is_none());
+        assert!(PillModel::from_state(&s, Some("AI Resources".into())).is_none());
     }
 
     #[test]
@@ -364,12 +381,10 @@ mod tests {
         let s = AppState {
             phase: Phase::Recording,
             mode: Mode::Shell,
-            active_project_name: Some("AI Resources".into()),
-            cancel_available: true,
             health: Health::Ok,
             ..Default::default()
         };
-        let m = PillModel::from_state(&s).unwrap();
+        let m = PillModel::from_state(&s, Some("AI Resources".into())).unwrap();
         assert!(m.shell_mode);
         assert_eq!(m.project_name.as_deref(), Some("AI Resources"));
         assert!(m.cancel_available);

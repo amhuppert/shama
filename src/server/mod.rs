@@ -10,7 +10,7 @@
 //! # Endpoints (FR-G10.3)
 //! - `POST /transcribe` — multipart (`audio` required; `projectPath`
 //!   optional). On success returns the **GUI** shape `{ rawText, cleanText,
-//!   status, sessionId }` — intentionally *not* the legacy `{ text }`. Errors:
+//!   status, sessionId, historySaved }` — intentionally *not* the legacy `{ text }`. Errors:
 //!   `400` (missing/invalid audio), `409` (concurrent attempt), `5xx`
 //!   (pipeline failure → `{ error, status }`).
 //! - `GET /health` — `200 { status, version, activeJob }` (additive-compatible
@@ -22,11 +22,8 @@
 //! no auth, no rate limiting — a deliberate v1 compatibility trade-off so existing
 //! local `serve` clients keep working.
 //!
-//! # Temp files (NFR-G8)
-//! The multipart `audio` payload is spooled to a temp file so the request body is
-//! not held wholly in memory longer than necessary, then read back into the
-//! in-memory [`ServeTranscribe`] payload. The temp file is removed on **every**
-//! path (success, error, panic) via a [`TempUpload`] drop guard.
+//! # Payload ownership
+//! Bounded upload bytes move directly into the pipeline; no spool file is created.
 //!
 //! # Bind failure (FR-G10.8)
 //! A bind failure does not crash the app and does not stop the hotkeys; it is
@@ -47,11 +44,11 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::audio::AudioFormat;
+use crate::audio::UploadFormat;
 use crate::config::ServeSettings;
+use crate::domain::commands::ServeError;
 use crate::domain::commands::{Command, ServeStatus, ServeTranscribe, ServeTranscribeResponse};
 use crate::domain::state::AppState;
-use crate::error::AppError;
 
 /// The crate version reported by `GET /health` (`version` field). Sourced from
 /// the build-time `CARGO_PKG_VERSION` so it tracks `Cargo.toml`.
@@ -77,8 +74,7 @@ pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Shared state injected into every handler. Holds the actor command sender
 /// (the single funnel, FR-G10.2), a `watch` receiver for the live phase
-/// (`/health.activeJob`), and the resolved CORS origin + a tempdir for spooled
-/// uploads.
+/// (`/health.activeJob`), and resolved server options.
 #[derive(Clone)]
 pub struct ServerState {
     /// The only way to drive the pipeline — same channel hotkeys use.
@@ -87,9 +83,6 @@ pub struct ServerState {
     state_rx: watch::Receiver<AppState>,
     /// `Access-Control-Allow-Origin` value (wildcard or configured).
     cors_origin: Arc<str>,
-    /// Directory for spooled upload temp files (NFR-G8). Defaults to the OS
-    /// tempdir; tests point it at an isolated dir to assert cleanup.
-    temp_dir: Arc<std::path::Path>,
     /// `serve.verbose_logging`: when on, the request/response tracing layer logs
     /// method/path/status + byte/char counts only (never bodies, § 6 redaction).
     verbose_logging: bool,
@@ -97,7 +90,7 @@ pub struct ServerState {
 
 impl ServerState {
     /// Build the router state from the actor's command sender + state receiver
-    /// and the `[serve]` config. The temp dir defaults to [`std::env::temp_dir`].
+    /// and the `[serve]` config.
     pub fn new(
         command_tx: mpsc::Sender<Command>,
         state_rx: watch::Receiver<AppState>,
@@ -107,15 +100,8 @@ impl ServerState {
             command_tx,
             state_rx,
             cors_origin: Arc::from(serve.cors_allow_origin.as_str()),
-            temp_dir: Arc::from(std::env::temp_dir().as_path()),
             verbose_logging: serve.verbose_logging,
         }
-    }
-
-    /// Override the temp directory (tests assert no temp uploads leak, §16.4.1/9).
-    pub fn with_temp_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
-        self.temp_dir = Arc::from(dir.into().as_path());
-        self
     }
 }
 
@@ -267,13 +253,13 @@ async fn handle_fallback() -> Response {
 // ---------------------------------------------------------------------------
 
 /// `POST /transcribe` — the full FR-G10.3 surface. Parses the multipart form,
-/// spools `audio` to a temp file (cleaned on all paths), funnels a
-/// [`Command::ServeTranscribe`] through the actor, and maps the durable result
+/// moves the bounded audio buffer into a
+/// [`Command::ServeTranscribe`], and maps the pipeline result
 /// (or 409 conflict / 5xx failure) to the HTTP response.
 async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipart) -> Response {
     // --- Parse multipart: `audio` (required) + `projectPath` + `context`. ---
     let mut audio_bytes: Option<Vec<u8>> = None;
-    let mut audio_format = AudioFormat::wav();
+    let mut audio_format = UploadFormat::wav();
     let mut project_path: Option<String> = None;
     let mut context: Option<String> = None;
 
@@ -286,7 +272,7 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
                         let filename = field.file_name().map(str::to_owned);
                         let content_type = field.content_type().map(str::to_owned);
                         let format =
-                            AudioFormat::from_upload(filename.as_deref(), content_type.as_deref());
+                            UploadFormat::from_upload(filename.as_deref(), content_type.as_deref());
                         match field.bytes().await {
                             Ok(b) => {
                                 audio_bytes = Some(b.to_vec());
@@ -343,43 +329,16 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
         return error_response(StatusCode::BAD_REQUEST, "Missing audio file", None);
     };
 
-    // NFR-G8: spool to a temp file cleaned on every return path. The actor takes
-    // in-memory bytes, so we read it straight back — the temp file exists only
-    // to mirror the TS lifecycle and to bound on-disk residue to one guarded
-    // file (proves the §16.4.1/9 cleanup assertion).
-    let temp = match TempUpload::write(&st.temp_dir, &audio, audio_format) {
-        Ok(t) => t,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to spool audio: {e}"),
-                Some("transcribe_failed"),
-            );
-        }
-    };
-    let spooled_audio = match temp.read() {
-        Ok(b) => b,
-        Err(e) => {
-            // `temp` drops here → file removed.
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to read spooled audio: {e}"),
-                Some("transcribe_failed"),
-            );
-        }
-    };
-
-    // --- Funnel through the actor (single pipeline, FR-G10.2). ---
     let (reply_tx, reply_rx) = oneshot::channel();
     let cmd = Command::ServeTranscribe(ServeTranscribe {
-        audio: spooled_audio,
+        audio,
         audio_format,
         project_path,
         context,
         reply: reply_tx,
     });
     if st.command_tx.send(cmd).await.is_err() {
-        // Actor gone (shutting down) — temp cleaned by guard on return.
+        // Actor gone (shutting down).
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "server shutting down",
@@ -400,9 +359,6 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
             )
         }
     };
-    // `temp` drops at end of scope → the spooled upload is removed on every path
-    // (success, 409, 5xx, cancellation).
-    drop(temp);
     resp
 }
 
@@ -410,7 +366,7 @@ async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipa
 // Response mapping.
 // ---------------------------------------------------------------------------
 
-/// `200 { rawText, cleanText, status, sessionId }` (FR-G10.3 success shape).
+/// `200 { rawText, cleanText, status, sessionId, historySaved }` (FR-G10.3 success shape).
 /// Intentionally omits the legacy `text` field (§16.4.1/4).
 fn success_response(ok: ServeTranscribeResponse) -> Response {
     let status = match ok.status {
@@ -422,43 +378,32 @@ fn success_response(ok: ServeTranscribeResponse) -> Response {
         "cleanText": ok.clean_text,
         "status": status,
         "sessionId": ok.session_id,
+        "historySaved": ok.session_id.is_some(),
     });
     (StatusCode::OK, Json(body)).into_response()
 }
 
-/// Map the actor's pipe-encoded error reply to the right HTTP response.
-///
-/// The actor encodes two error shapes in [`AppError::Other`]:
-/// - 409 conflict: `"recording or transcription already in progress|<state>"`
-///   → `409 { error, state }` (FR-G10.2), where `<state>` is the lowercase
-///   phase token mapped to its display form (`Transcribing`, …).
-/// - pipeline failure: `"<message>|<kind>"` where `kind ∈ {transcribe_failed,
-///   cleanup_failed}` → `5xx { error, status: kind }` (FR-G10.3).
-fn map_actor_error(err: AppError) -> Response {
-    let raw = err.to_string();
-    let (message, tail) = split_tail(&raw);
-
-    if message == CONFLICT_MESSAGE {
-        // 409 with the current state (FR-G10.2 / §16.4.1/7).
-        let state = display_state_from_token(tail);
-        return (
+/// Exhaustive mapping from the actor's typed failure to the HTTP contract.
+fn map_actor_error(err: ServeError) -> Response {
+    let message = err.to_string();
+    match err {
+        ServeError::Busy(phase) => (
             StatusCode::CONFLICT,
-            Json(json!({ "error": CONFLICT_MESSAGE, "state": state })),
+            Json(json!({ "error": message, "state": display_state(&phase) })),
         )
-            .into_response();
+            .into_response(),
+        ServeError::Transcription(message) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &message,
+            Some("transcribe_failed"),
+        ),
+        ServeError::Unavailable(message) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &message,
+            Some("transcribe_failed"),
+        ),
     }
-
-    // Pipeline failure: the tail is the `status` kind.
-    let kind = match tail {
-        "cleanup_failed" => "cleanup_failed",
-        // transcribe_failed (or any unknown tail) defaults to transcribe_failed.
-        _ => "transcribe_failed",
-    };
-    error_response(StatusCode::INTERNAL_SERVER_ERROR, message, Some(kind))
 }
-
-/// The 409 conflict body message, pinned by FR-G10.2 (must match the actor).
-const CONFLICT_MESSAGE: &str = "recording or transcription already in progress";
 
 /// Build an error response. `status_kind` is `Some` for `POST /transcribe`
 /// pipeline failures (`{ error, status }`, FR-G10.3) and `None` for plain
@@ -470,19 +415,6 @@ fn error_response(code: StatusCode, message: &str, status_kind: Option<&str>) ->
     };
     (code, Json(body)).into_response()
 }
-
-/// Split a pipe-encoded actor error into `(message, tail)` on the **last** `|`.
-/// If there is no `|`, the whole string is the message and the tail is empty.
-fn split_tail(s: &str) -> (&str, &str) {
-    match s.rsplit_once('|') {
-        Some((head, tail)) => (head, tail),
-        None => (s, ""),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Phase ↔ display-state mapping (FR-G10.2 `state` / `/health.activeJob`).
-// ---------------------------------------------------------------------------
 
 /// Display form of a busy phase for the `409 state` / `health.activeJob` fields
 /// (spec shows `"Transcribing"`). Idle/awaiting collapse to `"Idle"` defensively
@@ -498,97 +430,8 @@ fn display_state(phase: &crate::domain::state::Phase) -> &'static str {
         Phase::CorrectingRecordingInstr => "Recording",
         Phase::CorrectingTranscribingInstr => "Transcribing",
         Phase::CorrectingCleaning => "Cleaning",
-        Phase::Error => "Error",
     }
 }
-
-/// Map the actor's lowercase phase token (from its 409 encoding) to the display
-/// form used in the HTTP `state` field. Unknown tokens pass through capitalized.
-fn display_state_from_token(token: &str) -> String {
-    match token {
-        "idle" => "Idle".into(),
-        "recording" | "correcting_recording_instr" => "Recording".into(),
-        "transcribing" | "correcting_transcribing_instr" => "Transcribing".into(),
-        "cleaning" | "correcting_cleaning" => "Cleaning".into(),
-        "correcting_awaiting_instructions" => "Idle".into(),
-        "error" => "Error".into(),
-        other => {
-            // Capitalize the first char as a best-effort fallback.
-            let mut c = other.chars();
-            match c.next() {
-                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-                None => String::new(),
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Temp-upload spool guard (NFR-G8): removed on Drop on every path.
-// ---------------------------------------------------------------------------
-
-/// A spooled upload temp file that deletes itself on drop. Bounds on-disk
-/// residue to one guarded file regardless of the request outcome (§16.4.1/9).
-struct TempUpload {
-    path: std::path::PathBuf,
-}
-
-impl TempUpload {
-    /// Write `bytes` to a uniquely-named `shama-serve-*.<format>` in `dir`. On
-    /// unix the file is created owner-only (mode `0o600`) **before** any bytes
-    /// are written so the spooled audio is never briefly world-readable (NFR-G8
-    /// / the FR-G10.4.a no-trust-on-disk stance).
-    fn write(
-        dir: &std::path::Path,
-        bytes: &[u8],
-        format: AudioFormat,
-    ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let name = format!(
-            "shama-serve-{}-{}.{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple(),
-            format.extension
-        );
-        let path = dir.join(name);
-
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            // create_new + mode(0o600): the file is owner-only from creation,
-            // and a pre-existing path (uuid collision) is an error rather than a
-            // clobber.
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?;
-            f.write_all(bytes)?;
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&path, bytes)?;
-        }
-        Ok(TempUpload { path })
-    }
-
-    /// Read the spooled bytes back (for the in-memory actor payload).
-    fn read(&self) -> std::io::Result<Vec<u8>> {
-        std::fs::read(&self.path)
-    }
-}
-
-impl Drop for TempUpload {
-    fn drop(&mut self) {
-        // Best-effort: a NotFound (already gone) is fine.
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Binding + bind-failure diagnostics (FR-G10.8).
-// ---------------------------------------------------------------------------
 
 /// Outcome of attempting to bind the server (FR-G10.8). On success the caller
 /// gets the bound [`tokio::net::TcpListener`] (to hand to [`serve`]); on failure
@@ -760,9 +603,9 @@ pub async fn serve(listener: tokio::net::TcpListener, state: ServerState) -> std
 mod tests {
     use super::*;
     use crate::actor::{ActorBackends, ActorHandles, SnapshotResolver, StateActor};
-    use crate::audio::AudioFormat;
+    use crate::audio::UploadFormat;
     use crate::backends::{
-        AudioBytes, CleanupBackend, CleanupOutcome, FakeCleanup, FakeTranscriber, RawTranscript,
+        AudioBytes, CleanupBackend, FakeCleanup, FakeTranscriber, RawTranscript,
         TranscriptionBackend, TranscriptionContext,
     };
     use crate::config::AppConfig;
@@ -808,7 +651,10 @@ mod tests {
     }
     impl NotificationBackend for RecordingNotifier {
         fn notify(&self, level: NoticeLevel, _t: &str, body: &str) {
-            self.messages.lock().unwrap().push((level, body.to_string()));
+            self.messages
+                .lock()
+                .unwrap()
+                .push((level, body.to_string()));
         }
     }
 
@@ -861,7 +707,7 @@ mod tests {
 
     #[derive(Default)]
     struct CapturingFormatTranscriber {
-        seen: Mutex<Vec<AudioFormat>>,
+        seen: Mutex<Vec<UploadFormat>>,
     }
     #[async_trait::async_trait]
     impl TranscriptionBackend for CapturingFormatTranscriber {
@@ -898,9 +744,7 @@ mod tests {
         fn new() -> Self {
             ServerBuilder {
                 transcription: Arc::new(FakeTranscriber::returning("hello world")),
-                cleanup: Arc::new(FakeCleanup::returning(CleanupOutcome::Ok {
-                    text: "Hello, world.".into(),
-                })),
+                cleanup: Arc::new(FakeCleanup::returning(Ok("Hello, world.".into()))),
             }
         }
         fn transcription(mut self, t: Arc<dyn TranscriptionBackend>) -> Self {
@@ -932,7 +776,11 @@ mod tests {
                 notification: notifier.clone(),
                 feedback: Arc::new(NoopSound),
                 snapshot_resolver: resolver.clone(),
-                audio_capture: None, // serve supplies pre-formed encoded audio
+                audio_capture: Arc::new(
+                    crate::audio::capture::test_support::FakeCapture::failing_open(
+                        "unexpected microphone request",
+                    ),
+                ), // serve supplies pre-formed encoded audio
             };
             let (actor, handles): (StateActor, ActorHandles) = StateActor::new(
                 backends,
@@ -945,15 +793,11 @@ mod tests {
             // Spawn the real run loop on the Tokio runtime.
             tokio::spawn(actor.run());
 
-            // Build the server state, isolating temp uploads in the tempdir so the
-            // cleanup assertion (case 9) is scoped.
             // The running-server harness binds an ephemeral port directly (the
             // `serve.enabled = false` short-circuit is covered separately in
             // case 11 via `bind`), so this config is always enabled.
-            let serve_dir = tmp.path().join("serve-tmp");
             let serve_cfg = ServeSettings::default();
-            let st = ServerState::new(command_tx.clone(), state_rx.clone(), &serve_cfg)
-                .with_temp_dir(&serve_dir);
+            let st = ServerState::new(command_tx.clone(), state_rx.clone(), &serve_cfg);
 
             // Bind an ephemeral loopback port and serve.
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0u16))
@@ -1053,7 +897,7 @@ mod tests {
         let seen = transcriber.seen.lock().unwrap().clone();
         assert_eq!(
             seen,
-            vec![AudioFormat::from_upload(
+            vec![UploadFormat::from_upload(
                 Some("recording.webm"),
                 Some("audio/webm")
             )]
@@ -1103,7 +947,10 @@ mod tests {
             h.get("access-control-allow-methods").unwrap(),
             "POST, GET, OPTIONS"
         );
-        assert_eq!(h.get("access-control-allow-headers").unwrap(), "Content-Type");
+        assert_eq!(
+            h.get("access-control-allow-headers").unwrap(),
+            "Content-Type"
+        );
     }
 
     // =====================================================================
@@ -1209,7 +1056,10 @@ mod tests {
         // Whitespace-only `context` ⇒ treated as absent (TS `context.trim()`).
         let sid = post_with_context(&srv, "   \n\t  ").await;
         let pi = persisted_prompt_inputs(&srv, sid).await;
-        assert_eq!(pi.cleanup_system_prompt, crate::prompts::CLEANUP_SYSTEM_PROMPT);
+        assert_eq!(
+            pi.cleanup_system_prompt,
+            crate::prompts::CLEANUP_SYSTEM_PROMPT
+        );
         assert!(!pi.cleanup_prompt.contains("<prior-output>"));
     }
 
@@ -1219,10 +1069,9 @@ mod tests {
     #[tokio::test]
     async fn case05_cleanup_fallback() {
         let srv = ServerBuilder::new()
-            .cleanup(Arc::new(FakeCleanup::returning(CleanupOutcome::Fallback {
-                text: "ignored".into(),
-                error: "claude exited 1".into(),
-            })))
+            .cleanup(Arc::new(FakeCleanup::returning(Err(AppError::Cleanup(
+                "claude exited 1".into(),
+            )))))
             .start()
             .await;
         let resp = Server::client()
@@ -1306,7 +1155,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 409);
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["error"], CONFLICT_MESSAGE);
+        assert_eq!(
+            body["error"],
+            "recording or transcription already in progress"
+        );
         assert_eq!(body["state"], "Transcribing");
 
         // Only the first (still-running) pipeline exists; no 2nd session yet.
@@ -1375,100 +1227,96 @@ mod tests {
         let _ = occupy.await;
     }
 
-    // =====================================================================
-    // Case 9: temp-file cleanup after success, error, and cancellation.
-    // =====================================================================
     #[tokio::test]
-    async fn case09_temp_files_cleaned_on_all_paths() {
-        // We assert against the server's isolated spool dir. Recreate the server
-        // builder inline so we know the serve-tmp path.
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("history.sqlite");
-        let wal = tmp.path().join("history.sqlite-wal");
-        let shm = tmp.path().join("history.sqlite-shm");
-        let store = HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
+    async fn produced_text_returns_200_when_history_cannot_be_saved() {
+        let srv = ServerBuilder::new().start().await;
+        srv.store.conn().call(|c| {
+            c.execute_batch("CREATE TRIGGER reject_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(FAIL, 'disk full'); END")?;
+            Ok::<_, rusqlite::Error>(())
+        }).await.unwrap();
+        let response = Server::client()
+            .post(format!("{}/transcribe", srv.base))
+            .multipart(Server::audio_form(None))
+            .send()
             .await
-            .unwrap()
-            .0;
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["cleanText"], "Hello, world.");
+        assert_eq!(body["historySaved"], false);
+        assert!(body["sessionId"].is_null());
+        assert_eq!(srv.session_count().await, 0);
+    }
 
-        // Scripted: first request succeeds, second fails transcription.
-        struct ToggleTranscriber {
-            fail: std::sync::atomic::AtomicBool,
-        }
+    #[tokio::test]
+    async fn cancellation_keeps_the_stage_specific_http_contract() {
+        struct BlockingCleanup(Arc<tokio::sync::Notify>);
         #[async_trait::async_trait]
-        impl TranscriptionBackend for ToggleTranscriber {
-            async fn transcribe(
+        impl CleanupBackend for BlockingCleanup {
+            async fn clean(
                 &self,
-                _a: AudioBytes,
-                _c: &TranscriptionContext<'_>,
-                _cancel: CancellationToken,
-            ) -> Result<RawTranscript> {
-                if self.fail.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    Err(AppError::Transcription("boom".into()))
-                } else {
-                    Ok(RawTranscript("ok".into()))
-                }
+                _: &crate::backends::PreparedCleanup,
+                cancel: CancellationToken,
+            ) -> Result<String> {
+                self.0.notify_one();
+                cancel.cancelled().await;
+                Err(AppError::Cancelled)
             }
         }
+        for in_cleanup in [false, true] {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let builder = if in_cleanup {
+                ServerBuilder::new().cleanup(Arc::new(BlockingCleanup(entered.clone())))
+            } else {
+                ServerBuilder::new().transcription(Arc::new(BlockingTranscriber {
+                    entered: entered.clone(),
+                }))
+            };
+            let srv = builder.start().await;
+            let base = srv.base.clone();
+            let pending = tokio::spawn(async move {
+                Server::client()
+                    .post(format!("{base}/transcribe"))
+                    .multipart(Server::audio_form(None))
+                    .send()
+                    .await
+                    .unwrap()
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            srv.command_tx.send(Command::Cancel).await.unwrap();
+            let response = pending.await.unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                if in_cleanup { 200 } else { 500 }
+            );
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(
+                body["status"],
+                if in_cleanup {
+                    "cleanup_fallback"
+                } else {
+                    "transcribe_failed"
+                }
+            );
+            if in_cleanup {
+                assert_eq!(body["cleanText"], "hello world");
+                assert_eq!(body["historySaved"], true);
+            }
+        }
+    }
 
-        let backends = ActorBackends {
-            transcription: Arc::new(ToggleTranscriber {
-                fail: std::sync::atomic::AtomicBool::new(false),
-            }),
-            cleanup: Arc::new(FakeCleanup::returning(CleanupOutcome::Ok {
-                text: "Clean.".into(),
-            })),
-            clipboard: Arc::new(RecordingClipboard::default()),
-            notification: Arc::new(RecordingNotifier::default()),
-            feedback: Arc::new(NoopSound),
-            snapshot_resolver: Arc::new(SpyResolver::default()),
-            audio_capture: None, // serve supplies pre-formed encoded audio
-        };
-        let (actor, handles): (StateActor, ActorHandles) = StateActor::new(
-            backends,
-            store.clone(),
-            AppConfig::default(),
-            AppState::default(),
-        );
-        tokio::spawn(actor.run());
-
-        let serve_dir = tmp.path().join("serve-tmp");
-        let st = ServerState::new(
-            handles.command_tx.clone(),
-            handles.state_rx.clone(),
-            &ServeSettings::default(),
-        )
-        .with_temp_dir(&serve_dir);
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0u16))
+    #[tokio::test]
+    async fn typed_failure_preserves_message_punctuation() {
+        let response = map_actor_error(ServeError::Transcription("service | unavailable".into()));
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(super::serve(listener, st));
-        let base = format!("http://{addr}");
-
-        let client = Server::client();
-        // Success path.
-        let r1 = client
-            .post(format!("{base}/transcribe"))
-            .multipart(Server::audio_form(None))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r1.status(), 200);
-        // Error path.
-        let r2 = client
-            .post(format!("{base}/transcribe"))
-            .multipart(Server::audio_form(None))
-            .send()
-            .await
-            .unwrap();
-        assert!(r2.status().is_server_error());
-
-        // After both paths, the spool dir holds no temp uploads (drop guard).
-        let residue = std::fs::read_dir(&serve_dir)
-            .map(|rd| rd.filter_map(|e| e.ok()).count())
-            .unwrap_or(0);
-        assert_eq!(residue, 0, "spooled temp uploads must be cleaned on all paths");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "service | unavailable");
+        assert_eq!(body["status"], "transcribe_failed");
     }
 
     // =====================================================================
@@ -1525,7 +1373,10 @@ mod tests {
         };
         match bind(&cfg).await {
             BindOutcome::Failed(BindDiagnostic::Disabled) => {}
-            other => panic!("expected Disabled, got a bound/other outcome: {:?}", matches!(other, BindOutcome::Bound(_))),
+            other => panic!(
+                "expected Disabled, got a bound/other outcome: {:?}",
+                matches!(other, BindOutcome::Bound(_))
+            ),
         }
 
         // And hotkeys still work: build the actor WITHOUT a server and drive a
@@ -1542,12 +1393,20 @@ mod tests {
         .0;
         let backends = ActorBackends {
             transcription: Arc::new(FakeTranscriber::returning("x")),
-            cleanup: Arc::new(FakeCleanup::returning(CleanupOutcome::Ok { text: "X.".into() })),
+            cleanup: Arc::new(FakeCleanup::returning(Ok("X.".into()))),
             clipboard: Arc::new(RecordingClipboard::default()),
             notification: Arc::new(RecordingNotifier::default()),
             feedback: Arc::new(NoopSound),
             snapshot_resolver: Arc::new(SpyResolver::default()),
-            audio_capture: None, // serve supplies pre-formed encoded audio
+            audio_capture: Arc::new(
+                crate::audio::capture::test_support::FakeCapture::delivering(
+                    crate::audio::capture::CaptureFormat {
+                        sample_rate: 16_000,
+                        channels: 1,
+                    },
+                    vec![],
+                ),
+            ),
         };
         let (actor, handles): (StateActor, ActorHandles) =
             StateActor::new(backends, store, AppConfig::default(), AppState::default());
@@ -1566,7 +1425,10 @@ mod tests {
             }
             let _ = tokio::time::timeout(std::time::Duration::from_millis(20), rx.changed()).await;
         }
-        assert!(became_recording, "hotkeys must work with the server disabled");
+        assert!(
+            became_recording,
+            "hotkeys must work with the server disabled"
+        );
     }
 
     // =====================================================================
@@ -1580,9 +1442,7 @@ mod tests {
         let default_port = ServeSettings::default().bind_port;
         let legacy = Router::new().route(
             "/health",
-            get(|| async {
-                Json(json!({ "status": "ok", "version": "1.0.0" }))
-            }),
+            get(|| async { Json(json!({ "status": "ok", "version": "1.0.0" })) }),
         );
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", default_port)).await {
             Ok(l) => l,
@@ -1632,26 +1492,9 @@ mod tests {
 
     #[test]
     fn conflict_error_maps_to_409_with_capitalized_state() {
-        let err = AppError::Other(format!("{CONFLICT_MESSAGE}|transcribing"));
+        let err = ServeError::Busy(Phase::Transcribing);
         let resp = map_actor_error(err);
         assert_eq!(resp.status(), StatusCode::CONFLICT);
-    }
-
-    #[test]
-    fn split_tail_splits_on_last_pipe() {
-        assert_eq!(split_tail("a|b|c"), ("a|b", "c"));
-        assert_eq!(split_tail("nopipe"), ("nopipe", ""));
-    }
-
-    #[test]
-    fn display_state_token_capitalizes() {
-        assert_eq!(display_state_from_token("transcribing"), "Transcribing");
-        assert_eq!(display_state_from_token("recording"), "Recording");
-        assert_eq!(display_state_from_token("cleaning"), "Cleaning");
-        assert_eq!(
-            display_state_from_token("correcting_transcribing_instr"),
-            "Transcribing"
-        );
     }
 
     #[test]
@@ -1856,19 +1699,21 @@ mod tests {
             let resolver = Arc::new(RegistrySnapshotResolver::new(
                 fixtures.global_voice_json(),
                 AppConfig::default(),
-                Arc::new(std::sync::RwLock::new(fixtures.projects())),
+                crate::projects::ProjectCatalog::from_projects(fixtures.projects()),
             ));
 
             let backends = ActorBackends {
                 transcription: Arc::new(FakeTranscriber::returning("hello world")),
-                cleanup: Arc::new(FakeCleanup::returning(CleanupOutcome::Ok {
-                    text: "Hello, world.".into(),
-                })),
+                cleanup: Arc::new(FakeCleanup::returning(Ok("Hello, world.".into()))),
                 clipboard: Arc::new(RecordingClipboard::default()),
                 notification: Arc::new(RecordingNotifier::default()),
                 feedback: Arc::new(NoopSound),
                 snapshot_resolver: resolver,
-                audio_capture: None,
+                audio_capture: Arc::new(
+                    crate::audio::capture::test_support::FakeCapture::failing_open(
+                        "unexpected microphone request",
+                    ),
+                ),
             };
             let (actor, handles): (StateActor, ActorHandles) = StateActor::new(
                 backends,
@@ -1880,9 +1725,7 @@ mod tests {
             let state_rx = handles.state_rx.clone();
             tokio::spawn(actor.run());
 
-            let serve_dir = tmp.path().join("serve-tmp");
-            let st = ServerState::new(command_tx, state_rx, &ServeSettings::default())
-                .with_temp_dir(&serve_dir);
+            let st = ServerState::new(command_tx, state_rx, &ServeSettings::default());
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0u16))
                 .await
                 .unwrap();
@@ -1952,7 +1795,11 @@ mod tests {
         );
         // vocabularyFile: same absolute file in both layers → ONE entry, global
         // wins (dedup by resolved absolute path).
-        assert_eq!(snap.vocabulary_files.len(), 1, "duplicate abs path must dedup");
+        assert_eq!(
+            snap.vocabulary_files.len(),
+            1,
+            "duplicate abs path must dedup"
+        );
         assert_eq!(snap.vocabulary_files[0].source, FileSource::Global);
         assert_eq!(
             snap.vocabulary_files[0].contents.as_deref(),
@@ -1968,7 +1815,10 @@ mod tests {
             .ends_with("alpha/voice.json"));
         // …but it is NOT a registered project for serve: project_id stays NULL.
         let session = srv.store.get_session(sid).await.unwrap().unwrap();
-        assert!(session.project_id.is_none(), "serve project_id must be NULL");
+        assert!(
+            session.project_id.is_none(),
+            "serve project_id must be NULL"
+        );
         assert_eq!(session.mode, SessionMode::Serve);
         assert_eq!(session.status, SessionStatus::Ok);
     }
@@ -1992,7 +1842,10 @@ mod tests {
             ]
         );
         // beta has no vocabularyFile → inherits the global one (still source=global).
-        assert_eq!(layered(&snap.vocabulary_files), vec![(FileSource::Global, Some("sharedterm"))]);
+        assert_eq!(
+            layered(&snap.vocabulary_files),
+            vec![(FileSource::Global, Some("sharedterm"))]
+        );
         // beta has no claudeModel → falls back to the global scalar.
         assert_eq!(snap.claude_model.as_deref(), Some("global-model"));
     }
@@ -2012,7 +1865,10 @@ mod tests {
             vec![(FileSource::Global, Some("GLOBAL CONTEXT"))],
             "with no projectPath only the global layer applies"
         );
-        assert_eq!(layered(&snap.vocabulary_files), vec![(FileSource::Global, Some("sharedterm"))]);
+        assert_eq!(
+            layered(&snap.vocabulary_files),
+            vec![(FileSource::Global, Some("sharedterm"))]
+        );
         assert_eq!(snap.claude_model.as_deref(), Some("global-model"));
         assert!(snap.voice_json_path.is_none(), "no local voice.json path");
 
@@ -2034,7 +1890,10 @@ mod tests {
         let a1 = srv.transcribe(Some(alpha.as_str())).await;
         let b = srv.transcribe(Some(beta.as_str())).await;
         let a2 = srv.transcribe(Some(alpha.as_str())).await;
-        assert!(a1 != b && b != a2 && a1 != a2, "each request is a new session");
+        assert!(
+            a1 != b && b != a2 && a1 != a2,
+            "each request is a new session"
+        );
 
         // Each session's LOCAL context is its own project's, never the other's.
         let local_ctx = |snap: &RecordingConfigSnapshot| -> Option<String> {
@@ -2075,7 +1934,10 @@ mod tests {
             layered(&snap.context_files),
             vec![(FileSource::Global, Some("GLOBAL CONTEXT"))]
         );
-        assert_eq!(layered(&snap.vocabulary_files), vec![(FileSource::Global, Some("sharedterm"))]);
+        assert_eq!(
+            layered(&snap.vocabulary_files),
+            vec![(FileSource::Global, Some("sharedterm"))]
+        );
         // The path is recorded even though it does not exist (FR-G10.6).
         assert!(snap
             .voice_json_path

@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::PromptSettings;
 use crate::domain::snapshot::{
-    AudioFormat, FileSource, RecordingConfigSnapshot, ResolvedFileSnapshot,
+    FileSource, PcmFormat, RecordingConfigSnapshot, ResolvedFileSnapshot,
 };
 use crate::projects::voice_json::VoiceJson;
 
@@ -40,17 +40,22 @@ use crate::projects::voice_json::VoiceJson;
 pub trait FileReader {
     /// Read a file's full bytes as a lossy UTF-8 string, or `None` if it does
     /// not exist / cannot be read (≈ TS `existsSync`/`catch` skip).
-    fn read_to_string(&self, path: &Path) -> Option<String>;
+    fn read_to_string(&self, path: &Path, max_bytes: usize) -> Option<String>;
 }
 
 /// Production [`FileReader`] backed by `std::fs`.
 pub struct OsFileReader;
 
 impl FileReader for OsFileReader {
-    fn read_to_string(&self, path: &Path) -> Option<String> {
-        std::fs::read(path)
-            .ok()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    fn read_to_string(&self, path: &Path, max_bytes: usize) -> Option<String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(max_bytes as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -288,7 +293,7 @@ pub fn resolve_snapshot<R: FileReader>(
         max_duration_ms,
         beep_enabled,
         notification_enabled,
-        audio_format: AudioFormat::OPENAI_PCM16_16K_MONO,
+        audio_format: PcmFormat::OPENAI_PCM16_16K_MONO,
         content_truncated,
     };
     (snapshot, diagnostics)
@@ -383,7 +388,16 @@ fn capture_contents<R: FileReader>(
     budget: &mut SnapshotBudget,
     diagnostics: &mut Vec<String>,
 ) -> (Option<String>, bool) {
-    let Some(text) = reader.read_to_string(path) else {
+    if budget.remaining == 0 {
+        budget.any_truncated = true;
+        diagnostics.push(format!(
+            "file '{}' skipped: snapshot byte budget exhausted",
+            path.display()
+        ));
+        return (Some(String::new()), true);
+    }
+    let read_cap = per_file_cap.min(budget.remaining).saturating_add(1);
+    let Some(text) = reader.read_to_string(path, read_cap) else {
         return (None, false);
     };
     let mut truncated = false;
@@ -446,9 +460,37 @@ mod tests {
     }
 
     impl FileReader for FakeReader {
-        fn read_to_string(&self, path: &Path) -> Option<String> {
-            self.files.get(&path.to_string_lossy().into_owned()).cloned()
+        fn read_to_string(&self, path: &Path, _max_bytes: usize) -> Option<String> {
+            self.files
+                .get(&path.to_string_lossy().into_owned())
+                .cloned()
         }
+    }
+
+    #[test]
+    fn exhausted_budget_skips_later_file_reads() {
+        struct CountingReader(std::cell::Cell<usize>);
+        impl FileReader for CountingReader {
+            fn read_to_string(&self, _path: &Path, _max_bytes: usize) -> Option<String> {
+                self.0.set(self.0.get() + 1);
+                Some("abcdefgh".into())
+            }
+        }
+        let reader = CountingReader(std::cell::Cell::new(0));
+        let local = VoiceJson {
+            context_file: Some("a".into()),
+            instructions_file: Some("b".into()),
+            ..Default::default()
+        };
+        let mut inputs = base_inputs(None, Some(&local));
+        inputs.caps.snapshot_total_cap_bytes = 4;
+        let (snapshot, _) = resolve_snapshot(&reader, &inputs);
+        assert!(snapshot.content_truncated);
+        assert_eq!(
+            reader.0.get(),
+            1,
+            "do not read context after the snapshot budget is exhausted"
+        );
     }
 
     fn base_inputs<'a>(
@@ -492,7 +534,10 @@ mod tests {
         assert_eq!(snap.vocabulary_files.len(), 1);
         assert_eq!(snap.vocabulary_files[0].source, FileSource::Global);
         assert_eq!(snap.vocabulary_files[0].path, "/shared/vocab.txt");
-        assert_eq!(snap.vocabulary_files[0].contents.as_deref(), Some("alpha\nbeta"));
+        assert_eq!(
+            snap.vocabulary_files[0].contents.as_deref(),
+            Some("alpha\nbeta")
+        );
     }
 
     #[test]
@@ -651,10 +696,9 @@ mod tests {
 
     #[test]
     fn ignored_and_unknown_keys_emit_diagnostics() {
-        let global: VoiceJson = VoiceJson::parse(
-            r#"{"hotkey":"F9","futureKey":1,"vocabularyFile":"/g/v.txt"}"#,
-        )
-        .unwrap();
+        let global: VoiceJson =
+            VoiceJson::parse(r#"{"hotkey":"F9","futureKey":1,"vocabularyFile":"/g/v.txt"}"#)
+                .unwrap();
         let reader = FakeReader::default().with("/g/v.txt", "term");
         let inputs = base_inputs(Some(&global), None);
         let (_snap, diag) = resolve_snapshot(&reader, &inputs);
@@ -673,7 +717,10 @@ mod tests {
         let inputs = base_inputs(None, Some(&local));
         let (snap, _d) = resolve_snapshot(&reader, &inputs);
         assert_eq!(snap.shell_vocabulary_files.len(), 1);
-        assert_eq!(snap.shell_vocabulary_files[0].contents.as_deref(), Some("shellterm"));
+        assert_eq!(
+            snap.shell_vocabulary_files[0].contents.as_deref(),
+            Some("shellterm")
+        );
         assert_eq!(snap.shell_claude_model.as_deref(), Some("shell-model"));
         // Non-shell lists stay empty.
         assert!(snap.vocabulary_files.is_empty());

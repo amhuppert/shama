@@ -22,6 +22,8 @@ clean pipeline that the global hotkeys use, and returns the cleaned text.
 
 ---
 
+Cancellation during transcription returns `500` with `transcribe_failed`. Cancellation during cleanup returns `200` with raw text and `cleanup_fallback`. Missing credentials return `503` until a key is saved in Setup.
+
 ## Endpoints
 
 Base URL (default): `http://127.0.0.1:7880`
@@ -67,7 +69,8 @@ but exceeds OpenAI's limit fails as a normal `transcribe_failed` (with a row).
   "rawText":   "the raw transcript from OpenAI",
   "cleanText": "The cleaned-up text from Claude.",
   "status":    "ok",
-  "sessionId": 42
+  "sessionId": 42,
+  "historySaved": true
 }
 ```
 
@@ -76,7 +79,8 @@ but exceeds OpenAI's limit fails as a normal `transcribe_failed` (with a row).
 | `rawText`   | string | The verbatim transcription (pre-cleanup). |
 | `cleanText` | string | The cleaned text. On `cleanup_fallback` this carries the **raw** transcript (cleanup was skipped/failed but the transcription succeeded). |
 | `status`    | string | `"ok"` or `"cleanup_fallback"`. |
-| `sessionId` | number | The persisted history session id (`> 0`). The result is durably stored and visible in History. |
+| `sessionId` | number or null | Persisted session id, or null if history saving failed. |
+| `historySaved` | boolean | Whether the result was saved to History. Produced text is returned with HTTP 200 even if saving fails. |
 
 > **Intentional divergence from the legacy TS API:** the success body is the **GUI shape**
 > above and does **not** include the legacy `{ "text": ... }` field. Clients that read `text`
@@ -88,10 +92,9 @@ but exceeds OpenAI's limit fails as a normal `transcribe_failed` (with a row).
 |--------|------------------------------------------|------|
 | `400`  | `{ "error": "Missing audio file" }`      | No `audio` field. |
 | `400`  | `{ "error": "<detail>" }`                | Malformed multipart / unreadable `audio` field. |
-| `409`  | `{ "error": "recording or transcription already in progress", "state": "Transcribing" }` | A pipeline is already running (hotkey, shell, or another serve request). `state` is the current phase display name: `Idle` / `Recording` / `Transcribing` / `Cleaning` / `Error`. **No session row is written for the rejected request.** |
+| `409`  | `{ "error": "recording or transcription already in progress", "state": "Transcribing" }` | A pipeline is already running (hotkey, shell, or another serve request). `state` is the current phase display name: `Idle` / `Recording` / `Transcribing` / `Cleaning`. **No session row is written for the rejected request.** |
 | `500`  | `{ "error": "<message>", "status": "transcribe_failed" }` | Transcription failed. A diagnostic session row is written with this status. |
-| `500`  | `{ "error": "<message>", "status": "cleanup_failed" }`    | Cleanup failed in a way that could not fall back. |
-| `503`  | `{ "error": "server shutting down", "status": "transcribe_failed" }` | The app is shutting down mid-request. |
+| `503` | `{ "error": "<message>", "status": "transcribe_failed" }` | Credentials are missing or the actor is unavailable. |
 
 Note the two error envelope shapes: `POST /transcribe` pipeline failures include a `status`
 discriminator (`{ error, status }`); the `400` and `404` bodies are plain `{ error }`.
@@ -219,9 +222,7 @@ diagnostic in the Fix-dependencies panel:
 - **Loopback by default**, no authentication, no rate limiting — a deliberate v1 compatibility
   trade-off so existing local `serve` clients keep working. Anyone who can reach the port can
   spend the user's OpenAI quota.
-- The uploaded `audio` payload is spooled to a temp file created **owner-only (`0600`)** before
-  any bytes are written, and removed on **every** path (success, `409`, `5xx`, panic) via a
-  drop guard (NFR-G8).
+- Upload bytes stay in the bounded request buffer and move directly to the pipeline. No audio spool files are created. Unknown upload duration is stored as zero and displayed as unknown.
 - Bodies are never logged; verbose logging records byte/char counts only.
 
 ---
@@ -240,7 +241,7 @@ Transcribe a clip (no project context — global config only):
 ```bash
 curl -s -X POST http://127.0.0.1:7880/transcribe \
   -F "audio=@clip.webm;type=audio/webm"
-# {"rawText":"...","cleanText":"...","status":"ok","sessionId":42}
+# {"rawText":"...","cleanText":"...","status":"ok","sessionId":42,"historySaved":true}
 ```
 
 Transcribe with per-project context:

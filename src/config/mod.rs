@@ -28,9 +28,6 @@ pub struct RecordingSettings {
     pub max_duration_ms: u64,
     /// Shell-mode max duration (FR-G11.7). Defaults to the same value.
     pub shell_max_duration_ms: u64,
-    /// In-memory WAV buffer threshold before spilling to a tempfile (§ 5.7).
-    /// 16 MiB ≈ 8 min of 16 kHz mono i16.
-    pub in_memory_threshold_bytes: usize,
     /// Sub-recording discard floor in captured ms (FR-G5.9). 300 ms.
     pub min_capture_ms: u64,
 }
@@ -40,7 +37,6 @@ impl Default for RecordingSettings {
         RecordingSettings {
             max_duration_ms: 300_000,
             shell_max_duration_ms: 300_000,
-            in_memory_threshold_bytes: 16 * 1024 * 1024,
             min_capture_ms: 300,
         }
     }
@@ -168,25 +164,6 @@ impl ServeSettings {
     }
 }
 
-/// `[main_thread_proxy]` — main-thread call deadlines (§ 5.5).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MainThreadProxySettings {
-    /// Emit a `tracing` warning if a main-thread call exceeds this. 500 ms.
-    pub warn_after_ms: u64,
-    /// Hard timeout returning `MainThreadTimeout`. 2 s.
-    pub hard_timeout_ms: u64,
-}
-
-impl Default for MainThreadProxySettings {
-    fn default() -> Self {
-        MainThreadProxySettings {
-            warn_after_ms: 500,
-            hard_timeout_ms: 2_000,
-        }
-    }
-}
-
 /// `[registry]` — project registry polling (FR-G4.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -203,25 +180,6 @@ impl Default for RegistrySettings {
     }
 }
 
-/// `[logging]` — file-log rotation & redaction (§ 5.8).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LoggingSettings {
-    /// Retained rolling log files. 7.
-    pub max_files: usize,
-    /// Log full prompt/transcript bodies instead of char counts. Off (§ 6).
-    pub full_sensitive_payloads: bool,
-}
-
-impl Default for LoggingSettings {
-    fn default() -> Self {
-        LoggingSettings {
-            max_files: 7,
-            full_sensitive_payloads: false,
-        }
-    }
-}
-
 /// The fully-parsed `settings.toml` with compiled-in defaults for every key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -232,9 +190,7 @@ pub struct Settings {
     pub correction: CorrectionSettings,
     pub prompt: PromptSettings,
     pub serve: ServeSettings,
-    pub main_thread_proxy: MainThreadProxySettings,
     pub registry: RegistrySettings,
-    pub logging: LoggingSettings,
 }
 
 // ===========================================================================
@@ -284,8 +240,6 @@ pub struct Preferences {
     pub default_project_id: Option<String>,
     /// User notification preference (subject to OS permission). Default true.
     pub notifications_enabled: bool,
-    /// Whether the plaintext-history disclosure has been acknowledged (§ 7).
-    pub plaintext_disclosure_acknowledged: bool,
 }
 
 // `Default` is implemented by hand (not derived) because `#[serde(default)]`
@@ -305,7 +259,6 @@ impl Preferences {
             retention: RetentionPreferences::default(),
             default_project_id: None,
             notifications_enabled: true,
-            plaintext_disclosure_acknowledged: false,
         }
     }
 }
@@ -425,13 +378,9 @@ mod tests {
         assert_eq!(s.prompt.file_capture_cap_bytes, 256 * 1024);
         assert_eq!(s.prompt.snapshot_total_cap_bytes, 4 * 1024 * 1024);
         // § 5.5
-        assert_eq!(s.main_thread_proxy.warn_after_ms, 500);
-        assert_eq!(s.main_thread_proxy.hard_timeout_ms, 2_000);
         // FR-G4.3
         assert_eq!(s.registry.poll_interval_ms, 5_000);
         // § 5.8
-        assert_eq!(s.logging.max_files, 7);
-        assert!(!s.logging.full_sensitive_payloads);
         // FR-G10
         assert!(s.serve.enabled);
         assert_eq!(s.serve.bind_address, "127.0.0.1");
@@ -445,7 +394,6 @@ mod tests {
         let p = Preferences::defaults();
         assert_eq!(p.retention.mode, RetentionMode::Forever);
         assert!(p.notifications_enabled);
-        assert!(!p.plaintext_disclosure_acknowledged);
         assert!(p.default_project_id.is_none());
     }
 
@@ -489,7 +437,6 @@ mod tests {
         // Keys absent from a partial file must keep the *spec* defaults
         // (`Preferences::defaults()`), not the derived zero-values.
         assert!(cfg.preferences.notifications_enabled);
-        assert!(!cfg.preferences.plaintext_disclosure_acknowledged);
     }
 
     #[test]

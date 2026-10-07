@@ -74,10 +74,10 @@ pub struct TranscriptionRequest {
     pub response_format: &'static str,
     pub filename: &'static str,
     pub mime: &'static str,
-    /// `prompt` multipart field — `None` (omitted) when no vocabulary existed,
-    /// matching TS `...(prompt ? { prompt } : {})`.
+    /// Exact transcription prompt. The pipeline always supplies the base prompt;
+    /// transport also accepts absent prompts for callers that need omission.
     pub prompt: Option<String>,
-    pub audio: Vec<u8>,
+    pub audio: bytes::Bytes,
 }
 
 // Hand-impl `Debug` (do NOT derive while holding `api_key`): the bearer key is
@@ -93,7 +93,10 @@ impl std::fmt::Debug for TranscriptionRequest {
             .field("response_format", &self.response_format)
             .field("filename", &self.filename)
             .field("mime", &self.mime)
-            .field("prompt_chars", &self.prompt.as_ref().map(|p| p.chars().count()))
+            .field(
+                "prompt_chars",
+                &self.prompt.as_ref().map(|p| p.chars().count()),
+            )
             .field("audio_bytes", &self.audio.len())
             .finish()
     }
@@ -156,6 +159,8 @@ impl Sleeper for TokioSleeper {
 pub struct OpenAiTranscription {
     base_url: String,
     api_key: String,
+    keychain: Option<Arc<dyn crate::bootstrap::KeychainReader>>,
+    env_fallback: Option<String>,
     policy: TranscriptionPolicy,
     executor: Arc<dyn HttpExecutor>,
     sleeper: Arc<dyn Sleeper>,
@@ -196,30 +201,57 @@ impl OpenAiTranscription {
         OpenAiTranscription {
             base_url,
             api_key,
+            keychain: None,
+            env_fallback: None,
             policy,
             executor,
             sleeper,
         }
     }
 
+    pub fn with_keychain(
+        mut self,
+        reader: Arc<dyn crate::bootstrap::KeychainReader>,
+        env_fallback: Option<String>,
+    ) -> Self {
+        self.keychain = Some(reader);
+        self.env_fallback = env_fallback;
+        self
+    }
+
     /// Build the transport-agnostic request for the given audio + context.
-    fn build_request(&self, audio: AudioBytes, ctx: &TranscriptionContext<'_>) -> TranscriptionRequest {
-        // Parity: omit the prompt field entirely when there is no vocabulary
-        // (empty string would still send `prompt=`); treat empty as absent.
+    fn build_request(
+        &self,
+        audio: AudioBytes,
+        ctx: &TranscriptionContext<'_>,
+    ) -> Result<TranscriptionRequest> {
+        // Preserve the caller's prompt, treating only an empty value as absent.
         let prompt = ctx
             .vocabulary_prompt
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        TranscriptionRequest {
+        let api_key = match &self.keychain {
+            Some(reader) => crate::bootstrap::resolve_api_key(
+                reader.as_ref(),
+                self.env_fallback.clone(),
+                self.env_fallback.is_some(),
+            )
+            .key
+            .ok_or_else(|| {
+                AppError::Transcription("OpenAI API key is missing; save one in Setup".into())
+            })?,
+            None => self.api_key.clone(),
+        };
+        Ok(TranscriptionRequest {
             url: self.base_url.clone(),
-            api_key: self.api_key.clone(),
+            api_key,
             model: MODEL,
             response_format: "text",
             filename: ctx.audio_format.filename,
             mime: ctx.audio_format.mime,
             prompt,
-            audio: audio.0,
-        }
+            audio: audio.0.into(),
+        })
     }
 
     /// Compute the backoff before a retry (FR-G5.11): if the failed response
@@ -260,7 +292,7 @@ impl TranscriptionBackend for OpenAiTranscription {
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        let req = self.build_request(audio, ctx);
+        let req = self.build_request(audio, ctx)?;
         let max_attempts = self.policy.retry_attempts.saturating_add(1);
 
         let mut last_err: Option<AppError> = None;
@@ -279,7 +311,11 @@ impl TranscriptionBackend for OpenAiTranscription {
                         resp.status,
                         truncate_for_log(&resp.body)
                     );
-                    tracing::warn!(status = resp.status, attempt, "transcription error response");
+                    tracing::warn!(
+                        status = resp.status,
+                        attempt,
+                        "transcription error response"
+                    );
                     let is_last = attempt + 1 >= max_attempts;
                     if resp.is_retryable() && !is_last {
                         let wait = self.backoff_for(&resp);
@@ -314,7 +350,8 @@ impl TranscriptionBackend for OpenAiTranscription {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| AppError::Transcription("no transcription attempt ran".into())))
+        Err(last_err
+            .unwrap_or_else(|| AppError::Transcription("no transcription attempt ran".into())))
     }
 }
 
@@ -375,7 +412,7 @@ impl HttpExecutor for ReqwestExecutor {
         if let Some(prompt) = &req.prompt {
             form = form.text("prompt", prompt.clone());
         }
-        let part = reqwest::multipart::Part::bytes(req.audio.clone())
+        let part = reqwest::multipart::Part::stream(req.audio.clone())
             .file_name(req.filename)
             .mime_str(req.mime)
             .map_err(|e| AppError::Transcription(format!("multipart mime: {e}")))?;
@@ -489,7 +526,11 @@ mod tests {
     fn backend(
         script: Vec<Result<HttpResponse>>,
         policy: TranscriptionPolicy,
-    ) -> (OpenAiTranscription, Arc<FakeExecutor>, Arc<RecordingSleeper>) {
+    ) -> (
+        OpenAiTranscription,
+        Arc<FakeExecutor>,
+        Arc<RecordingSleeper>,
+    ) {
         let exec = FakeExecutor::new(script);
         let sleeper = Arc::new(RecordingSleeper::default());
         let b = OpenAiTranscription::with_parts(
@@ -506,8 +547,35 @@ mod tests {
         TranscriptionContext {
             vocabulary_prompt: v,
             language_hint: None,
-            audio_format: crate::audio::AudioFormat::wav(),
+            audio_format: crate::audio::UploadFormat::wav(),
         }
+    }
+
+    #[tokio::test]
+    async fn saved_key_is_used_by_the_same_backend_instance() {
+        struct MutableKey(Mutex<Option<String>>);
+        impl crate::bootstrap::KeychainReader for MutableKey {
+            fn read(&self, _: &str, _: &str) -> Option<String> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+        let key = Arc::new(MutableKey(Mutex::new(None)));
+        let (backend, executor, _) =
+            backend(vec![ok_resp("ready")], TranscriptionPolicy::default());
+        let backend = backend.with_keychain(key.clone(), None);
+        *key.0.lock().unwrap() = Some("saved-during-this-launch".into());
+        backend
+            .transcribe(
+                AudioBytes(vec![]),
+                &ctx_with_vocab(None),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            executor.seen.lock().unwrap()[0].api_key,
+            "saved-during-this-launch"
+        );
     }
 
     #[tokio::test]
@@ -516,7 +584,9 @@ mod tests {
         let out = b
             .transcribe(
                 AudioBytes(vec![1, 2, 3]),
-                &ctx_with_vocab(Some("Accurately transcribe the spoken audio. Domain vocabulary: Shama.")),
+                &ctx_with_vocab(Some(
+                    "Accurately transcribe the spoken audio. Domain vocabulary: Shama.",
+                )),
                 CancellationToken::new(),
             )
             .await
@@ -541,11 +611,15 @@ mod tests {
         let (b, exec, _) = backend(vec![ok_resp("hi")], TranscriptionPolicy::default());
         let mut ctx = ctx_with_vocab(None);
         ctx.audio_format =
-            crate::audio::AudioFormat::from_upload(Some("recording.webm"), Some("audio/webm"));
+            crate::audio::UploadFormat::from_upload(Some("recording.webm"), Some("audio/webm"));
 
-        b.transcribe(AudioBytes(vec![0x1a, 0x45, 0xdf, 0xa3]), &ctx, CancellationToken::new())
-            .await
-            .unwrap();
+        b.transcribe(
+            AudioBytes(vec![0x1a, 0x45, 0xdf, 0xa3]),
+            &ctx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         let seen = &exec.seen.lock().unwrap()[0];
         assert_eq!(seen.filename, "audio.webm");
@@ -557,25 +631,39 @@ mod tests {
     async fn empty_or_absent_vocab_omits_prompt_field() {
         // None vocab → no prompt.
         let (b, exec, _) = backend(vec![ok_resp("x")], TranscriptionPolicy::default());
-        b.transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
-            .await
-            .unwrap();
+        b.transcribe(
+            AudioBytes(vec![]),
+            &ctx_with_vocab(None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(exec.seen.lock().unwrap()[0].prompt.is_none());
 
         // Empty-string vocab also omitted (parity: empty is "absent").
         let (b2, exec2, _) = backend(vec![ok_resp("x")], TranscriptionPolicy::default());
-        b2.transcribe(AudioBytes(vec![]), &ctx_with_vocab(Some("")), CancellationToken::new())
-            .await
-            .unwrap();
+        b2.transcribe(
+            AudioBytes(vec![]),
+            &ctx_with_vocab(Some("")),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(exec2.seen.lock().unwrap()[0].prompt.is_none());
     }
 
     #[tokio::test]
     async fn retries_once_on_500_then_succeeds() {
-        let (b, exec, sleeper) =
-            backend(vec![err_resp(500, None), ok_resp("recovered")], TranscriptionPolicy::default());
+        let (b, exec, sleeper) = backend(
+            vec![err_resp(500, None), ok_resp("recovered")],
+            TranscriptionPolicy::default(),
+        );
         let out = b
-            .transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
+            .transcribe(
+                AudioBytes(vec![]),
+                &ctx_with_vocab(None),
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(out, RawTranscript("recovered".into()));
@@ -589,10 +677,16 @@ mod tests {
     #[tokio::test]
     async fn does_not_retry_more_than_policy_allows() {
         // Two 503s with retry_attempts=1 → 2 calls total, then Err.
-        let (b, exec, _) =
-            backend(vec![err_resp(503, None), err_resp(503, None)], TranscriptionPolicy::default());
+        let (b, exec, _) = backend(
+            vec![err_resp(503, None), err_resp(503, None)],
+            TranscriptionPolicy::default(),
+        );
         let err = b
-            .transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
+            .transcribe(
+                AudioBytes(vec![]),
+                &ctx_with_vocab(None),
+                CancellationToken::new(),
+            )
             .await;
         assert!(matches!(err, Err(AppError::Transcription(_))));
         assert_eq!(exec.calls(), 2);
@@ -601,10 +695,16 @@ mod tests {
     #[tokio::test]
     async fn does_not_retry_on_400() {
         // A non-408/429 4xx is caller-side: no retry (FR-G5.11).
-        let (b, exec, sleeper) =
-            backend(vec![err_resp(400, None), ok_resp("never")], TranscriptionPolicy::default());
+        let (b, exec, sleeper) = backend(
+            vec![err_resp(400, None), ok_resp("never")],
+            TranscriptionPolicy::default(),
+        );
         let err = b
-            .transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
+            .transcribe(
+                AudioBytes(vec![]),
+                &ctx_with_vocab(None),
+                CancellationToken::new(),
+            )
             .await;
         assert!(matches!(err, Err(AppError::Transcription(_))));
         assert_eq!(exec.calls(), 1, "400 must not be retried");
@@ -614,10 +714,16 @@ mod tests {
     #[tokio::test]
     async fn retries_on_408_and_429() {
         for status in [408u16, 429] {
-            let (b, exec, _) =
-                backend(vec![err_resp(status, None), ok_resp("ok")], TranscriptionPolicy::default());
+            let (b, exec, _) = backend(
+                vec![err_resp(status, None), ok_resp("ok")],
+                TranscriptionPolicy::default(),
+            );
             let out = b
-                .transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
+                .transcribe(
+                    AudioBytes(vec![]),
+                    &ctx_with_vocab(None),
+                    CancellationToken::new(),
+                )
                 .await
                 .unwrap();
             assert_eq!(out, RawTranscript("ok".into()));
@@ -632,30 +738,49 @@ mod tests {
             ..Default::default()
         };
         // Retry-After of 3s is honored verbatim (< total timeout).
-        let (b, _exec, sleeper) =
-            backend(vec![err_resp(429, Some(Duration::from_secs(3))), ok_resp("ok")], policy);
-        b.transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
-            .await
-            .unwrap();
+        let (b, _exec, sleeper) = backend(
+            vec![err_resp(429, Some(Duration::from_secs(3))), ok_resp("ok")],
+            policy,
+        );
+        b.transcribe(
+            AudioBytes(vec![]),
+            &ctx_with_vocab(None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(sleeper.waits.lock().unwrap()[0], Duration::from_secs(3));
 
         // Retry-After larger than the total timeout is capped to it.
-        let (b2, _e2, sleeper2) =
-            backend(vec![err_resp(429, Some(Duration::from_secs(99))), ok_resp("ok")], policy);
-        b2.transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
-            .await
-            .unwrap();
+        let (b2, _e2, sleeper2) = backend(
+            vec![err_resp(429, Some(Duration::from_secs(99))), ok_resp("ok")],
+            policy,
+        );
+        b2.transcribe(
+            AudioBytes(vec![]),
+            &ctx_with_vocab(None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(sleeper2.waits.lock().unwrap()[0], Duration::from_secs(5));
     }
 
     #[tokio::test]
     async fn retries_on_transport_error_then_succeeds() {
         let (b, exec, _) = backend(
-            vec![Err(AppError::Transcription("timeout".into())), ok_resp("late")],
+            vec![
+                Err(AppError::Transcription("timeout".into())),
+                ok_resp("late"),
+            ],
             TranscriptionPolicy::default(),
         );
         let out = b
-            .transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
+            .transcribe(
+                AudioBytes(vec![]),
+                &ctx_with_vocab(None),
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(out, RawTranscript("late".into()));
@@ -671,12 +796,19 @@ mod tests {
         let mut waits = Vec::new();
         for _ in 0..16 {
             let (b, _, sleeper) = backend(
-                vec![Err(AppError::Transcription("timeout".into())), ok_resp("late")],
+                vec![
+                    Err(AppError::Transcription("timeout".into())),
+                    ok_resp("late"),
+                ],
                 TranscriptionPolicy::default(),
             );
-            b.transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), CancellationToken::new())
-                .await
-                .unwrap();
+            b.transcribe(
+                AudioBytes(vec![]),
+                &ctx_with_vocab(None),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
             waits.extend(sleeper.waits.lock().unwrap().iter().copied());
         }
         assert_eq!(waits.len(), 16);
@@ -762,10 +894,13 @@ mod tests {
             filename: "audio.wav",
             mime: "audio/wav",
             prompt: Some("Domain vocabulary: Shama, egui.".into()),
-            audio: vec![0xAA, 0xBB, 0xCC, 0xDD],
+            audio: vec![0xAA, 0xBB, 0xCC, 0xDD].into(),
         };
         let dbg = format!("{req:?}");
-        assert!(!dbg.contains("sk-super-secret-key"), "api_key must be redacted: {dbg}");
+        assert!(
+            !dbg.contains("sk-super-secret-key"),
+            "api_key must be redacted: {dbg}"
+        );
         assert!(dbg.contains("<redacted>"));
         // Audio shown by length, not contents.
         assert!(dbg.contains("audio_bytes: 4"));

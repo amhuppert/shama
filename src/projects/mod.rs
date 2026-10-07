@@ -1,9 +1,4 @@
-//! Project context: `voice.json` parsing, `registry.toml` reading, and the
-//! § 4.0.4 config-resolution algorithm.
-//!
-//! Module layout pinned by `ARCHITECTURE.md` ("projects/"). The mtime cache
-//! (`cache.rs`) is an L2 concern and lands later; L1 ships the pure parsing +
-//! resolution logic with colocated unit tests.
+//! Project registry parsing, catalog publication, and immutable recording snapshots.
 
 pub mod registry;
 pub mod resolve;
@@ -14,3 +9,6 @@ pub use resolve::{
     expand_path, resolve_snapshot, FileReader, LayerInput, OsFileReader, ResolveInputs,
 };
 pub use voice_json::VoiceJson;
+
+pub mod catalog;
+pub use catalog::ProjectCatalog;

@@ -52,48 +52,7 @@ impl SessionStatus {
     }
 }
 
-/// `sessions.mode` (spec § 7).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SessionMode {
-    Clipboard,
-    Shell,
-    Serve,
-}
-
-impl SessionMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SessionMode::Clipboard => "clipboard",
-            SessionMode::Shell => "shell",
-            SessionMode::Serve => "serve",
-        }
-    }
-
-    // Inherent `from_str` (not `std::str::FromStr`): it returns the crate's
-    // `Result<Self>` (`AppError::Sqlite`) so call sites can `?` on a column
-    // decode without a separate `Err` associated type or a trait import.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Result<Self> {
-        Ok(match s {
-            "clipboard" => SessionMode::Clipboard,
-            "shell" => SessionMode::Shell,
-            "serve" => SessionMode::Serve,
-            other => {
-                return Err(AppError::Sqlite(format!("invalid sessions.mode: {other:?}")))
-            }
-        })
-    }
-}
-
-impl From<crate::domain::ids::Mode> for SessionMode {
-    fn from(m: crate::domain::ids::Mode) -> Self {
-        match m {
-            crate::domain::ids::Mode::Clipboard => SessionMode::Clipboard,
-            crate::domain::ids::Mode::Shell => SessionMode::Shell,
-            crate::domain::ids::Mode::Serve => SessionMode::Serve,
-        }
-    }
-}
+pub use crate::domain::ids::Mode as SessionMode;
 
 /// `correction_attempts.status` (spec § 7).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -267,13 +226,20 @@ mod tests {
     #[test]
     fn attempt_status_distinct_from_session_status() {
         // attempts have cleanup_failed; sessions have cleanup_fallback.
-        assert_eq!(AttemptStatus::from_str("cleanup_failed").unwrap(), AttemptStatus::CleanupFailed);
+        assert_eq!(
+            AttemptStatus::from_str("cleanup_failed").unwrap(),
+            AttemptStatus::CleanupFailed
+        );
         assert!(AttemptStatus::from_str("cleanup_fallback").is_err());
     }
 
     #[test]
     fn mode_roundtrips() {
-        for m in [SessionMode::Clipboard, SessionMode::Shell, SessionMode::Serve] {
+        for m in [
+            SessionMode::Clipboard,
+            SessionMode::Shell,
+            SessionMode::Serve,
+        ] {
             assert_eq!(SessionMode::from_str(m.as_str()).unwrap(), m);
         }
         assert!(SessionMode::from_str("file").is_err());
@@ -297,10 +263,5 @@ mod tests {
         assert!(SessionStatus::CleanupFallback.is_correctable());
         assert!(!SessionStatus::TranscribeFailed.is_correctable());
         assert!(!SessionStatus::Cancelled.is_correctable());
-    }
-
-    #[test]
-    fn domain_mode_maps_to_session_mode() {
-        assert_eq!(SessionMode::from(crate::domain::ids::Mode::Serve), SessionMode::Serve);
     }
 }

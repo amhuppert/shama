@@ -101,8 +101,7 @@ fn load_vector(name: &str) -> Vector {
     let path = fixtures_dir().join(name);
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read fixture {}: {e}", path.display()));
-    serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("parse fixture {}: {e}", path.display()))
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse fixture {}: {e}", path.display()))
 }
 
 /// Golden fixtures with a bespoke schema / non-`PINNED_TS_COMMIT` provenance,
@@ -131,10 +130,18 @@ fn vector_files() -> Vec<PathBuf> {
 fn assert_vector_parity(name: &str) {
     let v = load_vector(name);
 
-    let context: Vec<ResolvedFileSnapshot> =
-        v.inputs.context_files.iter().map(FileEntry::to_snapshot).collect();
-    let vocabulary: Vec<ResolvedFileSnapshot> =
-        v.inputs.vocabulary_files.iter().map(FileEntry::to_snapshot).collect();
+    let context: Vec<ResolvedFileSnapshot> = v
+        .inputs
+        .context_files
+        .iter()
+        .map(FileEntry::to_snapshot)
+        .collect();
+    let vocabulary: Vec<ResolvedFileSnapshot> = v
+        .inputs
+        .vocabulary_files
+        .iter()
+        .map(FileEntry::to_snapshot)
+        .collect();
     let instructions: Vec<ResolvedFileSnapshot> = v
         .inputs
         .instructions_files
@@ -176,7 +183,11 @@ fn assert_vector_parity(name: &str) {
     );
     assert_eq!(argv[1], cleanup_prompt, "[{name}] argv prompt slot");
     let sp_idx = argv.iter().position(|a| a == "--system-prompt").unwrap();
-    assert_eq!(argv[sp_idx + 1], CLEANUP_SYSTEM_PROMPT, "[{name}] argv sys slot");
+    assert_eq!(
+        argv[sp_idx + 1],
+        CLEANUP_SYSTEM_PROMPT,
+        "[{name}] argv sys slot"
+    );
     match &v.inputs.claude_model {
         Some(m) => assert_eq!(&argv[argv.len() - 2..], &["--model".to_string(), m.clone()]),
         None => assert!(!argv.iter().any(|a| a == "--model")),
@@ -209,11 +220,15 @@ fn vector_large_over_256kib() {
 #[test]
 fn all_vectors_share_the_pinned_ts_commit() {
     let files = vector_files();
-    assert!(files.len() >= 3, "expected >= 3 prompt vectors, found {}", files.len());
+    assert!(
+        files.len() >= 3,
+        "expected >= 3 prompt vectors, found {}",
+        files.len()
+    );
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap();
-        let v: Vector = serde_json::from_str(&text)
-            .unwrap_or_else(|e| panic!("parse {}: {e}", f.display()));
+        let v: Vector =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", f.display()));
         assert_eq!(
             v.meta.ts_commit,
             PINNED_TS_COMMIT,
@@ -265,17 +280,29 @@ fn correction_golden_prompt_is_frozen() {
     };
 
     let path = fixtures_dir().join("correction_golden.json");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let v: CorrectionVector = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let v: CorrectionVector =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
 
-    let context: Vec<ResolvedFileSnapshot> =
-        v.inputs.context_files.iter().map(FileEntry::to_snapshot).collect();
-    let vocabulary: Vec<ResolvedFileSnapshot> =
-        v.inputs.vocabulary_files.iter().map(FileEntry::to_snapshot).collect();
-    let instructions: Vec<ResolvedFileSnapshot> =
-        v.inputs.instructions_files.iter().map(FileEntry::to_snapshot).collect();
+    let context: Vec<ResolvedFileSnapshot> = v
+        .inputs
+        .context_files
+        .iter()
+        .map(FileEntry::to_snapshot)
+        .collect();
+    let vocabulary: Vec<ResolvedFileSnapshot> = v
+        .inputs
+        .vocabulary_files
+        .iter()
+        .map(FileEntry::to_snapshot)
+        .collect();
+    let instructions: Vec<ResolvedFileSnapshot> = v
+        .inputs
+        .instructions_files
+        .iter()
+        .map(FileEntry::to_snapshot)
+        .collect();
 
     // The system prompt is a frozen constant.
     assert_eq!(
@@ -335,21 +362,34 @@ struct FileModeVector {
 #[test]
 fn file_mode_golden_prompt_is_frozen() {
     use shama::prompts::file_mode::{
-        build_file_mode_cleanup_prompt, FileModeCleanupPromptInputs, FILE_MODE_CLEANUP_SYSTEM_PROMPT,
+        build_file_mode_cleanup_prompt, FileModeCleanupPromptInputs,
+        FILE_MODE_CLEANUP_SYSTEM_PROMPT,
     };
 
     let path = fixtures_dir().join("file_mode_golden.json");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let v: FileModeVector = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let v: FileModeVector =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
 
-    let context: Vec<ResolvedFileSnapshot> =
-        v.inputs.context_files.iter().map(FileEntry::to_snapshot).collect();
-    let vocabulary: Vec<ResolvedFileSnapshot> =
-        v.inputs.vocabulary_files.iter().map(FileEntry::to_snapshot).collect();
-    let instructions: Vec<ResolvedFileSnapshot> =
-        v.inputs.instructions_files.iter().map(FileEntry::to_snapshot).collect();
+    let context: Vec<ResolvedFileSnapshot> = v
+        .inputs
+        .context_files
+        .iter()
+        .map(FileEntry::to_snapshot)
+        .collect();
+    let vocabulary: Vec<ResolvedFileSnapshot> = v
+        .inputs
+        .vocabulary_files
+        .iter()
+        .map(FileEntry::to_snapshot)
+        .collect();
+    let instructions: Vec<ResolvedFileSnapshot> = v
+        .inputs
+        .instructions_files
+        .iter()
+        .map(FileEntry::to_snapshot)
+        .collect();
 
     // The file-mode system prompt is a frozen verbatim constant.
     assert_eq!(

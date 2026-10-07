@@ -216,7 +216,10 @@ mod tests {
             p.history_sqlite_shm(),
             PathBuf::from("/data/history.sqlite-shm")
         );
-        assert_eq!(p.instance_socket(), PathBuf::from("/run/shama/instance.sock"));
+        assert_eq!(
+            p.instance_socket(),
+            PathBuf::from("/run/shama/instance.sock")
+        );
     }
 
     #[test]
@@ -235,14 +238,20 @@ mod tests {
         assert!(p.config_dir.is_dir());
         assert!(p.data_dir.is_dir());
         assert!(p.logs_dir.is_dir());
-        assert!(p.sounds_dir().is_dir(), "sounds drop folder should be created");
+        assert!(
+            p.sounds_dir().is_dir(),
+            "sounds drop folder should be created"
+        );
         // Idempotent: a second call on existing dirs succeeds.
         p.ensure_dirs().expect("second ensure_dirs is a no-op");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&p.data_dir).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "data dir should be owner-only (plaintext transcripts)");
+            assert_eq!(
+                mode, 0o700,
+                "data dir should be owner-only (plaintext transcripts)"
+            );
         }
     }
 
@@ -259,7 +268,10 @@ mod tests {
     #[test]
     fn macos_uses_library_and_tmpdir() {
         let p = AppPaths::resolve();
-        assert!(p.config_dir.to_string_lossy().contains("Application Support/Shama"));
+        assert!(p
+            .config_dir
+            .to_string_lossy()
+            .contains("Application Support/Shama"));
         assert!(p.logs_dir.to_string_lossy().contains("Library/Logs/Shama"));
         assert!(p
             .instance_socket()

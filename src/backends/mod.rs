@@ -9,9 +9,7 @@
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use crate::audio::AudioFormat;
-use crate::domain::prompt::PersistedPromptInputs;
-use crate::domain::snapshot::RecordingConfigSnapshot;
+use crate::audio::UploadFormat;
 use crate::error::Result;
 
 pub mod claude_cli;
@@ -33,44 +31,23 @@ pub struct TranscriptionContext<'a> {
     pub language_hint: Option<&'a str>,
     /// Canonical filename/MIME for the audio bytes. Native capture is WAV;
     /// `serve` uploads preserve the legacy client format.
-    pub audio_format: AudioFormat,
+    pub audio_format: UploadFormat,
 }
 
-/// Inputs to a cleanup backend (spec § 6).
-///
-/// `prior_clean` and `refinement_instructions` are `Some` only in the
-/// correction flow (FR-G7); for a normal recording both are `None`.
-///
-/// `prior_output` is `Some(non-empty)` only for a `serve` request carrying a
-/// `context` form field (FR-G10.3): caller-supplied prior document content that
-/// switches a *normal* cleanup to **file mode** (the TS `serve` parity
-/// behavior). It is mutually exclusive with the correction flow in practice
-/// (corrections never originate over HTTP); when both are set the correction
-/// flow wins. File mode is otherwise deferred (spec § 1.3).
-pub struct CleanupInput<'a> {
-    pub raw_transcript: &'a str,
-    pub config_snapshot: &'a RecordingConfigSnapshot,
-    pub prompt_inputs: Option<&'a PersistedPromptInputs>,
-    pub prior_clean: Option<&'a str>,
-    pub refinement_instructions: Option<&'a str>,
-    pub prior_output: Option<&'a str>,
-}
-
-/// Result of a cleanup attempt (spec § 6). The actor — not the backend —
-/// decides the durable row shape from this outcome and the active flow:
-///
-/// - normal cleanup failure → backend returns [`CleanupOutcome::Fallback`],
-///   actor writes `status = 'cleanup_fallback'`;
-/// - correction cleanup failure → backend returns [`CleanupOutcome::Failed`],
-///   actor writes `correction_attempts.status = 'cleanup_failed'`.
+/// Exact cleanup request assembled once by the pipeline and also persisted.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CleanupOutcome {
-    /// Cleanup succeeded.
-    Ok { text: String },
-    /// Cleanup failed for a *normal* recording; raw transcript is the fallback.
-    Fallback { text: String, error: String },
-    /// Cleanup failed for a *correction*; no usable revision produced.
-    Failed { error: String },
+pub struct PreparedCleanup {
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub model: Option<String>,
+    pub operation: CleanupOperation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupOperation {
+    Normal,
+    File,
+    Correction,
 }
 
 /// Speech-to-text backend (default v1: `OpenAiTranscription`).
@@ -87,11 +64,7 @@ pub trait TranscriptionBackend: Send + Sync {
 /// Transcript-cleanup backend (default v1: `ClaudeCliCleanup`).
 #[async_trait]
 pub trait CleanupBackend: Send + Sync {
-    async fn clean(
-        &self,
-        input: CleanupInput<'_>,
-        cancel: CancellationToken,
-    ) -> Result<CleanupOutcome>;
+    async fn clean(&self, input: &PreparedCleanup, cancel: CancellationToken) -> Result<String>;
 }
 
 // ---------------------------------------------------------------------------
@@ -161,15 +134,18 @@ mod fakes {
 
     /// Scriptable fake cleanup backend for actor tests.
     pub struct FakeCleanup {
-        pub outcome: CleanupOutcome,
+        pub outcome: std::result::Result<String, String>,
         pub last_refinement: Mutex<Option<String>>,
     }
 
     impl FakeCleanup {
         /// A fake whose `clean` always returns the given outcome.
-        pub fn returning(outcome: CleanupOutcome) -> Self {
+        pub fn returning(outcome: Result<String>) -> Self {
             FakeCleanup {
-                outcome,
+                outcome: outcome.map_err(|e| match e {
+                    AppError::Cleanup(message) => message,
+                    other => other.to_string(),
+                }),
                 last_refinement: Mutex::new(None),
             }
         }
@@ -179,73 +155,16 @@ mod fakes {
     impl CleanupBackend for FakeCleanup {
         async fn clean(
             &self,
-            input: CleanupInput<'_>,
+            input: &PreparedCleanup,
             cancel: CancellationToken,
-        ) -> Result<CleanupOutcome> {
-            *self.last_refinement.lock().unwrap() =
-                input.refinement_instructions.map(|s| s.to_string());
+        ) -> Result<String> {
+            *self.last_refinement.lock().unwrap() = (input.operation
+                == CleanupOperation::Correction)
+                .then(|| input.user_prompt.clone());
             if cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
             }
-            Ok(self.outcome.clone())
+            self.outcome.clone().map_err(AppError::Cleanup)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn fake_transcriber_returns_canned_text_and_captures_vocab() {
-        let t = FakeTranscriber::returning("hello world");
-        let ctx = TranscriptionContext {
-            vocabulary_prompt: Some("Domain vocabulary: Shama."),
-            language_hint: None,
-            audio_format: AudioFormat::wav(),
-        };
-        let out = t
-            .transcribe(AudioBytes(vec![]), &ctx, CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(out, RawTranscript("hello world".into()));
-        assert_eq!(
-            t.last_vocabulary_prompt.lock().unwrap().as_deref(),
-            Some("Domain vocabulary: Shama.")
-        );
-    }
-
-    #[tokio::test]
-    async fn fake_transcriber_honors_precancelled_token() {
-        let t = FakeTranscriber::returning("x");
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let ctx = TranscriptionContext {
-            vocabulary_prompt: None,
-            language_hint: None,
-            audio_format: AudioFormat::wav(),
-        };
-        let err = t.transcribe(AudioBytes(vec![]), &ctx, cancel).await;
-        assert!(matches!(err, Err(crate::error::AppError::Cancelled)));
-    }
-
-    #[tokio::test]
-    async fn fake_cleanup_returns_outcome_and_captures_refinement() {
-        let c = FakeCleanup::returning(CleanupOutcome::Ok { text: "clean".into() });
-        let snap = RecordingConfigSnapshot::default();
-        let input = CleanupInput {
-            raw_transcript: "raw",
-            config_snapshot: &snap,
-            prompt_inputs: None,
-            prior_clean: Some("old"),
-            refinement_instructions: Some("keep the ums"),
-            prior_output: None,
-        };
-        let out = c.clean(input, CancellationToken::new()).await.unwrap();
-        assert_eq!(out, CleanupOutcome::Ok { text: "clean".into() });
-        assert_eq!(
-            c.last_refinement.lock().unwrap().as_deref(),
-            Some("keep the ums")
-        );
     }
 }

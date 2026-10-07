@@ -1,189 +1,51 @@
-# Shama — Implementation Architecture (build contract)
+# Shama implementation architecture
 
-Internal contract for implementing `voice-to-text-gui-spec.md` as the **Shama** app.
-This file pins the module map, shared type/trait signatures, build-layer order, and DI
-wiring so independently-implemented modules compile together. **Spec is behavior truth;
-design handoff is visual truth.** See `MEMORY` notes for naming reconciliation.
+The behavior contract is [voice-to-text-gui-spec.md](voice-to-text-gui-spec.md); the visual reference is `shama-handoff/`. Shama is one resident process for one local user, with one active pipeline. History is disposable on schema changes. Credentials, project configuration, and TOML preferences survive history resets; stored hotkey bindings reset with history.
 
-## Naming (locked)
-- crate/binary `shama`; bundle id / LaunchAgent label `com.alexhuppert.shama`
-- App Support `~/Library/Application Support/Shama/`; Logs `~/Library/Logs/Shama/`
-- Keychain service `shama`, account `openai`; SQLite `…/Shama/history.sqlite`
+## Ownership
 
-## Module map (single binary crate; colocate tests in each file with `#[cfg(test)]`)
-```
-src/
-  main.rs            bootstrap: tokio runtime + eframe; wire DI; single-instance; setup gate
-  lib.rs             pub mod re-exports so integration tests can use the crate
-  error.rs           AppError (thiserror), Result alias
-  config/
-    mod.rs           AppConfig (settings.toml + preferences.toml parse, compiled defaults)
-    paths.rs         all filesystem paths (App Support, logs, registry, sqlite, sock, plist)
-  domain/
-    mod.rs           re-exports
-    ids.rs           HotkeyId, ProjectId, SessionId, JobId(Uuid)
-    state.rs         AppState (phase enum incl Correcting sub-states) + transition helpers
-    commands.rs      Command enum (input to actor)
-    events.rs        UiEvent enum + ErrorLevel
-    snapshot.rs      RecordingConfigSnapshot, ResolvedFileSnapshot, FileSource, AudioFormat
-    job.rs           RecordingJob, CorrectionJob
-    prompt.rs        PersistedPromptInputs
-  prompts/
-    mod.rs           transcription vocab prompt + cleanup system/user prompt assembly (PARITY)
-    correction.rs    NEW correction prompt shape (raw + prior_clean + instructions)
-  audio/
-    capture.rs       cpal configured-but-not-armed stream → SPSC ring (trait AudioCapture)
-    normalize.rs     channel mixdown + i16 saturating + resample to 16k (pure, tested)
-    encode.rs        hound WAV writer (in-mem → tempfile fallback)
-  backends/
-    mod.rs           TranscriptionBackend, CleanupBackend traits + types (CleanupOutcome…)
-    openai.rs        OpenAiTranscription (reqwest multipart, timeouts, 1 retry)
-    claude_cli.rs    ClaudeCliCleanup (tokio process, setsid, argv/large-prompt transport)
-  projects/
-    registry.rs      registry.toml read + validation
-    voice_json.rs    voice.json serde schema (parse-all-keys, ignore-with-warning)
-    cache.rs         mtime-invalidated cache (voice.json + registry)
-    resolve.rs       §4.0.4 config resolution → RecordingConfigSnapshot (PARITY semantics)
-  history/
-    schema.sql       embedded via include_str!
-    store.rs         HistoryStore (tokio-rusqlite): bootstrap, wipe-and-recreate, txn writes
-    queries.rs       typed query helpers (history list, latest-revision CTE, search)
-    models.rs        Session, Correction, CorrectionAttempt row structs + enums
-  actor/
-    mod.rs           StateActor: owns AppState, watch+broadcast senders, runs the pipeline
-    pipeline.rs      record→transcribe→clean; correction flow; cancellation; persistence
-    supervisor.rs    JoinHandle supervision; fatal vs degraded panic policy
-  platform/
-    mod.rs           ALL trait defs (Hotkey/Overlay/Clipboard/AutoInsert/LaunchAgent/
-                     Notification/FeedbackSound Backends) + value types + MainThreadProxy
-    macos/           macOS impls (cfg(target_os="macos"))
-      hotkey.rs overlay.rs clipboard.rs launch_agent.rs notification.rs sound.rs
-      single_instance.rs (UDS)
-    fallback.rs      cross-platform/no-op impls for non-macOS + tests
-  server/
-    mod.rs           axum router (in-process), /health /transcribe OPTIONS, CORS, 409 gate
-  ui/
-    theme.rs         design tokens → egui Visuals/Color32/fonts/spacing (VISUAL truth)
-    widgets.rs       shared primitives: btn, chip, field, dot, keycap, level meter, spinner
-    tray.rs          tray-icon + muda menu build/update (FR-G8)
-    indicator.rs     pill viewport (NSPanel-wrapped on macOS)
-    toast.rs         result toast (auto-dismiss ~2.6s)
-    history.rs       history viewport (virtualized)
-    correction.rs    correction viewport
-    setup.rs         setup + fix-deps + rebind viewport
-    repaint.rs       repaint pump: watch/broadcast → request_repaint on open viewports
-```
+`main.rs` composes services and owns egui/native UI objects. `Services` holds the platform handles, database, project catalog, configuration, and actor channels. There is no global service registry.
 
-## Build layers (bottom-up; each compiles+tests green before next)
-L0 contracts: error, config/paths, domain/*, platform/mod traits, history/schema.sql, ui/theme
-L1 pure logic (parallelizable, no cross-deps beyond L0):
-   prompts/*, audio/normalize+encode, projects/voice_json+registry+resolve, history/models
-L2 stores/backends: history/store+queries, backends/openai+claude_cli, audio/capture, platform/macos
-L3 actor: actor/* (depends L0–L2 via trait objects)
-L4 surfaces: server/*, ui/* widgets+viewports, platform single_instance
-L5 main.rs wiring + integration tests + manual checklist
+`actor/mod.rs` owns phase, readiness, active project, correction target, and pipeline admission. UI, tray, hotkeys, and HTTP send `Command` values. Hotkeys send record-toggle intent; only the actor interprets the current phase. Shared command dispatch remains active during backend awaits, so project and readiness changes are not lost. History opens only after `HistoryRequested`; history mutations are admitted only while idle.
 
-## Shared type/trait signatures (authoritative — implementers import these verbatim)
+The actor publishes latest state through `watch` and discrete outcomes through `broadcast`. Phase predicates are exhaustive and cancel availability is derived. Correction failure has its own event; generic errors do not imply a failed correction. Clipboard success is explicit in result events. `WakeSender` wakes egui whenever deferred/background UI work is queued.
 
-### error.rs
-```rust
-pub type Result<T> = std::result::Result<T, AppError>;
-#[derive(Debug, thiserror::Error)]
-pub enum AppError {
-  #[error("io: {0}")] Io(#[from] std::io::Error),
-  #[error("sqlite: {0}")] Sqlite(String),
-  #[error("transcription: {0}")] Transcription(String),
-  #[error("cleanup: {0}")] Cleanup(String),
-  #[error("config: {0}")] Config(String),
-  #[error("audio: {0}")] Audio(String),
-  #[error("platform: {0}")] Platform(String),
-  #[error("cancelled")] Cancelled,
-  #[error("main-thread proxy timeout")] MainThreadTimeout,
-  #[error("{0}")] Other(String),
-}
-```
+## Pipeline and resource lifetimes
 
-### domain/ids.rs
-```rust
-pub type ProjectId = String;           // matches registry.toml id
-pub type SessionId = i64;
-#[derive(Clone,Copy,PartialEq,Eq,Hash,Debug)] pub enum HotkeyId { RecordClipboard, RecordShell, CorrectLast, OpenHistory }
-#[derive(Clone,Copy,PartialEq,Eq,Hash,Debug)] pub struct JobId(pub uuid::Uuid);
-#[derive(Clone,Copy,PartialEq,Eq,Debug)] pub enum Mode { Clipboard, Shell, Serve } // sessions.mode
-#[derive(Clone,Copy,PartialEq,Eq,Debug)] pub enum HotkeySource { Hotkey, Tray, Serve }
-```
+A `RecordingJob` captures mode, project, configuration snapshot, and cancellation token. Snapshot files are read with a byte limit and one sentinel byte; an exhausted total budget prevents further reads. Project switches affect the next job.
 
-### domain/state.rs  (single source of truth for phase)
-```rust
-#[derive(Clone,PartialEq,Debug)]
-pub enum Phase {
-  Idle, Recording, Transcribing, Cleaning,
-  CorrectingAwaitingInstructions, CorrectingRecordingInstr,
-  CorrectingTranscribingInstr, CorrectingCleaning, Error,
-}
-#[derive(Clone,Debug)]
-pub struct AppState {
-  pub phase: Phase,
-  pub active_project_id: Option<ProjectId>,
-  pub active_project_name: Option<String>,
-  pub last_session_id: Option<SessionId>,
-  pub mode: Mode,                  // current pipeline mode
-  pub elapsed_ms: u64,
-  pub cancel_available: bool,
-  pub health: Health,             // Ok/Degraded/Conflict/Setup
-}
-#[derive(Clone,Copy,PartialEq,Debug)] pub enum Health { Ok, Degraded, Conflict, Setup }
-```
-Indicator phase label mapping per FR-G3.2; pill is hidden in CorrectingAwaitingInstructions.
+`ActiveCapture` owns the capture session, samples, monotonic start, and duration limit. Native callbacks write to the bounded ring and latch stream/overflow failures. The actor drains periodically, stops at the normal/shell/instruction cap, and rejects unreliable audio. Stopping normalizes once and encodes directly to an owned WAV buffer. Uploads remain bounded in memory and move directly to the actor; their undecoded duration is recorded as unknown (zero).
 
-### domain/commands.rs  &  events.rs
-```rust
-pub enum Command {
-  StartRecording(Mode), StopRecording, Cancel,
-  SetActiveProject(Option<ProjectId>),
-  OpenHistory, OpenSetup, CorrectLast,
-  SubmitCorrection { instructions: String },
-  StartDictateInstructions, StopDictateInstructions,
-  Quit, QuitConfirmed,
-  ServeTranscribe { /* audio + optional project path + oneshot reply */ },
-}
-pub enum UiEvent { SessionCommitted{session_id:i64}, CorrectionCommitted{session_id:i64,correction_id:i64},
-  ActiveProjectChanged, Error{level:ErrorLevel, message:String} }
-pub enum ErrorLevel { Info, Warn, Error }
-```
-`watch::Sender<AppState>` (latest) + `broadcast::Sender<UiEvent>` cap **256**.
+`actor/pipeline.rs` assembles prompts and applies outcome policy. A `PreparedCleanup` contains the exact system prompt, user prompt, model, and operation. Both execution and history use this value. Cleanup backends return text or an error; normal failures preserve raw text, while correction failures preserve the previous revision. The transcription base sentence is sent even when the separately persisted vocabulary prompt is absent.
 
-### backends/mod.rs  (DI seam — actor holds `Arc<dyn …>`)
-```rust
-#[async_trait] pub trait TranscriptionBackend: Send + Sync {
-  async fn transcribe(&self, audio: AudioBytes, ctx: &TranscriptionContext<'_>, cancel: CancellationToken) -> Result<RawTranscript>;
-}
-#[async_trait] pub trait CleanupBackend: Send + Sync {
-  async fn clean(&self, input: CleanupInput<'_>, cancel: CancellationToken) -> Result<CleanupOutcome>;
-}
-pub enum CleanupOutcome { Ok{text:String}, Fallback{text:String,error:String}, Failed{error:String} }
-pub struct TranscriptionContext<'a>{ pub vocabulary_prompt: Option<&'a str>, pub language_hint: Option<&'a str> }
-pub struct CleanupInput<'a>{ pub raw_transcript:&'a str, pub config_snapshot:&'a RecordingConfigSnapshot,
-  pub prompt_inputs: Option<&'a PersistedPromptInputs>, pub prior_clean: Option<&'a str>, pub refinement_instructions: Option<&'a str> }
-pub struct AudioBytes(pub Vec<u8>); pub struct RawTranscript(pub String);
-```
-Mock impls (`FakeTranscriber`, `FakeCleanup`) live behind `#[cfg(test)]` in backends/mod.rs for actor tests (spec §16.1).
+`backends/openai.rs` resolves the key through its injected credential reader for each request. Saving a key updates actor readiness and works in the same launch. Environment fallback remains subject to the existing development gate.
 
-### platform/mod.rs traits — copy signatures from spec §8 verbatim.
-All return `Result<…>` using `crate::error`. Provide `NoopX` fallbacks + a `MainThreadProxy`
-(`mpsc::UnboundedSender<MainThreadCommand>` + oneshot replies; warn 500ms, hard timeout 2s).
+`backends/claude_cli.rs` owns the child process group, stdin, stdout, and stderr under one deadline. Timeout/cancel drops pipe operations and escalates the whole group from SIGTERM to SIGKILL even if the leader has already exited. Reader/writer tasks are not detached. Linux uses stdin for the user prompt; macOS uses argv below its configured combined-size cap and stdin above it.
 
-## DI wiring (main.rs)
-Construct `Arc<dyn TranscriptionBackend>`, `Arc<dyn CleanupBackend>`, platform backends, and
-`HistoryStore` once; pass into `StateActor::new(...)`. Tests substitute fakes. NO global singletons.
-Backends/platform selected by `cfg(target_os)`; non-macOS uses fallback impls so the crate builds
-and the pure-logic tests run everywhere.
+Clipboard delivery and history persistence are independent. A failed write does not discard produced text or advance `last_session_id`. If both delivery and saving fail, the UI retains the text in a recovery window. HTTP returns produced text with `sessionId: null` and `historySaved: false` when saving fails. Typed `ServeError` values own HTTP error classification; normal cleanup cancellation remains a successful raw fallback.
 
-## Testing (spec §16)
-- actor unit tests: Command-in → (AppState, Vec<UiEvent>)-out with fakes (§16.1)
-- sqlite bootstrap + wipe-and-recreate integration (§16.2, tests/)
-- prompt-vector parity (§16.3, tests/fixtures/prompt-vectors/*.json, ≥1 over 256 KiB)
-- audio normalize unit tests incl. FFT sine check, saturating clamp, 5.1 mixdown, sub-300ms discard (§16.4)
-- serve HTTP acceptance with mocked backends (§16.4.1, 12 cases)
-- tests/manual/RELEASE_CHECKLIST.md (§16.5)
-```
+## Projects and history
+
+`projects/catalog.rs` reads the registry, synchronizes SQLite project rows transactionally, then publishes a catalog. Removed entries keep their names and paths for historical display; restored entries become selectable again. Invalid reloads retain the previous catalog. Resolution, tray, indicator, and History share this lookup.
+
+`history/store.rs` owns connection initialization, schema reset, metadata keys, and durable selection defaults. The default project is used only before an explicit selection; selecting no project is durable.
+
+`history/queries.rs` owns writes, the latest-revision SQL rule, retention, and a paged History projection. One search query covers raw text, original clean text, correction instructions, and revisions. Filters distinguish all projects, no project, and a specific project. Collapsed rows omit large snapshot/prompt blobs. History loads 100 rows per page with an explicit Load more control; a request generation prevents stale searches replacing current results.
+
+Retention runs at startup and daily when idle, retaining the current correction target. Explicit deletion clears a deleted target, and the actor refreshes its cached target after mutations. Store errors remain errors rather than masquerading as empty results.
+
+## Platform and UI
+
+`platform/clipboard.rs` uses arboard on supported desktop platforms. `platform/single_instance.rs` is shared Unix code. macOS provides the NSEvent hotkey monitor, LaunchAgent, notifications, and sound. `arm()` reports permission/unavailability to Setup and actor health. Worker notification/sound requests enqueue best-effort main-thread commands; concrete delivery does not enqueue again.
+
+Ubuntu uses the real clipboard and Unix socket. Global hotkeys and launch-at-login explicitly report unavailable; the root window provides recording controls. No-op backends are test doubles or best-effort feedback only.
+
+The UI owns viewports. `OverlayPlacement` shares pill/toast placement and specialization. Other windows retain their different lifetime and focus policies. Current hotkey bindings supply displayed keycaps. Timestamps use local time; storage disclosures use the actual resolved database path.
+
+The actor task has a small fatal-panic watcher. Expected failures recover through typed results. Unused supervisor policies, overlay/auto-insert traits, proxy deadlines, temporary audio transports, and speculative logging settings are removed.
+
+## Validation
+
+Behavior tests live with their modules; integration tests cover real local subprocesses, SQLite, HTTP, and egui rendering. No automated test needs a real microphone, Claude account, or OpenAI request. Actor tests use `FakeCapture` to feed the production ring/drain/encoder path.
+
+`CommandCenter.json` registers bounded test, clippy, and format wrappers. Scope a TDD iteration to a single source file, for example `scripts/validate/test.sh src/actor/mod.rs`. Use `cctl validate run` once these commands are registered in the canonical project configuration. macOS privacy prompts, real audio devices, and Ubuntu desktop integration remain on-device release checks.

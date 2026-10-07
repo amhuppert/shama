@@ -70,21 +70,15 @@ impl MenuAction {
         }
     }
 
-    /// Map a clicked menu action to the [`Command`] the actor consumes
-    /// (spec § 5.6 / FR-G8: the tray never calls a backend directly). `Quit`
-    /// goes through the §5.3/FR-G9 confirm flow via [`Command::Quit`] (not
-    /// `QuitConfirmed`). Pure → unit-tested for every variant.
-    pub fn to_command(&self) -> Command {
-        match self {
+    /// Actor intents for menu actions. Setup and quit confirmation belong to the shell.
+    pub fn to_command(&self) -> Option<Command> {
+        Some(match self {
             MenuAction::SetProjectNone => Command::SetActiveProject(None),
             MenuAction::SetProject(p) => Command::SetActiveProject(Some(p.clone())),
             MenuAction::CorrectLast => Command::CorrectLast,
             MenuAction::OpenHistory => Command::OpenHistory,
-            MenuAction::OpenSetup => Command::OpenSetup,
-            // Quit funnels through the confirm flow (FR-G9.3/4), not a direct
-            // QuitConfirmed — the actor decides whether a prompt is needed.
-            MenuAction::Quit => Command::Quit,
-        }
+            MenuAction::OpenSetup | MenuAction::Quit => return None,
+        })
     }
 }
 
@@ -102,6 +96,10 @@ pub struct TrayProject {
 /// (`PartialEq` only — [`Health`] does not implement `Eq`.)
 #[derive(Clone, PartialEq, Debug)]
 pub struct TrayModel {
+    pub bindings: Vec<(
+        crate::domain::HotkeyId,
+        Option<crate::platform::Accelerator>,
+    )>,
     pub health: Health,
     pub active_project_id: Option<ProjectId>,
     pub projects: Vec<TrayProject>,
@@ -117,8 +115,16 @@ impl TrayModel {
     /// the actor only bumps `last_session_id` for correctable sessions
     /// (`SessionStatus::is_correctable`), so it is the right enable signal.
     /// `busy` is derived from [`Phase::is_busy`]. Pure → unit-tested.
-    pub fn from_state(state: &AppState, projects: &[(ProjectId, String, bool)]) -> Self {
+    pub fn from_state(
+        state: &AppState,
+        projects: &[(ProjectId, String, bool)],
+        bindings: &[(
+            crate::domain::HotkeyId,
+            Option<crate::platform::Accelerator>,
+        )],
+    ) -> Self {
         TrayModel {
+            bindings: bindings.to_vec(),
             health: state.health,
             active_project_id: state.active_project_id.clone(),
             projects: projects
@@ -140,7 +146,7 @@ pub fn health_label(health: Health) -> &'static str {
     match health {
         Health::Ok => "Ready",
         Health::Degraded => "Cleanup unavailable",
-        Health::Conflict => "Hotkey conflict",
+        Health::Conflict => "Hotkeys need attention",
         Health::Setup => "Setup needed",
     }
 }
@@ -152,9 +158,13 @@ pub fn health_label(health: Health) -> &'static str {
 #[derive(Clone, PartialEq, Debug)]
 pub enum MenuRow {
     /// Header with the wordmark + health dot/label.
-    Header { health: Health },
+    Header {
+        health: Health,
+    },
     /// Degraded/conflict banner (only emitted in those health states).
-    Banner { health: Health },
+    Banner {
+        health: Health,
+    },
     /// A non-clickable section label (e.g. "ACTIVE PROJECT").
     Label(String),
     Separator,
@@ -171,7 +181,7 @@ pub enum MenuRow {
     Item {
         action: MenuAction,
         label: String,
-        keys: Option<&'static str>,
+        keys: Option<String>,
         enabled: bool,
         /// Renders as a red danger item (Quit).
         danger: bool,
@@ -189,11 +199,15 @@ pub struct MenuSpec {
 /// radios · sep · Correct/History/Setup · sep · Quit.
 pub fn build_menu(model: &TrayModel) -> MenuSpec {
     let mut rows = Vec::new();
-    rows.push(MenuRow::Header { health: model.health });
+    rows.push(MenuRow::Header {
+        health: model.health,
+    });
 
     // Health banner only for degraded/conflict (handoff §09).
     if matches!(model.health, Health::Degraded | Health::Conflict) {
-        rows.push(MenuRow::Banner { health: model.health });
+        rows.push(MenuRow::Banner {
+            health: model.health,
+        });
     }
 
     rows.push(MenuRow::Separator);
@@ -218,14 +232,20 @@ pub fn build_menu(model: &TrayModel) -> MenuSpec {
     rows.push(MenuRow::Item {
         action: MenuAction::CorrectLast,
         label: "Correct last result".into(),
-        keys: Some("⌃⌥R"),
+        keys: super::viewmodel::binding_label(
+            &model.bindings,
+            crate::domain::HotkeyId::CorrectLast,
+        ),
         enabled: !model.busy && model.can_correct,
         danger: false,
     });
     rows.push(MenuRow::Item {
         action: MenuAction::OpenHistory,
         label: "Open history".into(),
-        keys: Some("⌃⌥V"),
+        keys: super::viewmodel::binding_label(
+            &model.bindings,
+            crate::domain::HotkeyId::OpenHistory,
+        ),
         enabled: !model.busy,
         danger: false,
     });
@@ -241,7 +261,7 @@ pub fn build_menu(model: &TrayModel) -> MenuSpec {
     rows.push(MenuRow::Item {
         action: MenuAction::Quit,
         label: "Quit Shama".into(),
-        keys: Some("⌘Q"),
+        keys: None,
         enabled: true,
         danger: true,
     });
@@ -381,7 +401,13 @@ pub fn render_menubar_icon(size: u32, state: IconState) -> Vec<u8> {
             for dx in -(ring as i32)..=(ring as i32) {
                 let d2 = (dx * dx + dy * dy) as f32;
                 if d2 <= rr * rr {
-                    put(&mut px, cx + dx, cy + dy, (badge.r(), badge.g(), badge.b()), 255);
+                    put(
+                        &mut px,
+                        cx + dx,
+                        cy + dy,
+                        (badge.r(), badge.g(), badge.b()),
+                        255,
+                    );
                 } else if d2 <= ring * ring {
                     // void-colored ring (#06090f).
                     put(&mut px, cx + dx, cy + dy, (0x06, 0x09, 0x0f), 255);
@@ -448,7 +474,10 @@ mod macos_impl {
                     hint,
                 } => {
                     let marker = if *checked { "● " } else { "○ " };
-                    let suffix = hint.as_deref().map(|h| format!("   ({h})")).unwrap_or_default();
+                    let suffix = hint
+                        .as_deref()
+                        .map(|h| format!("   ({h})"))
+                        .unwrap_or_default();
                     let item = MenuItem::with_id(
                         action.id(),
                         format!("{marker}{label}{suffix}"),
@@ -465,16 +494,12 @@ mod macos_impl {
                     danger: _,
                 } => {
                     let suffix = if *enabled {
-                        keys.map(|k| format!("   {k}")).unwrap_or_default()
+                        keys.as_ref().map(|k| format!("   {k}")).unwrap_or_default()
                     } else {
                         "   —".to_string()
                     };
-                    let item = MenuItem::with_id(
-                        action.id(),
-                        format!("{label}{suffix}"),
-                        *enabled,
-                        None,
-                    );
+                    let item =
+                        MenuItem::with_id(action.id(), format!("{label}{suffix}"), *enabled, None);
                     let _ = menu.append(&item);
                 }
             }
@@ -489,12 +514,28 @@ mod tests {
 
     fn model(health: Health, busy: bool, can_correct: bool) -> TrayModel {
         TrayModel {
+            bindings: crate::domain::HotkeyId::ALL
+                .into_iter()
+                .map(|id| (id, Some(crate::platform::Accelerator::default_for(id))))
+                .collect(),
             health,
             active_project_id: Some("voice-to-text".into()),
             projects: vec![
-                TrayProject { id: "ai-resources".into(), name: "AI Resources".into(), removed: false },
-                TrayProject { id: "voice-to-text".into(), name: "voice-to-text".into(), removed: false },
-                TrayProject { id: "ground-control".into(), name: "Ground Control".into(), removed: true },
+                TrayProject {
+                    id: "ai-resources".into(),
+                    name: "AI Resources".into(),
+                    removed: false,
+                },
+                TrayProject {
+                    id: "voice-to-text".into(),
+                    name: "voice-to-text".into(),
+                    removed: false,
+                },
+                TrayProject {
+                    id: "ground-control".into(),
+                    name: "Ground Control".into(),
+                    removed: true,
+                },
             ],
             can_correct,
             busy,
@@ -511,7 +552,11 @@ mod tests {
             MenuAction::OpenSetup,
             MenuAction::Quit,
         ] {
-            assert_eq!(MenuAction::from_id(&a.id()), Some(a.clone()), "roundtrip {a:?}");
+            assert_eq!(
+                MenuAction::from_id(&a.id()),
+                Some(a.clone()),
+                "roundtrip {a:?}"
+            );
         }
         assert_eq!(MenuAction::from_id("bogus"), None);
     }
@@ -521,7 +566,10 @@ mod tests {
         let spec = build_menu(&model(Health::Ok, false, true));
         // Header first, no banner when Ok.
         assert!(matches!(spec.rows[0], MenuRow::Header { .. }));
-        assert!(!spec.rows.iter().any(|r| matches!(r, MenuRow::Banner { .. })));
+        assert!(!spec
+            .rows
+            .iter()
+            .any(|r| matches!(r, MenuRow::Banner { .. })));
         // Removed project ("Ground Control") is filtered from the radio list.
         let radios: Vec<_> = spec
             .rows
@@ -533,14 +581,20 @@ mod tests {
             .collect();
         assert_eq!(radios, vec!["None", "AI Resources", "voice-to-text"]);
         // Active project radio is checked.
-        let active_checked = spec.rows.iter().any(|r| matches!(
-            r, MenuRow::Radio { label, checked: true, .. } if label == "voice-to-text"
-        ));
+        let active_checked = spec.rows.iter().any(|r| {
+            matches!(
+                r, MenuRow::Radio { label, checked: true, .. } if label == "voice-to-text"
+            )
+        });
         assert!(active_checked);
         // Quit is the last row and danger.
         assert!(matches!(
             spec.rows.last().unwrap(),
-            MenuRow::Item { action: MenuAction::Quit, danger: true, .. }
+            MenuRow::Item {
+                action: MenuAction::Quit,
+                danger: true,
+                ..
+            }
         ));
     }
 
@@ -548,7 +602,12 @@ mod tests {
     fn degraded_and_conflict_emit_banner() {
         for h in [Health::Degraded, Health::Conflict] {
             let spec = build_menu(&model(h, false, true));
-            assert!(spec.rows.iter().any(|r| matches!(r, MenuRow::Banner { .. })), "banner for {h:?}");
+            assert!(
+                spec.rows
+                    .iter()
+                    .any(|r| matches!(r, MenuRow::Banner { .. })),
+                "banner for {h:?}"
+            );
         }
     }
 
@@ -557,7 +616,11 @@ mod tests {
         // No correctable session.
         let spec = build_menu(&model(Health::Ok, false, false));
         let correct = spec.rows.iter().find_map(|r| match r {
-            MenuRow::Item { action: MenuAction::CorrectLast, enabled, .. } => Some(*enabled),
+            MenuRow::Item {
+                action: MenuAction::CorrectLast,
+                enabled,
+                ..
+            } => Some(*enabled),
             _ => None,
         });
         assert_eq!(correct, Some(false));
@@ -565,22 +628,40 @@ mod tests {
         let spec = build_menu(&model(Health::Ok, true, true));
         for want in [MenuAction::CorrectLast, MenuAction::OpenHistory] {
             let enabled = spec.rows.iter().find_map(|r| match r {
-                MenuRow::Item { action, enabled, .. } if *action == want => Some(*enabled),
+                MenuRow::Item {
+                    action, enabled, ..
+                } if *action == want => Some(*enabled),
                 _ => None,
             });
-            assert_eq!(enabled, Some(false), "{want:?} should be disabled when busy");
+            assert_eq!(
+                enabled,
+                Some(false),
+                "{want:?} should be disabled when busy"
+            );
         }
     }
 
     #[test]
     fn icon_state_resolution_and_badges() {
         // Busy always shows active (cyan), regardless of health.
-        assert_eq!(IconState::resolve(Health::Conflict, true), IconState::Active);
+        assert_eq!(
+            IconState::resolve(Health::Conflict, true),
+            IconState::Active
+        );
         assert_eq!(IconState::resolve(Health::Ok, false), IconState::Idle);
-        assert_eq!(IconState::resolve(Health::Degraded, false), IconState::Degraded);
-        assert_eq!(IconState::resolve(Health::Conflict, false), IconState::Conflict);
+        assert_eq!(
+            IconState::resolve(Health::Degraded, false),
+            IconState::Degraded
+        );
+        assert_eq!(
+            IconState::resolve(Health::Conflict, false),
+            IconState::Conflict
+        );
         // Setup health reuses the amber (degraded) badge.
-        assert_eq!(IconState::resolve(Health::Setup, false), IconState::Degraded);
+        assert_eq!(
+            IconState::resolve(Health::Setup, false),
+            IconState::Degraded
+        );
         // Badge colors.
         assert_eq!(IconState::Idle.badge(), None);
         assert_eq!(IconState::Active.badge(), None);
@@ -598,16 +679,22 @@ mod tests {
 
         // Degraded must contain amber pixels (the badge).
         let amber = render_menubar_icon(18, IconState::Degraded);
-        let has_amber = amber
-            .chunks_exact(4)
-            .any(|p| p[3] == 255 && p[0] == accent::AMBER.r() && p[1] == accent::AMBER.g() && p[2] == accent::AMBER.b());
+        let has_amber = amber.chunks_exact(4).any(|p| {
+            p[3] == 255
+                && p[0] == accent::AMBER.r()
+                && p[1] == accent::AMBER.g()
+                && p[2] == accent::AMBER.b()
+        });
         assert!(has_amber, "degraded icon must paint an amber badge");
 
         // Conflict must contain red pixels.
         let red = render_menubar_icon(18, IconState::Conflict);
-        let has_red = red
-            .chunks_exact(4)
-            .any(|p| p[3] == 255 && p[0] == accent::RED.r() && p[1] == accent::RED.g() && p[2] == accent::RED.b());
+        let has_red = red.chunks_exact(4).any(|p| {
+            p[3] == 255
+                && p[0] == accent::RED.r()
+                && p[1] == accent::RED.g()
+                && p[2] == accent::RED.b()
+        });
         assert!(has_red, "conflict icon must paint a red badge");
     }
 
@@ -615,44 +702,34 @@ mod tests {
     fn health_labels_match_handoff() {
         assert_eq!(health_label(Health::Ok), "Ready");
         assert_eq!(health_label(Health::Degraded), "Cleanup unavailable");
-        assert_eq!(health_label(Health::Conflict), "Hotkey conflict");
+        assert_eq!(health_label(Health::Conflict), "Hotkeys need attention");
         assert_eq!(health_label(Health::Setup), "Setup needed");
     }
 
     // ---- menu-id ↔ Command mapping (FR-G8 / L5 wiring) ----
 
     #[test]
-    fn menu_action_maps_to_command() {
+    fn menu_action_maps_only_actor_intents() {
         assert!(matches!(
-            MenuAction::SetProjectNone.to_command(),
-            Command::SetActiveProject(None)
+            MenuAction::OpenHistory.to_command(),
+            Some(Command::OpenHistory)
         ));
-        assert!(matches!(
-            MenuAction::SetProject("p1".into()).to_command(),
-            Command::SetActiveProject(Some(id)) if id == "p1"
-        ));
-        assert!(matches!(MenuAction::CorrectLast.to_command(), Command::CorrectLast));
-        assert!(matches!(MenuAction::OpenHistory.to_command(), Command::OpenHistory));
-        assert!(matches!(MenuAction::OpenSetup.to_command(), Command::OpenSetup));
-        // Quit funnels through the confirm flow, NOT QuitConfirmed.
-        assert!(matches!(MenuAction::Quit.to_command(), Command::Quit));
-    }
-
-    #[test]
-    fn menu_id_string_maps_through_to_command() {
-        // The full round-trip the eframe tick performs: raw muda id → action →
-        // command. Covers a namespaced project id and a fixed action.
-        let cmd = MenuAction::from_id("project:ai-resources").unwrap().to_command();
-        assert!(matches!(cmd, Command::SetActiveProject(Some(id)) if id == "ai-resources"));
-        let cmd = MenuAction::from_id("action:quit").unwrap().to_command();
-        assert!(matches!(cmd, Command::Quit));
+        assert!(
+            matches!(MenuAction::SetProject("p".into()).to_command(), Some(Command::SetActiveProject(Some(id))) if id == "p")
+        );
+        assert!(MenuAction::OpenSetup.to_command().is_none());
+        assert!(MenuAction::Quit.to_command().is_none());
     }
 
     #[test]
     fn tray_model_from_state_projects_busy_and_can_correct() {
         use crate::domain::state::{AppState, Phase};
         let projects = vec![
-            ("ai-resources".to_string(), "AI Resources".to_string(), false),
+            (
+                "ai-resources".to_string(),
+                "AI Resources".to_string(),
+                false,
+            ),
             ("gone".to_string(), "Gone".to_string(), true),
         ];
         // Idle + a correctable last session → not busy, can_correct.
@@ -663,7 +740,7 @@ mod tests {
             health: Health::Ok,
             ..Default::default()
         };
-        let m = TrayModel::from_state(&state, &projects);
+        let m = TrayModel::from_state(&state, &projects, &[]);
         assert!(!m.busy);
         assert!(m.can_correct);
         assert_eq!(m.active_project_id.as_deref(), Some("ai-resources"));
@@ -677,7 +754,7 @@ mod tests {
             health: Health::Degraded,
             ..Default::default()
         };
-        let m = TrayModel::from_state(&busy, &projects);
+        let m = TrayModel::from_state(&busy, &projects, &[]);
         assert!(m.busy);
         assert!(!m.can_correct);
         assert_eq!(m.health, Health::Degraded);

@@ -403,7 +403,10 @@ mod tests {
             assert!(matches!(outcome, SingleInstanceOutcome::Owner(_)));
             assert!(sock.exists());
         } // guard dropped here
-        // Give the OS a beat; drop unlinks synchronously though.
-        assert!(!sock.exists(), "socket file should be unlinked on guard drop");
+          // Give the OS a beat; drop unlinks synchronously though.
+        assert!(
+            !sock.exists(),
+            "socket file should be unlinked on guard drop"
+        );
     }
 }

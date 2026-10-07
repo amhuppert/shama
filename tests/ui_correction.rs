@@ -40,15 +40,29 @@ fn sample_target() -> CorrectionTarget {
 
 /// Idle "awaiting instructions" flags (nothing in flight).
 fn idle_flags() -> CorrectionFlags {
-    CorrectionFlags { applying: false, dictating: false, transcribing: false }
+    CorrectionFlags {
+        applying: false,
+        dictating: false,
+        transcribing: false,
+    }
 }
 
 #[test]
 fn correction_default_snapshot() {
     let target = sample_target();
     let mut state = CorrectionState::default();
+    state.dictate_hotkey = Some("⌃⌥Space".into());
     let mut harness = themed_harness(egui::vec2(460.0, 520.0), SNAPSHOT_PPP, |ui| {
-        show_correction(ui, &target, &mut state, idle_flags(), false, false, 0.0, true);
+        show_correction(
+            ui,
+            &target,
+            &mut state,
+            idle_flags(),
+            false,
+            false,
+            0.0,
+            true,
+        );
     });
     harness.snapshot("correction_default");
 }
@@ -57,9 +71,19 @@ fn correction_default_snapshot() {
 fn correction_filled_snapshot() {
     let target = sample_target();
     let mut state = CorrectionState::default();
+    state.dictate_hotkey = Some("⌃⌥Space".into());
     state.text = "make it one sentence; keep the name".into();
     let mut harness = themed_harness(egui::vec2(460.0, 520.0), SNAPSHOT_PPP, |ui| {
-        show_correction(ui, &target, &mut state, idle_flags(), false, false, 0.0, true);
+        show_correction(
+            ui,
+            &target,
+            &mut state,
+            idle_flags(),
+            false,
+            false,
+            0.0,
+            true,
+        );
     });
     harness.snapshot("correction_filled");
 }
@@ -68,10 +92,20 @@ fn correction_filled_snapshot() {
 fn correction_failed_snapshot() {
     let target = sample_target();
     let mut state = CorrectionState::default();
+    state.dictate_hotkey = Some("⌃⌥Space".into());
     state.text = "this is a name, not a verb".into();
     let mut harness = themed_harness(egui::vec2(460.0, 560.0), SNAPSHOT_PPP, |ui| {
         // failed = true → red fail strip + "Retry" primary label.
-        show_correction(ui, &target, &mut state, idle_flags(), true, false, 0.0, true);
+        show_correction(
+            ui,
+            &target,
+            &mut state,
+            idle_flags(),
+            true,
+            false,
+            0.0,
+            true,
+        );
     });
     harness.snapshot("correction_failed");
 }
@@ -89,11 +123,21 @@ fn correction_dictate_emits_start_dictate() {
     // footer-overflow finding), so it cannot receive a pointer click at all.
     let target = sample_target();
     let mut state = CorrectionState::default();
+    state.dictate_hotkey = Some("⌃⌥Space".into());
     state.text = "make it formal".into();
     let action: std::cell::RefCell<Option<CorrectionAction>> = std::cell::RefCell::new(None);
 
     let mut harness = themed_harness(egui::vec2(460.0, 520.0), INTERACTION_PPP, |ui| {
-        if let Some(a) = show_correction(ui, &target, &mut state, idle_flags(), false, false, 0.0, true) {
+        if let Some(a) = show_correction(
+            ui,
+            &target,
+            &mut state,
+            idle_flags(),
+            false,
+            false,
+            0.0,
+            true,
+        ) {
             *action.borrow_mut() = Some(a);
         }
     });
@@ -112,11 +156,21 @@ fn correction_apply_emits_submit() {
     // used to push it off the right edge).
     let target = sample_target();
     let mut state = CorrectionState::default();
+    state.dictate_hotkey = Some("⌃⌥Space".into());
     state.text = "make it formal".into();
     let action: std::cell::RefCell<Option<CorrectionAction>> = std::cell::RefCell::new(None);
 
     let mut harness = themed_harness(egui::vec2(460.0, 520.0), INTERACTION_PPP, |ui| {
-        if let Some(a) = show_correction(ui, &target, &mut state, idle_flags(), false, false, 0.0, true) {
+        if let Some(a) = show_correction(
+            ui,
+            &target,
+            &mut state,
+            idle_flags(),
+            false,
+            false,
+            0.0,
+            true,
+        ) {
             *action.borrow_mut() = Some(a);
         }
     });
@@ -126,6 +180,8 @@ fn correction_apply_emits_submit() {
 
     assert_eq!(
         *action.borrow(),
-        Some(CorrectionAction::Submit { instructions: "make it formal".into() }),
+        Some(CorrectionAction::Submit {
+            instructions: "make it formal".into()
+        }),
     );
 }

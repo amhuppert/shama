@@ -4,19 +4,16 @@
 //! AppKit / launchd / CoreAudio. Main-thread-pinned surfaces (overlay/NSPanel,
 //! notifications, feedback sound, tray) route through [`MainThreadProxy`]
 //! (§ 5.5) rather than touching non-`Send` AppKit handles off the main thread;
-//! thread-safe surfaces (hotkey via `global-hotkey`, clipboard via `arboard`,
+//! thread-safe surfaces (hotkey via NSEvent, clipboard via `arboard`,
 //! the launchd plist writer, the single-instance UDS) run inline.
 //!
 //! These modules are gated behind `cfg(target_os = "macos")` from
 //! [`crate::platform`]; the [`crate::platform::fallback`] module covers every
 //! other target so the crate still builds and the pure-logic tests run.
 
-pub mod clipboard;
 pub mod hotkey;
 pub mod launch_agent;
 pub mod notification;
-pub mod overlay;
-pub mod single_instance;
 pub mod sound;
 
 use std::sync::Arc;
@@ -26,15 +23,11 @@ use crate::config::AppPaths;
 use crate::platform::fallback::PlatformBackends;
 use crate::platform::MainThreadProxy;
 
-pub use clipboard::MacosClipboardBackend;
+use crate::platform::clipboard::SystemClipboard;
 pub use hotkey::MacosHotkeyBackend;
 pub use launch_agent::MacosLaunchAgentBackend;
 pub use notification::MacosNotificationBackend;
-pub use overlay::MacosOverlayBackend;
-pub use single_instance::{FocusRequest, SingleInstance, SingleInstanceOutcome};
 pub use sound::{MacosFeedbackSound, MacosSoundPlayer};
-
-use crate::platform::NoopAutoInsertBackend;
 
 /// Build the macOS backend set, wiring main-thread-pinned backends to `proxy`
 /// (§ 5.5) and inline backends directly.
@@ -55,16 +48,14 @@ pub fn build_backends(
     let hotkey: Box<dyn crate::platform::HotkeyBackend> = match MacosHotkeyBackend::new() {
         Ok(h) => Box::new(h),
         Err(e) => {
-            tracing::error!(error = %e, "global-hotkey manager init failed; hotkeys disabled");
+            tracing::error!(error = %e, "hotkey manager init failed; hotkeys disabled");
             Box::new(crate::platform::NoopHotkeyBackend::new())
         }
     };
 
     PlatformBackends {
         hotkey,
-        overlay: Arc::new(MacosOverlayBackend::new(proxy.clone())),
-        clipboard: Arc::new(MacosClipboardBackend::new()),
-        auto_insert: Arc::new(NoopAutoInsertBackend),
+        clipboard: Arc::new(SystemClipboard::new()),
         launch_agent: Arc::new(MacosLaunchAgentBackend::for_paths(paths)),
         notification: Arc::new(MacosNotificationBackend::new(proxy.clone())),
         feedback_sound: Arc::new(MacosFeedbackSound::new(proxy)),

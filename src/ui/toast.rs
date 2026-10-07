@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind, Ui, Vec2};
 
+use super::icons::{self, Glyph};
 use super::theme::{accent, bg, radius};
 use super::widgets::{self, font};
-use super::icons::{self, Glyph};
 
 /// Auto-dismiss duration (handoff §08: "Auto-dismisses ~2.6s").
 pub const AUTO_DISMISS: Duration = Duration::from_millis(2600);
@@ -225,10 +225,16 @@ mod tests {
         assert!(toast.is_visible(t0 + Duration::from_millis(2599)));
         // Remaining shrinks toward zero.
         assert_eq!(toast.remaining(t0), AUTO_DISMISS);
-        assert_eq!(toast.remaining(t0 + Duration::from_millis(600)), Duration::from_millis(2000));
+        assert_eq!(
+            toast.remaining(t0 + Duration::from_millis(600)),
+            Duration::from_millis(2000)
+        );
         // At/after the deadline it is hidden and remaining is zero (saturating).
         assert!(!toast.is_visible(t0 + AUTO_DISMISS));
         assert!(!toast.is_visible(t0 + Duration::from_secs(10)));
-        assert_eq!(toast.remaining(t0 + Duration::from_secs(10)), Duration::ZERO);
+        assert_eq!(
+            toast.remaining(t0 + Duration::from_secs(10)),
+            Duration::ZERO
+        );
     }
 }

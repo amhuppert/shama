@@ -1,0 +1,15 @@
+{
+  "validation": {
+    "commands": {
+      "test": {
+        "command": { "full": "scripts/validate/test.sh", "changed": "scripts/validate/test.sh" },
+        "cost": 2,
+        "pathArgs": "paths",
+        "timeoutMs": 900000
+      },
+      "check": { "command": { "full": "scripts/validate/check.sh" }, "cost": 2, "timeoutMs": 900000 },
+      "format": { "command": { "full": "scripts/validate/format.sh" }, "cost": 1 }
+    },
+    "preMerge": ["format", "check", "test"]
+  }
+}

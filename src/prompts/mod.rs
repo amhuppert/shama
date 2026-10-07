@@ -167,7 +167,10 @@ pub fn build_transcription_prompt(vocabulary_files: &[ResolvedFileSnapshot]) -> 
     if terms.is_empty() {
         return TRANSCRIPTION_BASE.to_string();
     }
-    format!("{TRANSCRIPTION_BASE} Domain vocabulary: {}.", terms.join(", "))
+    format!(
+        "{TRANSCRIPTION_BASE} Domain vocabulary: {}.",
+        terms.join(", ")
+    )
 }
 
 /// Outcome of applying the FR-G5.12 transcription-prompt cap.
@@ -273,8 +276,10 @@ pub struct CleanupPromptInputs<'a> {
 pub fn build_cleanup_prompt(inputs: &CleanupPromptInputs<'_>) -> String {
     let context_section = build_file_sections(inputs.context_files, SectionType::Context);
     let vocabulary_section = build_file_sections(inputs.vocabulary_files, SectionType::Vocabulary);
-    let instructions_section =
-        build_file_sections(inputs.instructions_files, SectionType::AdditionalInstructions);
+    let instructions_section = build_file_sections(
+        inputs.instructions_files,
+        SectionType::AdditionalInstructions,
+    );
 
     format!(
         "{context_section}{vocabulary_section}Transcribed Text:\n<transcription>\n{}\n</transcription>\n\n{instructions_section}",

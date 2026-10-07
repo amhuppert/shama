@@ -23,13 +23,11 @@ pub enum Phase {
     CorrectingTranscribingInstr,
     /// Re-running cleanup against the original raw transcript.
     CorrectingCleaning,
-    /// A terminal-ish error display state; recoverable back to `Idle`.
-    Error,
 }
 
 impl Phase {
     /// Indicator phase label per FR-G3.2. Returns `None` for phases where the
-    /// indicator pill is not shown (`Idle`, `Error`, and
+    /// indicator pill is not shown (`Idle` and
     /// `CorrectingAwaitingInstructions`).
     pub fn indicator_label(&self) -> Option<&'static str> {
         match self {
@@ -39,7 +37,7 @@ impl Phase {
             Phase::CorrectingRecordingInstr
             | Phase::CorrectingTranscribingInstr
             | Phase::CorrectingCleaning => Some("Refining"),
-            Phase::Idle | Phase::Error | Phase::CorrectingAwaitingInstructions => None,
+            Phase::Idle | Phase::CorrectingAwaitingInstructions => None,
         }
     }
 
@@ -47,24 +45,28 @@ impl Phase {
     /// is true the actor rejects hotkey-driven state changes (FR-G2.4) and the
     /// HTTP server returns `409 Conflict` (FR-G10.2).
     pub fn is_busy(&self) -> bool {
-        !matches!(
-            self,
-            Phase::Idle | Phase::Error | Phase::CorrectingAwaitingInstructions
-        )
+        match self {
+            Self::Idle | Self::CorrectingAwaitingInstructions => false,
+            Self::Recording
+            | Self::Transcribing
+            | Self::Cleaning
+            | Self::CorrectingRecordingInstr
+            | Self::CorrectingTranscribingInstr
+            | Self::CorrectingCleaning => true,
+        }
+    }
+    pub fn cancel_available(&self) -> bool {
+        self.is_busy()
     }
 
-    /// Whether a user-visible Cancel control is offered in this phase
-    /// (FR-G3.6 / FR-G9.1).
-    pub fn cancel_available(&self) -> bool {
-        matches!(
-            self,
-            Phase::Recording
-                | Phase::Transcribing
-                | Phase::Cleaning
-                | Phase::CorrectingRecordingInstr
-                | Phase::CorrectingTranscribingInstr
-                | Phase::CorrectingCleaning
-        )
+    pub fn is_correction(&self) -> bool {
+        match self {
+            Self::CorrectingAwaitingInstructions
+            | Self::CorrectingRecordingInstr
+            | Self::CorrectingTranscribingInstr
+            | Self::CorrectingCleaning => true,
+            Self::Idle | Self::Recording | Self::Transcribing | Self::Cleaning => false,
+        }
     }
 }
 
@@ -82,12 +84,10 @@ pub enum Health {
 pub struct AppState {
     pub phase: Phase,
     pub active_project_id: Option<ProjectId>,
-    pub active_project_name: Option<String>,
     pub last_session_id: Option<SessionId>,
     /// Current pipeline mode.
     pub mode: Mode,
     pub elapsed_ms: u64,
-    pub cancel_available: bool,
     pub health: Health,
 }
 
@@ -96,25 +96,25 @@ impl Default for AppState {
         AppState {
             phase: Phase::Idle,
             active_project_id: None,
-            active_project_name: None,
             last_session_id: None,
             mode: Mode::Clipboard,
             elapsed_ms: 0,
-            cancel_available: false,
             health: Health::Ok,
         }
     }
 }
 
 impl AppState {
-    /// Transition into a new phase, keeping `cancel_available` consistent with
-    /// the phase per FR-G3.6. Returns `self` for chaining in tests.
-    pub fn with_phase(mut self, phase: Phase) -> Self {
-        self.cancel_available = phase.cancel_available();
+    /// Reset transient display state when a pipeline returns to idle.
+    pub fn set_phase(&mut self, phase: Phase) {
         if phase == Phase::Idle {
+            self.mode = Mode::Clipboard;
             self.elapsed_ms = 0;
         }
         self.phase = phase;
+    }
+    pub fn with_phase(mut self, phase: Phase) -> Self {
+        self.set_phase(phase);
         self
     }
 }
@@ -136,7 +136,10 @@ mod tests {
             Phase::CorrectingTranscribingInstr.indicator_label(),
             Some("Refining")
         );
-        assert_eq!(Phase::CorrectingCleaning.indicator_label(), Some("Refining"));
+        assert_eq!(
+            Phase::CorrectingCleaning.indicator_label(),
+            Some("Refining")
+        );
     }
 
     #[test]
@@ -147,13 +150,12 @@ mod tests {
             None
         );
         assert_eq!(Phase::Idle.indicator_label(), None);
-        assert_eq!(Phase::Error.indicator_label(), None);
     }
 
     #[test]
-    fn busy_excludes_idle_error_and_awaiting() {
+    fn busy_excludes_idle_and_awaiting() {
         assert!(!Phase::Idle.is_busy());
-        assert!(!Phase::Error.is_busy());
+
         assert!(!Phase::CorrectingAwaitingInstructions.is_busy());
         assert!(Phase::Recording.is_busy());
         assert!(Phase::CorrectingCleaning.is_busy());
@@ -162,12 +164,12 @@ mod tests {
     #[test]
     fn cancel_available_tracks_phase() {
         let s = AppState::default().with_phase(Phase::Recording);
-        assert!(s.cancel_available);
+        assert!(s.phase.cancel_available());
         let s = s.with_phase(Phase::Idle);
-        assert!(!s.cancel_available);
+        assert!(!s.phase.cancel_available());
         assert_eq!(s.elapsed_ms, 0);
         // AwaitingInstructions is interactive: no Cancel control.
         let s = AppState::default().with_phase(Phase::CorrectingAwaitingInstructions);
-        assert!(!s.cancel_available);
+        assert!(!s.phase.cancel_available());
     }
 }

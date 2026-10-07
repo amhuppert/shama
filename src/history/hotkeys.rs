@@ -200,7 +200,10 @@ mod tests {
     fn no_stored_value_yields_defaults_without_reset() {
         let parsed = parse_envelope(None);
         assert!(!parsed.reset);
-        assert_eq!(parsed.get(HotkeyId::RecordClipboard), Some(&Accelerator::default_for(HotkeyId::RecordClipboard)));
+        assert_eq!(
+            parsed.get(HotkeyId::RecordClipboard),
+            Some(&Accelerator::default_for(HotkeyId::RecordClipboard))
+        );
         // Empty string is treated the same as absent.
         assert!(!parse_envelope(Some("   ")).reset);
     }
@@ -235,13 +238,22 @@ mod tests {
             }
         }"#;
         let parsed = parse_envelope(Some(json));
-        assert!(!parsed.reset, "a single bad binding does NOT trigger a full reset");
+        assert!(
+            !parsed.reset,
+            "a single bad binding does NOT trigger a full reset"
+        );
         // The bad one is unbound and recorded as a parse failure.
         assert_eq!(parsed.get(HotkeyId::RecordClipboard), None);
         assert!(parsed.parse_failures.contains(&HotkeyId::RecordClipboard));
         // The valid ones are intact.
-        assert_eq!(parsed.get(HotkeyId::RecordShell), Some(&Accelerator::new(Modifiers::CTRL_ALT, "KeyS")));
-        assert_eq!(parsed.get(HotkeyId::OpenHistory), Some(&Accelerator::new(Modifiers::CTRL_ALT, "KeyV")));
+        assert_eq!(
+            parsed.get(HotkeyId::RecordShell),
+            Some(&Accelerator::new(Modifiers::CTRL_ALT, "KeyS"))
+        );
+        assert_eq!(
+            parsed.get(HotkeyId::OpenHistory),
+            Some(&Accelerator::new(Modifiers::CTRL_ALT, "KeyV"))
+        );
         // The explicit null is cleared (unbound) but NOT a parse failure.
         assert_eq!(parsed.get(HotkeyId::CorrectLast), None);
         assert!(!parsed.parse_failures.contains(&HotkeyId::CorrectLast));
@@ -266,7 +278,10 @@ mod tests {
     #[test]
     fn serialize_writes_null_for_cleared_bindings() {
         let bindings = vec![
-            binding(HotkeyId::RecordClipboard, Some(Accelerator::default_for(HotkeyId::RecordClipboard))),
+            binding(
+                HotkeyId::RecordClipboard,
+                Some(Accelerator::default_for(HotkeyId::RecordClipboard)),
+            ),
             binding(HotkeyId::RecordShell, None), // cleared
         ];
         let json = serialize_envelope(&bindings);

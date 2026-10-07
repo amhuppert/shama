@@ -21,7 +21,7 @@
 //! `.mp3` playback uses AppKit's `NSSound`, which is **not** `Send`/`Sync` and is
 //! main-thread-affine. So — unlike the previous `AudioServices`-only impl, which
 //! was thread-safe and ran inline — this backend now marshals a [`PlaySound`]
-//! command to the eframe/main thread via [`MainThreadProxy::dispatch_detached`],
+//! command to the eframe/main thread via [`MainThreadProxy::send`],
 //! exactly like [`MacosNotificationBackend`](super::MacosNotificationBackend).
 //! The retained `NSSound` pool lives in [`MacosSoundPlayer`], owned by the eframe
 //! app on the main thread; the [`PlaySound`](MainThreadCommand::PlaySound)
@@ -89,10 +89,9 @@ impl FeedbackSoundBackend for MacosFeedbackSound {
         if !beep_enabled {
             return;
         }
-        let ok = self.proxy.dispatch_detached(move |reply| MainThreadCommand::PlaySound {
+        let ok = self.proxy.send(MainThreadCommand::PlaySound {
             event,
             beep_enabled,
-            reply,
         });
         if !ok {
             tracing::debug!(?event, "feedback sound dropped: main-thread proxy closed");
@@ -123,10 +122,16 @@ impl MacosSoundPlayer {
         let stop = sound_path(sounds_dir, FeedbackSoundEvent::RecordingStopped)
             .and_then(|p| Self::load(&p));
         if start.is_none() {
-            tracing::debug!(file = RECORDING_START_FILE, "no custom start cue; using system alert");
+            tracing::debug!(
+                file = RECORDING_START_FILE,
+                "no custom start cue; using system alert"
+            );
         }
         if stop.is_none() {
-            tracing::debug!(file = RECORDING_STOP_FILE, "no custom stop cue; using system alert");
+            tracing::debug!(
+                file = RECORDING_STOP_FILE,
+                "no custom stop cue; using system alert"
+            );
         }
         MacosSoundPlayer { start, stop }
     }
@@ -223,7 +228,11 @@ mod tests {
         let be = MacosFeedbackSound::new(proxy);
         be.play(FeedbackSoundEvent::RecordingStarted, true);
         match rx.try_recv() {
-            Ok(MainThreadCommand::PlaySound { event, beep_enabled, .. }) => {
+            Ok(MainThreadCommand::PlaySound {
+                event,
+                beep_enabled,
+                ..
+            }) => {
                 assert_eq!(event, FeedbackSoundEvent::RecordingStarted);
                 assert!(beep_enabled);
             }
@@ -238,7 +247,10 @@ mod tests {
         let (proxy, mut rx) = MainThreadProxy::with_defaults();
         let be = MacosFeedbackSound::new(proxy);
         be.play(FeedbackSoundEvent::RecordingStarted, false);
-        assert!(rx.try_recv().is_err(), "disabled beep must not enqueue a command");
+        assert!(
+            rx.try_recv().is_err(),
+            "disabled beep must not enqueue a command"
+        );
     }
 
     #[test]

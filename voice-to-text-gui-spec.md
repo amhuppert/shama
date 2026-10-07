@@ -1,6 +1,6 @@
 # Voice-to-Text GUI — Design Specification
 
-**Status:** Approved architecture; UI design phase pending; implementation not yet started.
+**Status:** Current implementation contract, revised after the October 2026 design review.
 **Audience:** Implementing engineer or agent picking up this project cold.
 **Companion document:** `voice-to-text/PRODUCT_REQUIREMENTS.md` (existing TS CLI requirements — referenced throughout).
 
@@ -10,7 +10,7 @@
 
 ### 1.1 What we are building
 
-A standalone, Rust-implemented, native macOS background app (with optional X11 Linux support) that **fully replaces** the current TypeScript voice-to-text CLI. The Rust app is the long-term home for all voice-to-text functionality; the TS CLI is retired once GUI v1 ships. The app is always running, mostly invisible, surfaces visible UI only in response to global hotkeys, and hosts the existing `serve` HTTP API alongside global-hotkey-driven recording in a single resident process.
+A resident Rust application for macOS and Ubuntu that transcribes speech, cleans text with Claude CLI, and keeps searchable history and correction revisions. macOS uses global hotkeys and a tray menu; Ubuntu uses a desktop control window. Both share one recording pipeline and the local `serve` HTTP API.
 
 ### 1.2 Why we are building it
 
@@ -28,14 +28,7 @@ The Rust GUI removes all three limitations and adds always-on, low-footprint bac
 - Not a migration off the Claude CLI cleanup path. v1 uses the exact current Claude CLI invocation contract. (Locked in by user answer #2.)
 - Not a Wayland Linux release. Wayland is documented out of scope for v1.
 
-**CLI replacement scope (explicit).** The Rust app "fully replaces" the TS CLI in the sense of *distribution and retirement* — once V1 ships, the TS CLI is the retired install path. The Rust V1 feature surface is: clipboard-mode hotkey recording, shell-command-mode hotkey recording (FR-G11), HTTP `serve` API (FR-G10), correction (FR-G7), project switching (FR-G4), and history (FR-G6). **File-output mode and auto-insert remain deferred** post-V1; they exist in the TS CLI but are not required for retirement because clipboard-mode covers the dominant TS use case and the deferred features can be added later behind their existing `voice.json` keys without architectural change.
-
-**TS retirement gate (Phase 6 blocker).** Phase 6 must not retire the TS CLI install path until at least one of the following is true for each deferred mode:
-
-- The mode is implemented in the Rust GUI and reaches functional parity with the TS CLI behavior, OR
-- An explicit, documented in-product warning is shipped (in the Setup panel and in the release notes) telling users of that mode that they should remain on the legacy TS install path or migrate to clipboard mode.
-
-The release-readiness review for Phase 6 must enumerate every TS-only `voice.json` key still in use on Alex's machine (and any other known installers) and confirm the corresponding migration story before the TS install instructions are removed from documentation. "Silently break a working TS workflow" is not an acceptable Phase 6 exit.
+File-output mode and auto-insert are outside this application's scope. Existing `voice.json` keys for those modes are accepted with warnings. The HTTP `context` field still selects file-style prompt assembly; it does not write a document to disk.
 
 ---
 
@@ -62,15 +55,15 @@ The release-readiness review for Phase 6 must enumerate every TS-only `voice.jso
 | GUI | `eframe` / `egui` (≥ 0.24, multi-viewport) | Pure-Rust, ephemeral viewports, decorationless windows |
 | Audio capture | `cpal` | CoreAudio on macOS; ALSA/PulseAudio on Linux |
 | Audio encoding | `hound` | WAV (16 kHz, mono, 16-bit PCM — matches existing FR2.2) |
-| Global hotkeys | `global-hotkey` | macOS + X11 |
-| Tray / menu bar | `tray-icon` | Cross-platform tray with menu items |
-| macOS native bindings | `objc2` (+ `core-foundation`) | NSPanel for indicator, launchd plist writes |
+| Global hotkeys | AppKit NSEvent monitor | macOS only; explicit unavailable status on Ubuntu |
+| Tray / menu bar | `tray-icon` | macOS menu bar; Ubuntu uses the desktop window |
+| macOS native bindings | `objc2` (+ `core-foundation`) | NSWindow overlay placement, launchd plist writes |
 | HTTP client | `reqwest` (rustls feature) | No OpenSSL; smaller binary |
-| Storage | SQLite via `tokio-rusqlite` | Single file; FTS5 added later if needed |
+| Storage | SQLite via `tokio-rusqlite` | Single file; paged LIKE search |
 | App-level config | `serde` + `toml` + SQLite `app_meta` | TOML `registry.toml` for project list; TOML `preferences.toml` for user-facing preferences (retention, default project); TOML `settings.toml` for operational tunables (timeouts, server bind, prompt caps, verbose logging); SQLite `app_meta` for pure runtime/machine-detected state (see § 4.0.3) |
 | Per-project config | **Existing `voice.json` format** | Preserved verbatim; no migration |
 | Clipboard | `arboard` | Cross-platform |
-| Logging | `tracing` + `tracing-subscriber` + `tracing-appender` | Structured, async-aware; rotating file logs for diagnostics |
+| Logging | `tracing` + `tracing-subscriber` | Redacted diagnostics to stderr; launchd captures stdout/stderr |
 | Subprocess | `tokio::process::Command` | For exact current Claude CLI invocation (see § 6) |
 | Packaging (macOS) | `cargo-bundle` → `.app`; codesign + notarize | Required for mic + Input Monitoring permissions |
 
@@ -86,7 +79,7 @@ The release-readiness review for Phase 6 must enumerate every TS-only `voice.jso
 | Swift shell around Rust core | **Not v1.** Doubles toolchain & debugging surface. Reserved only as last-resort fallback if Rust-native macOS integration hits an intractable edge case during prototyping. If `eframe` specifically becomes inadequate, the fallback is Slint or GPUI — not a second language. |
 | Direct Anthropic API for cleanup | **Not v1.** Shelling to `claude -p` is locked in for v1 (user answer #2) to preserve exact existing behavior. The `CleanupBackend` trait allows migration later. |
 | Local Whisper (`whisper-rs`) | Not v1. Hosted OpenAI `gpt-4o-transcribe` matches existing FR3.1. `TranscriptionBackend` trait allows migration later. |
-| Auto-insert at cursor | **Not v1** (user answer #5). The `AutoInsertBackend` trait exists structurally so it can be added later behind Accessibility permission. |
+| Auto-insert at cursor | **Not v1** (user answer #5). No auto-insert code or platform contract is included. |
 
 ---
 
@@ -113,7 +106,7 @@ The existing TypeScript CLI remains the behavior reference only where this docum
 
 ### 4.0.1 `voice.json` compatibility table
 
-All current TS config keys are valid input to the Rust parser. Unknown future keys are preserved in the cached raw config for diagnostics and ignored with a warning.
+All current TS config keys are valid input to the Rust parser. Unknown keys are retained by the parser for diagnostics and ignored with a warning.
 
 | Key | GUI v1 behavior |
 |---|---|
@@ -141,49 +134,35 @@ The app depends on two external resources that must be present and discoverable 
 
 1. **OpenAI API key.** Read from the macOS Keychain under service `voice-to-text-gui`, account `openai`. On first launch the Setup panel prompts for the key and writes it to the Keychain. The key is never persisted to disk in plaintext. The env var `OPENAI_API_KEY` is honored as a fallback only in development launches: debug builds, or release builds started with `VOICE_TO_TEXT_DEV_ENV_FALLBACK=1`. Production launches read the Keychain and ignore `OPENAI_API_KEY` unless that explicit development gate is present. A production first launch may show the standard Keychain access prompt before recording is possible.
 2. **`claude` CLI binary.** Resolved by:
-   1. Reading `app_meta.claude_path` if set (absolute path stored from Setup/Settings).
+   1. Reading `app_meta.claude_path` if set (previous auto-detected absolute path).
    2. Otherwise probing `$PATH` from the LaunchAgent environment.
    3. Otherwise probing common install locations (`/opt/homebrew/bin/claude`, `/usr/local/bin/claude`, `~/.local/bin/claude`, `~/.claude/local/claude`).
-   The first successful probe is recorded to `app_meta.claude_path` to short-circuit subsequent launches. Setup/Settings can override or clear this value.
+   The first successful probe is recorded to `app_meta.claude_path` to short-circuit subsequent launches. Installing `claude` in PATH or one of the probed locations and relaunching rechecks availability.
 
 **Dependency severity.**
 
 - Missing or invalid OpenAI API key is a hard setup blocker. Recording and correction instruction dictation are disabled until the key is configured because transcription cannot run.
-- Missing or invalid `claude` is **not** a hard blocker for normal recording. The tray enters a degraded "cleanup unavailable" state; normal recording remains available and produces raw transcription output with `status = 'cleanup_fallback'`. Correction cleanup is disabled while `claude` is unavailable because corrections depend on re-running cleanup.
+- Missing or invalid `claude` is **not** a hard blocker for normal recording. The tray enters a degraded "cleanup unavailable" state; normal recording remains available and produces raw transcription output with `status = 'cleanup_fallback'`. Correction attempts report cleanup unavailability without changing the prior text.
 
-**Fix-dependencies panel.** If a hard blocker or degraded dependency exists at launch, the tray icon enters a setup/degraded state and clicking it surfaces a "Fix dependencies" panel listing each item with an actionable resolution (set API key, locate `claude` binary, clear cached path, re-run self-test, etc.).
+**Setup panel.** Reports credentials, cleanup availability, hotkey access, and launch-at-login status. Saving a key activates transcription in the same launch. Hotkey permission changes may require a relaunch, which the status row says explicitly.
 
 ### 4.0.3 First-launch Setup flow
 
-Phase 2 ships a minimal **Setup** surface distinct from the broader Phase 6 Settings window. Setup is required because several v1 features depend on permissions and credentials before the app can function.
-
-First-launch sequence:
-
-1. Acquire the single-instance lock (FR-G1.5). If another instance owns it, bring that instance forward if possible or exit without starting a second resident app.
-2. Show Setup if any required item is missing.
-3. Request/check microphone permission; denial disables recording and shows the System Settings path.
-4. Request/check Input Monitoring/global-hotkey permission; denial leaves hotkeys unavailable and opens the Rebind/permissions panel.
-5. Request/check notification permission; denial keeps notifications disabled but does not block recording.
-6. Prompt for the OpenAI API key and write it to Keychain.
-7. Probe or locate the `claude` binary; if unavailable, enter degraded raw-transcript mode as described above.
-8. Install/check LaunchAgent status.
-9. Offer first project registration or allow `(no project)` operation using global config only.
-
-The broader Phase 6 Settings window owns long-term preferences such as hotkey customization, default project, retention policy controls, max-duration controls, and Claude path editing. Phase 4 still includes the storage-path display and retention controls it needs for history management.
+Setup accepts an API key, opens macOS permission settings, rebinds hotkeys, and controls the macOS LaunchAgent. Microphone access is checked when opening a capture; capture errors are shown to the user. Notification delivery is best-effort. Missing cleanup is reported with installation/relaunch guidance. Registry, retention, default project, and operational tunables are edited in their TOML files; no separate Settings window, project-registration wizard, CLI picker, or self-test UI is included.
 
 **App-level settings.** Resident-app settings live in three stores, separated by *audience* (who edits it), *lifecycle* (how often it changes), and *load policy* (when it is read):
 
-1. **SQLite `app_meta`** — pure runtime state and machine-detected values, mutated by the app itself: `schema_version`, `last_active_project_id`, `last_session_id`, `hotkeys_json` (versioned binding map; see FR-G2.1), `claude_path` (auto-detected probe cache), `cleanup_prompt_transport` (Phase-0-validated transport selected at startup), `launch_at_login_status` (system-detected). The user never edits `app_meta` directly; values change as a side effect of using the app (Setup, Rebind UI, tray menu, autoprobing).
+1. **SQLite `app_meta`** — pure runtime state and machine-detected values, mutated by the app itself: `schema_version`, `last_active_project_id`, `last_session_id`, `hotkeys_json` (versioned binding map; see FR-G2.1), `claude_path` (auto-detected probe cache). The user never edits `app_meta` directly; values change as a side effect of using the app (Setup, Rebind UI, tray menu, autoprobing).
 
-2. **`preferences.toml`** — user-facing preferences. Located at `~/Library/Application Support/voice-to-text/preferences.toml` (macOS) / `$XDG_CONFIG_HOME/voice-to-text/preferences.toml` (Linux). Keys here are the things the Phase 6 Settings UI will eventually toggle (and that knowledgeable users can hand-edit in v1): retention policy (`retention.mode`, `retention.max_age_days`, `retention.max_sessions`), default project id, notification preferences (subject to OS permission), and whether the plaintext-history disclosure has been acknowledged. UI-mutable in spirit; hand-edited in v1.
+2. **`preferences.toml`** — user-facing preferences. Located at `~/Library/Application Support/Shama/preferences.toml` (macOS) / `$XDG_CONFIG_HOME/shama/preferences.toml` (Linux). Keys are hand-edited: retention policy (`retention.mode`, `retention.max_age_days`, `retention.max_sessions`), and default project id. These preferences are hand-edited in v1.
 
-3. **`settings.toml`** — operational tunables only, never UI-mutable: all durations, network timeouts, retry policy, server bind address/port/CORS origin (`serve.*`), prompt-size caps, verbose-logging gates, main-thread proxy timeouts, registry polling interval, and log rotation limits. Located at `~/Library/Application Support/voice-to-text/settings.toml` (macOS) / `$XDG_CONFIG_HOME/voice-to-text/settings.toml` (Linux). The TOML file is the **only** way to change these values; the Settings UI does not surface them in v1 or Phase 6. This separation keeps a single source of truth per value and keeps the user-facing Settings UI focused on user-facing choices rather than operational knobs.
+3. **`settings.toml`** — operational tunables only, never UI-mutable: all durations, network timeouts, retry policy, server bind address/port/CORS origin (`serve.*`), prompt-size caps, verbose-logging gates, and registry polling interval. Located at `~/Library/Application Support/Shama/settings.toml` (macOS) / `$XDG_CONFIG_HOME/shama/settings.toml` (Linux). The TOML file is the **only** way to change these values; the Settings UI does not surface them in v1. This separation keeps a single source of truth per value and keeps the user-facing Settings UI focused on user-facing choices rather than operational knobs.
 
 Both TOML files are read once on app startup. On parse failure, the app falls back to compiled-in defaults and surfaces the parse error in the Fix-dependencies panel; it does not crash. Per-key defaults live in code, so missing keys are equivalent to absent. Hot-reload is not v1; values change on next launch.
 
-**Reload asymmetry, by design.** `registry.toml` (FR-G4.3) is polled by mtime every 5 seconds by default (`registry.poll_interval_ms = 5000`) while idle so users can add/remove projects without restart — the user expects "edit the file, see the project in the tray within seconds." `preferences.toml` and `settings.toml` are read only at startup because (a) changing a timeout or retention policy mid-recording would have surprising semantics, and (b) keeping the load policy explicit and predictable matters more than the convenience of live reload for tunables that change rarely. The Settings UI in Phase 6 will write through to these files and then prompt the user to relaunch when the change requires it.
+**Reload asymmetry, by design.** `registry.toml` (FR-G4.3) is polled by mtime every 5 seconds by default (`registry.poll_interval_ms = 5000`) in every phase so users can add/remove projects without restart — the user expects "edit the file, see the project in the tray within seconds." `preferences.toml` and `settings.toml` are read only at startup because (a) changing a timeout or retention policy mid-recording would have surprising semantics, and (b) keeping the load policy explicit and predictable matters more than the convenience of live reload for tunables that change rarely.
 
-**`maxRecordingDuration` precedence (and other scalar `voice.json` overrides).** `voice.json` per-project values override the app-level defaults from `settings.toml`. The resolution order for a scalar `voice.json` key like `maxRecordingDuration` is: local `voice.json` → global `~/.voice/voice.json` → `settings.toml` (e.g., `recording.max_duration_ms`) → compiled-in default. This means a project may shorten or lengthen its own max-duration without changing `settings.toml`, and the app-level cap is the floor when no per-project value is set. The shell-mode equivalent (`recording.shell_max_duration_ms`) follows the same chain. See § 4.0.4 for the file-list-key vs scalar-key rules.
+**`maxRecordingDuration` precedence (and other scalar `voice.json` overrides).** `voice.json` per-project values override the app-level defaults from `settings.toml`. The resolution order for a scalar `voice.json` key like `maxRecordingDuration` is: local `voice.json` → global `~/.voice/voice.json` → `settings.toml` (e.g., `recording.max_duration_ms`) → compiled-in default. This means a project may shorten or lengthen its own max-duration without changing `settings.toml`, and the app-level cap is the floor when no per-project value is set. Shell recording uses `recording.shell_max_duration_ms`; `voice.json` has no separate shell-duration override. See § 4.0.4 for the file-list-key vs scalar-key rules.
 
 These settings are separate from `voice.json`; switching active projects must never silently change global OS hotkeys or credentials.
 
@@ -200,13 +179,13 @@ Resolution rules:
 - **Scalar keys** (`claudeModel`, `maxRecordingDuration`, `notificationEnabled`, …) follow local-wins-over-global. Unset locally falls back to global; unset in both falls back to the coded default. Hotkey-like keys are parsed for compatibility but ignored by the resident GUI because global OS hotkeys are app-level settings.
 - **Path expansion** — all paths are expanded for `~` and environment variables, then canonicalized via `fs::canonicalize` when the file exists. Non-existent paths skip canonicalization but are still expanded.
 - **File contents capture** — when building a `RecordingConfigSnapshot`, the *contents* of resolved files are captured by value (with the size caps from § 5.4), not just the paths. This makes snapshots reproducible even if the file is later edited.
-- The `FileSource` enum is reduced to `Global | Local`. The TS CLI's per-invocation override layer (`Specified` / `CliEquivalent` variants) is not present in the resident GUI; if a future feature needs per-recording overrides, a new variant is added then.
+- The `FileSource` enum is reduced to `Global | Local`. The TS CLI's per-invocation override layer (`Specified` / `CliEquivalent` variants) is not present in the resident GUI; there is no per-invocation override layer.
 
 ### 4.1 Functional Requirements
 
 #### FR-G1: Always-on background process
 - FR-G1.1: One Rust binary, no daemon/UI split, and no internal daemon/UI IPC. The only intentional external communication surfaces are the single-instance Unix-domain socket (FR-G1.5) and the optional localhost HTTP API (FR-G10).
-- FR-G1.2: Installed as a `LaunchAgent` on macOS (plist at `~/Library/LaunchAgents/com.alexhuppert.voice-to-text.plist`); starts at login. The bundle/agent identifier (`com.alexhuppert.voice-to-text`) **must be locked at the Phase 2 exit gate**, not Phase 6, because Phase 2 ships the LaunchAgent installer and the single-instance UDS path (FR-G1.5) both depend on the label being stable. Phase 6 owns codesigning + notarization, not the identifier choice. Once Phase 2 exits, the label is treated as an externally-observable name and cannot be changed without a documented breaking upgrade (uninstall old LaunchAgent → install new one) in release notes.
+- FR-G1.2: macOS launch-at-login uses `~/Library/LaunchAgents/com.alexhuppert.voice-to-text.plist`. The stable label is shared with packaging; changing it requires uninstalling the previous agent.
 - FR-G1.3: Process exposes a tray icon at all times when running.
 - FR-G1.4: Process exits cleanly on SIGINT / SIGTERM / tray-menu "Quit" — cancelling in-flight jobs, flushing SQLite, dismissing viewports.
 - FR-G1.5: The app enforces single-instance execution with a **Unix-domain socket** at `$TMPDIR/com.alexhuppert.voice-to-text/instance.sock` (macOS) / `$XDG_RUNTIME_DIR/voice-to-text/instance.sock` (Linux). The socket is intentionally placed in a short runtime directory rather than `~/Library/Application Support/...` because macOS `sockaddr_un.sun_path` is short enough that long home-directory paths can fail to bind. The runtime directory is created `0700` when possible. UDS is chosen over PID/lock files to eliminate the well-known stale-lock failure modes (process crashes leaving a PID file, NFS/iCloud-synced paths returning ambiguous lock state, PID reuse on long-uptime machines). Implementation:
@@ -215,7 +194,7 @@ Resolution rules:
   - A second launch must never register hotkeys, open UI, or write to SQLite as a separate resident process. The FocusRequest message tells the resident instance to bring its Setup window forward (or no-op if none is appropriate). The second launch then exits 0 cleanly.
   - FocusRequest wire format is one newline-terminated UTF-8 JSON object: `{"type":"focus_request","reason":"second_launch","pid":12345}`. Unknown fields are ignored; invalid JSON is logged and dropped.
   - The resident instance `unlink()`s the socket on graceful shutdown (SIGINT/SIGTERM/Quit). Crash recovery relies on the bind-failure-then-stale-detect path above.
-  - Development runs (`cargo run`) must report when the LaunchAgent instance already owns the socket. The reported message must include the command to stop the LaunchAgent (`launchctl unload ~/Library/LaunchAgents/com.alexhuppert.voice-to-text.plist`) so the developer can take over the socket without guesswork. See § 11 Phase 2 exit criteria.
+  - Development runs (`cargo run`) must report when the LaunchAgent instance already owns the socket. The reported message must include the command to stop the LaunchAgent (`launchctl unload ~/Library/LaunchAgents/com.alexhuppert.voice-to-text.plist`) so the developer can take over the socket without guesswork.
 
 #### FR-G2: Global hotkeys
 - FR-G2.1: Default app-level hotkeys:
@@ -264,7 +243,7 @@ Resolution rules:
 - FR-G2.8: Hotkey registration failure (e.g., another running app already owns the chord; macOS Input Monitoring permission denied) does not crash the app. Each failed registration produces:
   - A persistent notification with the failing chord and likely cause (permission, conflict).
   - A red badge on the tray icon and a "Hotkey conflicts" entry in the tray menu.
-  - A minimal **Rebind panel** (Phase 2 scope, see § 11) listing each configured hotkey, its registration status (`OK` / `Failed: <reason>`), and a "Re-record chord" affordance that captures a new accelerator. Persisting a new chord retries registration immediately.
+  - A minimal **Rebind panel** listing each configured hotkey, its registration status (`OK` / `Failed: <reason>`), and a "Re-record chord" affordance that captures a new accelerator. Persisting a new chord retries registration immediately.
 
   Hotkeys that fail to register are not silently disabled; the affected feature reports a clear UI state (e.g., "Record hotkey unavailable — open Setup to re-bind").
 
@@ -286,7 +265,7 @@ Resolution rules:
   The indicator is **not** shown during `Correcting::AwaitingInstructions`. That sub-state is interactive (the user is typing or about to dictate); the correction window is the focused user-facing surface and a separate floating pill saying `Refining` would be misleading because no work is actually in progress. The indicator is shown/dismissed on entry to / exit from the three Refining sub-states above.
 - FR-G3.3: On macOS, the viewport is wrapped in an `NSPanel` (status-bar level, non-activating, all-Spaces).
 - FR-G3.4: Indicator auto-dismisses when state returns to `Idle`.
-- FR-G3.5: Position: top-center of primary display (configurable later). On macOS the app observes display-configuration changes and recomputes the primary-display position every time the indicator is shown, so lid close/open or monitor changes cannot strand the panel off-screen. **Notch handling.** On MacBook Pro displays with a sensor housing notch, the indicator's vertical origin must respect `NSScreen.safeAreaInsets.top` so the pill does not render under or be clipped by the notch. On non-notched displays the inset is zero and the indicator anchors to the menu-bar baseline (standard `NSStatusBar.systemStatusBar.thickness`). Phase 0 verifies this on a real notched display.
+- FR-G3.5: Position: top-center of primary display . On macOS the app observes display-configuration changes and recomputes the primary-display position every time the indicator is shown, so lid close/open or monitor changes cannot strand the panel off-screen. **Notch handling.** On MacBook Pro displays with a sensor housing notch, the indicator's vertical origin must respect `NSScreen.safeAreaInsets.top` so the pill does not render under or be clipped by the notch. On non-notched displays the inset is zero and the indicator anchors to the menu-bar baseline (standard `NSStatusBar.systemStatusBar.thickness`). Verify this on a real notched display before release.
 - FR-G3.6: Indicator includes a Cancel control during `Recording`, `Transcribing`, `Cleaning`, and the three Refining sub-states (`Correcting::RecordingCorrInstr`, `Correcting::TranscribingCorrInstr`, `Correcting::Cleaning`). The Cancel control's semantics are state-specific per the § 5.3 hotkey/state table and the "Durable attempt lifecycle" section that follows it:
   - During `Recording`: Cancel **discards** the in-progress audio without transcribing it. The record hotkey remains the way to **stop-and-process**; Cancel is the way to **stop-and-throw-away**. This separation matches the § 5.3 row for Recording (`Discard recording, record cancelled, return Idle`).
   - During `Transcribing` and refinement-instruction transcribing: Cancel aborts the HTTP request and writes a `cancelled` attempt row.
@@ -295,7 +274,7 @@ Resolution rules:
 
 #### FR-G4: Project context — first-class app state
 - FR-G4.1: Per-project config files remain in the existing `voice.json` format. No schema changes. (User answer #1.)
-- FR-G4.2: An **app-level registry** at `~/Library/Application Support/voice-to-text/registry.toml` enumerates registered projects:
+- FR-G4.2: An **app-level registry** at `~/Library/Application Support/Shama/registry.toml` enumerates registered projects:
   ```toml
   [[project]]
   id = "ai-resources"
@@ -307,8 +286,8 @@ Resolution rules:
   name = "Side Thing"
   project_root = "~/code/side-thing"              # voice.json discovered at root
   ```
-- FR-G4.3: Registry is human-editable. A SQLite `projects` table caches resolved entries; refreshed on startup and by lightweight mtime polling every 5 seconds by default (`registry.poll_interval_ms`) while the app is idle or when the tray menu opens. No file-watching crate is required for v1.
-- FR-G4.4: `voice.json` files are themselves cached with file-mtime invalidation; edits picked up on next recording without app restart.
+- FR-G4.3: The catalog validates `registry.toml` and synchronizes SQLite before publishing selectable projects, at startup and on mtime changes every 5 seconds by default in every phase. Removed projects retain their stored names; restoring an id clears its removed status.
+- FR-G4.4: `voice.json` and context files are reread when creating a recording snapshot. Edits affect the next recording without restarting; no separate config cache is maintained.
 - FR-G4.5: The **active project** is held in the state actor and persisted as `app_meta.last_active_project_id` in SQLite (so it survives restarts). There is no separate `state.json` in v1.
 - FR-G4.6: Project switching is a one-click radio-style menu in the tray icon. (UI surface for switching is otherwise deferred to the UI design phase.)
 - FR-G4.7: `null` active project is permitted; sessions recorded without an active project are stored with `project_id = NULL`.
@@ -341,7 +320,7 @@ Resolution rules:
   - Timeout, retry, and cancel events are logged via `tracing` for diagnostics.
 - FR-G5.12: Prompt-size budgets:
   - Transcription prompt hard cap: **8 KiB UTF-8** after vocabulary assembly. Terms beyond the cap are omitted with a `tracing` warning and a session diagnostic.
-  - Cleanup prompt soft cap: **256 KiB UTF-8** for argv transport (§ 6). Larger prompts use the large-prompt transport path and record the chosen transport in `app_meta.cleanup_prompt_transport`.
+  - Cleanup prompt soft cap: **256 KiB UTF-8** for argv transport (§ 6). Larger prompts use the large-prompt transport path and log only the transport name and byte counts.
   - Resolved file capture defaults: **256 KiB per file** and **4 MiB total per recording config snapshot**. Truncation sets `content_truncated = true` and records a diagnostic.
 
 #### FR-G6: History
@@ -354,7 +333,7 @@ Resolution rules:
 - FR-G6.5: Filtering by project; search via escaped, case-insensitive `LIKE` initially, across raw text, clean text, correction instructions, and revised correction text. Search is debounced in the UI. FTS5 virtual table added if/when needed.
 - FR-G6.6: Audio is **not** stored on disk by default. Audio retention is a future opt-in feature.
 - FR-G6.7: History viewer supports delete-session and clear-history actions in v1. Clearing history deletes sessions/corrections and resets `app_meta.last_session_id`.
-- FR-G6.8: The Phase-4 history UI exposes a local retention policy (`forever` by default; optional max age/count) and clearly displays the SQLite storage path. The broader Settings window can later host the same controls in Phase 6.
+- FR-G6.8: History displays the configured retention policy and actual SQLite path. Retention is edited in `preferences.toml` and applied at startup and daily while resident, protecting the correction target.
 
 #### FR-G7: Cleanup correction (in scope for v1, user answer #3)
 - FR-G7.1: Correction hotkey (default Control+Option+R) opens a small input window.
@@ -377,7 +356,7 @@ Resolution rules:
   - If raw transcription is absent, correction is disabled for that session.
 - FR-G7.5.c: Sessions whose project was removed from `registry.toml` remain correctable as long as the session's raw transcription and persisted prompt inputs/config snapshot still exist. Correction uses the by-value snapshot from the original session, not the live registry entry.
 - FR-G7.5.d: `transcribe_failed` rows are not correctable in v1, even if `raw_text` contains a partial transcript for diagnostics. A correctable session must have `status = 'ok'` or `status = 'cleanup_fallback'`, non-null `raw_text`, and a latest clean text.
-- FR-G7.6: On submit, cleanup is re-run. On `CleanupOutcome::Ok`, a row is inserted into `corrections` linked to the original session and the clipboard is replaced with the revised text. On `CleanupOutcome::Failed`, the app writes `correction_attempts.status = 'cleanup_failed'`, writes no `corrections` row, leaves clipboard unchanged, preserves `app_meta.last_session_id`, and keeps the latest revision unchanged.
+- FR-G7.6: On submit, cleanup is re-run. On cleanup success, a row is inserted into `corrections` linked to the original session and the clipboard is replaced with the revised text. On cleanup failure, the app writes `correction_attempts.status = 'cleanup_failed'`, writes no `corrections` row, leaves clipboard unchanged, preserves `app_meta.last_session_id`, and keeps the latest revision unchanged.
 - FR-G7.7: Multi-step refinement: pressing the correction hotkey again after a correction operates on the *latest revision* of the same session. (i.e. correction targets latest revision, not original cleaned text.)
 - FR-G7.8: The correction window can be cancelled before dictation/transcription/cleanup starts with no durable row. Once a dictated-instruction recording, instruction transcription, or correction cleanup has started, cancellation writes `correction_attempts.status = 'cancelled'` and does not mutate the base `sessions` row.
 - FR-G7.9: After a successful normal session or correction, `app_meta.last_session_id` is updated to the base session ID. It is hydrated on startup and validated before enabling the correction hotkey.
@@ -404,10 +383,10 @@ Resolution rules:
 - FR-G10.1: The single resident GUI process exposes the existing TS `serve` HTTP API behavior over localhost. The server runs in-process on the same Tokio runtime as the state actor and global hotkeys; there is no second process and no internal daemon/UI IPC.
 - FR-G10.2: The HTTP server and global hotkeys operate concurrently in one Rust process. Both input sources route through the same state actor; **exactly one audio pipeline may be active at a time across hotkey, shell, and serve requests.** A request that arrives while a pipeline is active is rejected synchronously with HTTP `409 Conflict` and the body `{"error":"recording or transcription already in progress","state":"<current state>"}`. Hotkey presses that arrive while a serve-initiated pipeline is active are no-ops with the same notification semantics defined in § 5.3 ("recording in progress" / "still processing").
 - FR-G10.3: **HTTP API compatibility and intentional drift.** V1 keeps the TS `serve` endpoint paths, request fields, default bind, status-code classes, and CORS defaults, but intentionally changes the `POST /transcribe` success response shape. Response headers, internal logging strings, and timing are implementation details:
-  - `POST /transcribe` — multipart form. Fields: `audio` (binary, required, the WAV payload), `projectPath` (string, optional — resolves to a registered project or falls back to per-request `RecordingConfigSnapshot` built from that path). **Breaking response-shape change from TS `serve`:** the TS server returned `200 application/json { "text": "<cleaned text>" }`; Rust GUI v1 returns `200 application/json { "rawText": "...", "cleanText": "...", "status": "ok" | "cleanup_fallback", "sessionId": <int> }` and intentionally does not include the legacy `text` field. Clients must read `cleanText` instead. Errors: `400` (missing/invalid `audio`), `409` (concurrent attempt, FR-G10.2), `5xx` (transcription/cleanup pipeline failure mapped to `{ "error": "...", "status": "transcribe_failed" | "cleanup_failed" }`).
+  - `POST /transcribe` — multipart form. Fields: `audio` (binary, required, the WAV payload), `projectPath` (string, optional — resolves to a registered project or falls back to per-request `RecordingConfigSnapshot` built from that path). **Breaking response-shape change from TS `serve`:** the TS server returned `200 application/json { "text": "<cleaned text>" }`; Rust GUI v1 returns `200 application/json { "rawText": "...", "cleanText": "...", "status": "ok" | "cleanup_fallback", "sessionId": <int or null>, "historySaved": <bool> }` and intentionally does not include the legacy `text` field. Clients must read `cleanText` instead. Produced text is returned with HTTP 200 even when history persistence fails: `sessionId` is null and `historySaved` is false. A cleanup failure (including cancellation after transcription) returns raw text with `status = "cleanup_fallback"`. Cancellation during transcription returns 5xx `transcribe_failed`. Errors: `400` (missing/invalid `audio`), `409` (concurrent attempt, FR-G10.2), `5xx` (transcription failure/cancellation mapped to `{ "error": "...", "status": "transcribe_failed" }`).
   - `GET /health` — additive-compatible with TS `serve`: `200 application/json { "status": "ok", "version": "<semver>", "activeJob": "<state>" | null }`. Existing clients that read `status` and `version` continue to work; `activeJob` is new.
   - `OPTIONS *` — CORS preflight: `Access-Control-Allow-Origin: *` by default (or `serve.cors_allow_origin` if configured), `Access-Control-Allow-Methods: POST, GET, OPTIONS`, `Access-Control-Allow-Headers: Content-Type`.
-  - Temp-file lifecycle: any temp audio created by the request handler is removed on success, error, and cancellation paths (same guarantee as the hotkey pipeline, NFR-G8).
+  - Uploads are bounded by the HTTP body limit and moved directly into the pipeline; no audio spool file is created. An upload has unknown duration, recorded as 0 and displayed as unknown rather than a fabricated capture time.
   - `projectPath` resolution: matches TS `serve` behavior — if the path is a registered project, use its `voice.json`; otherwise resolve `voice.json` at that path as a one-off snapshot without mutating the registry.
   - Verbose logging gate: a TOML `serve.verbose_logging` boolean (default off) enables request/response tracing via `tracing`; bodies are redacted by character count (matching § 6 redaction rules).
   - Drift policy: the `POST /transcribe` response-shape break is recorded in § 14. If any other observable API behavior is intentionally changed during implementation, § 14 records the diff so clients of the TS `serve` API know what to update.
@@ -440,14 +419,14 @@ Resolution rules:
 
 | # | Requirement |
 |---|---|
-| NFR-G1 | Idle RAM ≤ 40 MB, measured with the prewarmed indicator viewport, uploaded fonts/textures, configured-but-not-armed audio stream, tray icon, and Tokio runtime loaded. |
+| NFR-G1 | Idle RAM target ≤ 40 MB, measured after a completed recording with fonts, textures, tray icon, and Tokio runtime loaded. |
 | NFR-G2 | Idle CPU ≤ 0.1% on Apple Silicon. |
-| NFR-G3 | Time from hotkey press to audio capture start ≤ 30 ms. The implementation strategy is a **configured-but-not-armed `cpal` stream**: the input device is opened and the stream object is constructed at app startup or on project-change but `stream.play()` is *not* called until the hotkey fires. The first sample is then captured within one buffer cycle. Phase 0 measures actual hotkey-to-first-sample latency on a real device; if 30 ms is unachievable, an approved revised target is recorded in § 11 Phase 0 exit notes. |
+| NFR-G3 | Hotkey-to-capture target: ≤ 30 ms, subject to hardware measurement. A capture owns device opening, stream startup, and teardown; no prewarm mechanism is prescribed. |
 | NFR-G4 | Time from state entering `Recording` to indicator visible ≤ 50 ms. |
 | NFR-G5 | Binary size ≤ 25 MB stripped (release build, LTO on, rustls). |
 | NFR-G6 | No blocking I/O on UI thread. SQLite, network, subprocess all async via Tokio. |
 | NFR-G7 | No crash on any single API failure, missing dependency, or permission denial. Graceful fallbacks throughout (matches the spirit of existing NFR2). |
-| NFR-G8 | All temp files cleaned up, including on error paths. |
+| NFR-G8 | Audio and prompts remain bounded in memory; no upload, WAV, or prompt spool files are created. |
 | NFR-G9 | Cleanup config validation (`voice.json` schema) prevents malformed settings from causing runtime errors; warnings are shown via `NotificationBackend`. |
 | NFR-G10 | History writes are durable (SQLite `WAL` mode, `synchronous = NORMAL`). |
 
@@ -457,90 +436,11 @@ Resolution rules:
 
 ### 5.1 Process model
 
-**One Rust binary, single process, multi-viewport.** No daemon/UI split and no internal daemon/UI IPC. This is a deliberate architectural commitment: if `eframe` is ever inadequate, we replace `eframe`, not introduce a second process or a second language. The single-instance UDS and the HTTP server are external surfaces, not an internal UI/daemon split.
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│ voice-to-text-gui  (single Rust binary, Tokio runtime)       │
-│                                                              │
-│  Inputs                                                      │
-│   ├── HotkeyBackend         ──┐                              │
-│   ├── Audio (cpal)          ──┤                              │
-│   └── Tray events           ──┼──► State Actor (mpsc queue)  │
-│                               │      Idle / Recording /      │
-│                               │      Transcribing / Cleaning │
-│                               │      Correcting (+sub:       │
-│                               │        AwaitingInstructions, │
-│                               │        RecordingCorrInstr,   │
-│                               │        TranscribingCorrInstr,│
-│                               │        Cleaning)             │
-│                               │      Error                   │
-│                               │      + active_project_id     │
-│                               │      + last_session_id       │
-│                               │                              │
-│                               ├─► watch::Sender<AppState>    │
-│                               └─► broadcast::Sender<UiEvent> │
-│                                       │                      │
-│  Outputs (state actor calls into)     ▼                      │
-│   ├── TranscriptionBackend  ─┐  Viewports (egui, on-demand): │
-│   ├── CleanupBackend         │   • Tray menu (live)          │
-│   ├── ClipboardBackend       │   • Recording indicator       │
-│   ├── NotificationBackend    │     (NSPanel on macOS)        │
-│   ├── (AutoInsertBackend)    │   • History popover           │
-│   └── SQLite (tokio-rusqlite)│   • Correction window         │
-│                              │   • Settings                  │
-└──────────────────────────────────────────────────────────────┘
-```
+One resident process owns one state actor and one active pipeline. The actor serializes commands from UI, hotkeys, and HTTP, and owns admission, cancellation, readiness, capture, history mutations, and retention. Pipeline stages run inside the actor task and continue servicing commands while awaiting backends.
 
 ### 5.2 Module layout
 
-```
-voice-to-text-gui/
-├── Cargo.toml
-├── src/
-│   ├── main.rs                 -- bootstrap: tokio runtime, eframe app
-│   ├── app/
-│   │   ├── mod.rs
-│   │   ├── controller.rs       -- state actor
-│   │   ├── state.rs            -- enum + transitions
-│   │   ├── commands.rs         -- Command enum (input to actor)
-│   │   ├── events.rs           -- UiEvent enum (output broadcast)
-│   │   └── job.rs              -- RecordingJob, CorrectionJob structs
-│   ├── audio/
-│   │   ├── capture.rs          -- cpal stream management
-│   │   └── encode.rs           -- WAV via hound
-│   ├── backends/
-│   │   ├── mod.rs              -- TranscriptionBackend, CleanupBackend traits
-│   │   ├── openai.rs           -- gpt-4o-transcribe impl
-│   │   └── claude_cli.rs       -- shell to `claude -p`
-│   ├── projects/
-│   │   ├── registry.rs         -- registry.toml read/write
-│   │   ├── voice_json.rs       -- per-project voice.json schema (Zod-equivalent: serde + validator)
-│   │   ├── cache.rs            -- mtime-invalidated cache
-│   │   └── snapshot.rs         -- RecordingConfigSnapshot (immutable, by value)
-│   ├── history/
-│   │   ├── schema.sql
-│   │   ├── store.rs            -- tokio-rusqlite wrapper
-│   │   └── queries.rs          -- typed query helpers
-│   ├── platform/
-│   │   ├── mod.rs              -- trait definitions
-│   │   ├── macos/
-│   │   │   ├── hotkey.rs
-│   │   │   ├── overlay.rs      -- NSPanel via objc2
-│   │   │   ├── clipboard.rs    -- arboard wrapper
-│   │   │   ├── launch_agent.rs
-│   │   │   └── notification.rs
-│   │   └── linux/              -- X11 impls (best-effort)
-│   ├── ui/
-│   │   ├── mod.rs
-│   │   ├── tray.rs
-│   │   ├── indicator.rs        -- recording pill
-│   │   ├── history.rs          -- popover
-│   │   ├── correction.rs       -- correction window
-│   │   └── settings.rs
-│   └── config.rs               -- app config + paths
-└── platform/                   -- (alternative: keep platform/ as a workspace crate)
-```
+See `ARCHITECTURE.md` for the current module map. Platform handles belong to `Services`; there is no global handoff singleton. A project catalog validates and transactionally synchronizes the SQLite cache before publishing selectable projects. Removed names remain in the catalog; reappearing ids are restored.
 
 ### 5.3 State machine
 
@@ -600,8 +500,8 @@ voice-to-text-gui/
 | `Recording` | Stop recording and process | Ignore + notify `recording in progress` | Ignore + notify `recording in progress` | Discard recording, record `cancelled`, return `Idle` | Confirm discard and quit |
 | `Transcribing` | Ignore + notify `still processing` | Ignore + notify `still processing` | Ignore + notify `still processing` | Cancel job, record `cancelled`, return `Idle` | Confirm cancel and quit |
 | `Cleaning` | Ignore + notify `still processing` | Ignore + notify `still processing` | Ignore + notify `still processing` | Stop cleanup, persist raw transcript as `cleanup_fallback`, return `Idle` | Confirm cancel cleanup, persist raw transcript as `cleanup_fallback`, then quit |
-| `Correcting::AwaitingInstructions` | Ignore + notify `correction in progress` | Focus correction window | Ignore + notify `correction in progress` | Cancel correction, no row written | Confirm cancel and quit |
-| `Correcting::RecordingCorrInstr` | Ignore + notify `refinement recording in progress` | Stop refinement recording and transcribe instructions | Ignore + notify `refinement recording in progress` | Discard refinement recording, write cancelled attempt, return to `AwaitingInstructions` | Confirm discard and quit |
+| `Correcting::AwaitingInstructions` | Start instruction dictation | Ignore + notify `correction in progress` | Ignore + notify `correction in progress` | Cancel correction, no row written | Confirm cancel and quit |
+| `Correcting::RecordingCorrInstr` | Stop instruction dictation and transcribe | Ignore + notify `refinement recording in progress` | Ignore + notify `refinement recording in progress` | Discard refinement recording, write cancelled attempt, return to `AwaitingInstructions` | Confirm discard and quit |
 | `Correcting::TranscribingCorrInstr` | Ignore + notify `still processing` | Ignore + notify `still processing` | Ignore + notify `still processing` | Cancel instruction transcription, write cancelled attempt, return to `AwaitingInstructions` | Confirm cancel and quit |
 | `Correcting::Cleaning` | Ignore + notify `still processing` | Ignore + notify `still processing` | Ignore + notify `still processing` | Cancel correction cleanup, write cancelled attempt, no correction row written | Confirm cancel and quit |
 
@@ -626,57 +526,13 @@ The state actor creates an immutable `RecordingJob` at the moment `Recording` is
 
 The recording always carries a non-null `RecordingConfigSnapshot`. When no project is active, `project_id`, `project_name`, and `voice_json_path` are null, but global `~/.voice/voice.json` context/vocabulary/instructions still resolve into the snapshot. This avoids losing global config semantics for `(no project)` recordings.
 
-```rust
-#[derive(Clone)]
-pub struct RecordingJob {
-    pub job_id: Uuid,
-    pub config_snapshot: RecordingConfigSnapshot,
-    pub started_at: Instant,
-    pub audio_format: AudioFormat,
-    pub transcription_backend: TranscriptionBackendId,
-    pub cleanup_backend: CleanupBackendId,
-    pub hotkey_source: HotkeySource,
-    pub cancel: CancellationToken,
-}
+`src/domain/job.rs` and `src/domain/snapshot.rs` define the recording contract. Correction context is private to the actor. Capture resources live in one `ActiveCapture`; backend work remains local to its awaited stage. No separate correction-job or backend-id framework is needed.
 
-#[derive(Clone)]
-pub struct RecordingConfigSnapshot {
-    pub project_id: Option<ProjectId>,
-    pub project_name: Option<String>,
-    pub voice_json_path: Option<PathBuf>,
-    pub raw_voice_config: Option<serde_json::Value>,
-    pub context_files: Vec<ResolvedFileSnapshot>,
-    pub vocabulary_files: Vec<ResolvedFileSnapshot>,
-    pub instructions_files: Vec<ResolvedFileSnapshot>,
-    pub claude_model: Option<String>,
-    pub max_recording_duration: Duration,
-    pub correction_max_recording_duration: Duration, // from correction.instruction_max_duration_ms; default 60s
-}
-
-#[derive(Clone)]
-pub struct ResolvedFileSnapshot {
-    pub path: PathBuf,
-    pub source: FileSource,       // Global | Local (see § 4.0.4)
-    pub content: String,
-    pub content_truncated: bool,
-}
-```
-
-A separate `CorrectionJob` follows the same pattern for the correction flow, carrying a reference (by session_id) to the original session and an optional pre-recorded instruction transcription. For reproducible correction, the `RecordingConfigSnapshot` (or exact prompt inputs derived from it) is persisted with the session. File contents are captured with a default cap of **256 KiB per file** and **4 MiB per snapshot**; if a file exceeds the limit, content is truncated with `content_truncated = true` and a warning is stored in the session diagnostics.
+File contents are captured by value, capped at 256 KiB per file and 4 MiB per snapshot. Reads request only the remaining cap plus one sentinel byte, preserve UTF-8 boundaries, and skip later reads once the snapshot budget is exhausted. Truncation is persisted in diagnostics.
 
 ### 5.5 Main-thread ownership
 
-The app is single-process, but not every handle can move freely across threads.
-
-- The `eframe` event loop, tray menu construction/updates, `NSPanel` operations, AppKit calls, and UserNotifications calls are main-thread pinned on macOS.
-- `cpal::Stream` is treated as thread-affine and owned by the audio component that created it.
-- The Tokio state actor owns durable state and backend orchestration, but it does not directly mutate main-thread UI/platform handles.
-- Main-thread-only platform implementations satisfy `Send + Sync` trait boundaries by sending commands to a main-thread proxy, not by making raw OS handles `Send`.
-- UI viewports emit actor commands through channels. The egui update loop polls latest state and discrete events, then calls `ctx.request_repaint()` or viewport-specific repaint APIs as needed.
-
-**Main-thread proxy implementation.** The proxy is a Tokio `mpsc::UnboundedSender<MainThreadCommand>` shared by trait implementations. Each `MainThreadCommand` is a discriminated enum carrying a request payload and a `tokio::sync::oneshot::Sender<Result<Reply>>`. The eframe update loop drains this channel at the start of each tick (`try_recv` in a loop until empty), executes each command on the main thread, and responds via the oneshot. Trait implementations `.await` the oneshot receiver, surfacing platform results back to caller tasks.
-
-Operations awaited from an async context emit a `tracing` warning after a default **500 ms** and have a hard timeout default of **2 seconds**; both are configurable via the TOML settings file (`main_thread_proxy.warn_after_ms`, `main_thread_proxy.hard_timeout_ms`). On hard timeout the call returns a `MainThreadTimeout` error rather than blocking indefinitely (e.g., if the eframe loop is stuck inside a slow user paint). Timeouts are logged via `tracing` and surfaced as `UiEvent::Error { level: Warn, ... }`. The proxy never blocks the eframe loop on Tokio work — every command handler must complete quickly on the main thread.
+The eframe thread owns native UI objects, overlay positioning, notifications, and sound playback. Worker-side notification and sound backends enqueue best-effort `MainThreadCommand` values. The UI drains a bounded number per frame and invokes concrete delivery operations. Delivery never sends back through the enqueueing backend. There are no awaited proxy calls, reply channels, overlay commands, or proxy timeout settings.
 
 ### 5.6 UI state and event delivery
 
@@ -685,17 +541,9 @@ The actor owns:
 - `tokio::sync::watch::Sender<AppState>` for latest-value state such as phase, elapsed time, active project, and cancel availability.
 - `tokio::sync::broadcast::Sender<UiEvent>` for discrete events such as session committed, correction committed, and errors.
 
-Events include:
+Events report history commits with `copied: bool`, explicit `CorrectionAttemptFailed`, `HistoryChanged`, accepted `OpenHistory`, dictated text, active-project changes, and errors. A produced result whose history save failed reports the actual clipboard outcome and unsaved status. A generic warning never means that a correction failed.
 
-```rust
-pub enum UiEvent {
-    SessionCommitted { session_id: i64 },
-    CorrectionCommitted { session_id: i64, correction_id: i64 },
-    Error { level: ErrorLevel, message: String },
-}
-```
-
-UI viewports never call backends directly; they only emit `Command`s back to the actor and consume latest state plus `UiEvent`s. The state actor is the single source of truth.
+History deletion and clearing emit actor commands; read-only History loads use the store. Surfaces consume published state and explicit outcomes. Clipboard copy and Setup platform actions use handles in `Services`. The state actor is the single source of truth.
 
 `UiEvent` uses a bounded broadcast channel with capacity **256**. Broadcast lag is expected under slow or hidden viewports; any consumer that receives `RecvError::Lagged` must discard incremental assumptions and refresh from durable state (`watch` state and SQLite query helpers). Events are hints to refresh UI, not the only source of truth for committed sessions/corrections.
 
@@ -710,81 +558,30 @@ The `cpal` capture stream uses the device's native sample rate, channel count, a
    - **Channel** — stereo or multi-channel is mixed down to mono by averaging samples per frame (no spatial mixing).
    - **Sample format** — `f32`/`i24`/etc. are converted to `i16` with **saturating clamp** at ±`i16::MAX` (no wrap-around, no silent clipping). Saturation events are counted in `prompt_inputs.diagnostics`.
    - **Sample rate** — resampled to 16 kHz via `rubato::SincFixedIn` (sinc resampler, low-latency preset; higher-quality preset opt-in later).
-3. **Encode.** `hound::WavWriter` writes the normalized PCM as WAV to an in-memory buffer. If the recording exceeds an in-memory threshold (default 16 MB ≈ 8 min of 16 kHz mono i16), the writer falls back to a `tempfile::NamedTempFile` that is deleted on drop.
+3. **Encode.** `hound::WavWriter` writes normalized PCM to an owned in-memory WAV buffer, moved into the upload. Capture duration caps bound sample accumulation; there is no spill threshold or duplicate disk copy.
 4. **Fallback path.** If a device's native format cannot be coerced (e.g., extremely high sample rate, unsupported sample format), the app falls back to opening the device at a `cpal` request of 16 kHz / mono / `i16` directly. If `cpal` cannot honor a 16 kHz request, recording fails with a notification "audio device incompatible" and no session row is written.
 
 **Overflow policy.** If the ring buffer cannot accept new frames because the drain task has fallen behind, the app must never silently drop oldest or newest audio. It records a diagnostic `audio_buffer_overflow`, stops capture, writes a failed/cancelled attempt row when enough metadata exists, notifies the user that the recording could not be trusted, and returns to `Idle`.
 
-**Device and sleep resilience.**
-
-- The macOS implementation observes default-input-device changes and rebuilds the configured-but-not-armed stream while idle.
-- If the selected input device is removed or changes mid-recording, the app stops capture, records an explicit device-lost diagnostic, notifies the user, and returns to `Idle` without producing a misleading transcript.
-- The macOS implementation observes sleep/wake notifications. Sleep during recording or processing cancels the in-flight job with a clear diagnostic; wake rebuilds audio devices and hotkey registrations as needed.
-- `Correcting::AwaitingInstructions` survives sleep/wake because no audio, network request, or cleanup subprocess is active; the correction window remains open and refocuses on wake if possible.
-- The overlay backend observes display-configuration changes and recenters the indicator before every show.
+**Capture lifetime.** One active-capture value owns the stream, accumulated samples, monotonic start, and effective cap. The actor polls at 100 ms: it drains samples, checks latched stream/overflow errors, and stops-and-processes at the cap. Normal, shell, and dictated-instruction recordings each use their configured limit. A failed stream discards untrusted audio, records a diagnostic where applicable, and releases the microphone. The next recording opens the current default device. Overlay positioning is recalculated on show.
 
 ### 5.8 Supervision and failure containment
 
-The single-process commitment means an unrecovered panic terminates the app. Supervision policy keeps recoverable errors as `Result`s and treats panics as fatal (no in-process resurrection):
+Expected errors flow through `Result` and receive phase-specific recovery. The actor watcher signals shutdown on clean exit and its handle is awaited before runtime teardown; an actor panic is fatal. Release builds use `panic = "abort"`. There is no pipeline-task degrade policy because pipeline stages are awaited inside the actor.
 
-- **Expected errors** (`tokio` send/recv failures, decoded API errors, file I/O errors, subprocess non-zero exits, `CancellationToken` triggers) flow as `Result::Err` through the state actor. The actor logs via `tracing`, retries only where explicitly defined (FR-G5.11), and transitions to a recovery state with `status = 'transcribe_failed' | 'cleanup_fallback' | 'cancelled'`. The actor itself never panics on expected failures.
-- **Async task supervision.** Every long-lived `tokio::spawn` (state actor, audio drain, network/subprocess pipelines, SQLite executor) is owned through a `JoinHandle` held by a supervisor task. The supervisor `.await`s these handles in a `tokio::select!` loop; an `Err(JoinError)` (panic in the task) is classified:
-  - **State actor task panic — fatal.** Supervisor logs the panic, attempts a clean SQLite flush, and exits with non-zero status so launchd restarts the app.
-  - **Pipeline task panic (audio drain / OpenAI HTTP / Claude CLI / SQLite write) — degraded.** Supervisor transitions the state machine to `Idle`, surfaces `UiEvent::Error { level: Error, ... }`, and marks the current normal session attempt (if any) with `status = 'cancelled'` plus an error message identifying the panicked component. During correction flows, it writes/updates `correction_attempts.status = 'cancelled'` and never overwrites the original successful `sessions` row.
-- **Launchd restart.** The LaunchAgent plist is configured with `KeepAlive = { Crashed = true, SuccessfulExit = false }` so a fatal exit triggers automatic restart within seconds. Repeated rapid crashes back off via launchd's default throttle; the app does not attempt in-process panic recovery because partially-owned platform handles (`NSPanel`, `cpal::Stream`, tray icon) cannot be cleanly rebuilt from within a poisoned process.
-- **Diagnostic bundle (Phase 6).** Settings exposes a "Generate diagnostic bundle" button that gathers the most recent `tracing` log file, the SQLite `app_meta` table, registry metadata, and the last N `sessions`/`correction_attempts` error rows into a single zip for user-driven bug reports.
+Diagnostics use `tracing` with sensitive values redacted to lengths. No rolling-file-log settings, sensitive-payload logging switch, log rotation on Clear History, or diagnostic-bundle contract is included.
 
-**Log files and rotation.** File logging uses `tracing-appender` rolling daily by default. Logs live under `~/Library/Logs/voice-to-text/` (macOS) / `$XDG_STATE_HOME/voice-to-text/logs/` (Linux). Operational settings: `logging.max_files` default 7, `logging.full_sensitive_payloads` default false. The "Clear history" action rotates the active log file immediately by closing the current non-blocking writer and opening a new file; it does not delete old logs beyond the normal retention cap.
+## 6. Pipeline backends
 
----
+`TranscriptionBackend` accepts owned audio bytes, a vocabulary prompt, upload format, and a cancellation token. `CleanupBackend::clean(&PreparedCleanup, CancellationToken) -> Result<String>` accepts exactly the prepared system prompt, user prompt, model, and operation (`Normal`, `File`, or `Correction`). The pipeline assembles that request once and persists the same strings and model. The backend only transports it and reports text or an error. Pure row builders choose raw-transcript fallback for normal cleanup and failed-attempt/no-revision for correction errors.
 
-## 6. Backends (pluggable pipeline)
-
-```rust
-#[async_trait]
-pub trait TranscriptionBackend: Send + Sync {
-    async fn transcribe(
-        &self,
-        audio: AudioBytes,
-        ctx: &TranscriptionContext,
-        cancel: CancellationToken,
-    ) -> Result<RawTranscript>;
-}
-
-pub struct TranscriptionContext<'a> {
-    pub vocabulary_prompt: Option<&'a str>,   // built from voice.json vocabulary files
-    pub language_hint: Option<&'a str>,
-}
-
-#[async_trait]
-pub trait CleanupBackend: Send + Sync {
-    async fn clean(
-        &self,
-        input: CleanupInput<'_>,
-        cancel: CancellationToken,
-    ) -> Result<CleanupOutcome>;
-}
-
-pub enum CleanupOutcome {
-    Ok { text: CleanedText },
-    Fallback { text: CleanedText, error: CleanupError },
-    Failed { error: CleanupError },
-}
-
-pub struct CleanupInput<'a> {
-    pub raw_transcript: &'a str,
-    pub config_snapshot: &'a RecordingConfigSnapshot,
-    pub prompt_inputs: Option<&'a PersistedPromptInputs>,
-    pub prior_clean: Option<&'a str>,        // Some(...) only in correction flow
-    pub refinement_instructions: Option<&'a str>,
-}
-```
+The OpenAI base sentence is always sent, even without domain vocabulary. Persisted `transcription_prompt: None` separately records the absence of vocabulary terms for correction diagnostics. A saved API key is read through the credential provider on the next request in the same launch, subject to the existing Keychain-first/development-only environment policy.
 
 ### v1 implementations
 
-- **`OpenAiTranscription`** — POSTs WAV to `https://api.openai.com/v1/audio/transcriptions` with `model=gpt-4o-transcribe`, builds vocabulary prompt from `voice.json` `vocabularyFile` entries. The prompt text matches the TS helper: `Accurately transcribe the spoken audio.` plus `Domain vocabulary: ...` when terms exist.
-- **`ClaudeCliCleanup`** — Shells out to `claude` with the same prompt construction the TS tool uses today (FR4.1-FR4.5). Returns `CleanupOutcome::Fallback { text: raw_transcript, error }` for normal cleanup if the binary is missing, fails, exits non-zero, times out, or emits empty stdout. In correction cleanup, the same underlying subprocess failure maps to `CleanupOutcome::Failed { error }` so the actor records `correction_attempts.status = 'cleanup_failed'` and leaves the base session/clipboard unchanged.
-- **`MacosFeedbackSound`** — Plays short system feedback sounds using `AudioServicesPlaySystemSoundID` (no audio assets bundled). The sound mapping is:
+- **`OpenAiTranscription`** — POSTs WAV to `https://api.openai.com/v1/audio/transcriptions` with `model=gpt-4o-transcribe`, sends the prompt assembled from `voice.json` vocabulary entries by the pipeline. The prompt text matches the TS helper: `Accurately transcribe the spoken audio.` plus `Domain vocabulary: ...` when terms exist. The base sentence is always sent; nullable persisted vocabulary metadata retains its separate meaning.
+- **`ClaudeCliCleanup`** — Shells out to `claude` with the pipeline’s exact prepared prompts (FR4.1-FR4.5). Returns an error if the binary is missing, fails, exits non-zero, times out, or emits empty stdout. In correction cleanup, the same underlying subprocess failure returns an error so the actor records `correction_attempts.status = 'cleanup_failed'` and leaves the base session/clipboard unchanged.
+- **`MacosFeedbackSound`** — Plays short NSSound feedback cues, with a system-alert fallback. The sound mapping is:
 
   | Event | macOS SystemSoundID intent | Plays only if |
   |---|---|---|
@@ -793,7 +590,7 @@ pub struct CleanupInput<'a> {
   | Cleanup-fallback (raw text used) | "Pop" / a soft single tone | `beepEnabled` is true and a session writes `status = 'cleanup_fallback'` |
   | Error notification | macOS user-notification sound (delegated to `NotificationBackend` rather than played here) | n/a |
 
-  The concrete SystemSoundIDs are selected during Phase 2 implementation against macOS's built-in set (e.g., `kSystemSoundID_UserPreferredAlert`-style identifiers); the choice is recorded inline at implementation time. Sounds are best-effort and non-blocking — a failure to play does not delay or fail any pipeline transition. The Cancel path during recording does not play a stop sound (the user wanted nothing to happen).
+  Sound playback uses the configured NSSound assets with a system-alert fallback. Sounds are best-effort and non-blocking — a failure to play does not delay or fail any pipeline transition. The Cancel path during recording does not play a stop sound (the user wanted nothing to happen).
 
 ### Claude CLI invocation contract
 
@@ -812,50 +609,17 @@ Operational details:
 
 - Timeout: default **180 seconds**; configurable via the TOML settings file (`cleanup.timeout_ms`). The default was raised from the historical 60 s because Claude CLI runs with large vocabulary/context prompts can legitimately take longer, and a 60 s default produced spurious cleanup-fallback rows under realistic workloads. 180 s leaves headroom without making "stuck process" debugging painful.
 - Stdio: stdin ignored (or used as prompt transport, see below), stdout/stderr piped.
-- Result: `CleanupOutcome::Ok` with trimmed stdout if exit code is 0 and stdout is non-empty.
-- Fallback: `CleanupOutcome::Fallback` with `raw_transcript` for normal cleanup, or `CleanupOutcome::Failed` for correction cleanup. The state actor, not the backend, decides the durable row shape from the outcome and the active flow.
-- Verbose/debug logging must redact prompt/system-prompt bodies, `raw_transcript`, and `clean_text` by logging character counts, not full text, unless an explicit debug setting asks for full sensitive logging.
+- Result: `Ok(String)` with trimmed stdout if exit code is 0 and stdout is non-empty.
+- Failure: return an error. The pipeline chooses fallback versus a failed correction attempt.
+- Verbose/debug logging must redact prompt/system-prompt bodies, `raw_transcript`, and `clean_text` by logging character counts, not full text.
 - The `claude` binary is resolved from the LaunchAgent/app environment. Packaging must ensure that path resolution works for launched-at-login apps.
 - **Process-group spawn (Unix).** The subprocess is spawned with `tokio::process::Command::pre_exec` calling `libc::setsid()` (or `setpgid(0, 0)` on Linux where session-leader semantics matter less) so the child becomes the leader of its own process group. This is a hard requirement, not a nice-to-have: the cancellation path below sends `SIGTERM` to the *process group* via `kill(-pid)`, which fails (`ESRCH`) if the child shares its parent's process group. Without the explicit `setsid`/`setpgid`, any subagents/MCP child processes forked by `claude` survive cancellation, leak resources, and may continue to spend the user's OpenAI/Anthropic quota.
 
 ### Cleanup invocation transport
 
-macOS `argv` has a size limit (`ARG_MAX`, typically 1 MiB minus environment overhead). Cleanup prompts can grow large when vocabulary/context/instruction files are sizable, so the transport layer must handle both small and large prompts:
+Small prompts use the argv shape above on macOS, capped at 256 KiB combined. Larger prompts use `claude -p ''` with the user prompt piped to stdin and the same system/model flags. Linux always uses stdin for the user prompt to avoid its per-argument size limit. No transport cache, transport probe protocol, or prompt tempfile is used.
 
-- **argv path (default).** Used when the combined `prompt + system-prompt` UTF-8 byte length is ≤ **256 KiB**. The threshold is well below `ARG_MAX` to leave headroom for environment variables and other args.
-- **Large-prompt fallback.** When the threshold is exceeded, the prompt is written to a temp file in the app's tempdir and handed to the Claude CLI via the transport selected by the Phase 0 mini-spec (see below). The selected transport is recorded in `app_meta.cleanup_prompt_transport` together with the verified `claude --version` string so subsequent launches reuse it without re-probing while the CLI version is unchanged. The temp file is removed via a `Drop` guard regardless of success, failure, or cancellation.
-- **Transport invalidation.** If the cached transport fails with the Phase-0-defined "unsupported transport" signature (for example unknown prompt-file flag, stdin mode rejected, or version mismatch), the app clears `app_meta.cleanup_prompt_transport`, records a diagnostic, and surfaces a Fix-dependencies self-test action. The next cleanup re-probes or falls back to the development-only transport path until the mini-spec is revalidated.
-- **Cancellation.** `tokio::process::Command::kill_on_drop(true)` ensures the child dies when the future drops. On user-initiated cancel, the supervisor sends `SIGTERM` to the entire process group (`-pid`) so forked subagents/MCP processes are also terminated. This requires the subprocess-was-spawned-as-its-own-process-group-leader guarantee from "Operational details" above. If the group has not exited within a default **2 seconds** (`cleanup.sigkill_after_ms` in the TOML settings file), the supervisor sends `SIGKILL` to the same group.
-- **Timeout.** The configured cleanup timeout (default 180 s, `cleanup.timeout_ms`) applies regardless of transport. On timeout, the cleanup is cancelled (same `SIGTERM`→`SIGKILL` sequence) and treated as a cleanup failure (raw-transcript fallback for normal cleanup; correction failure path for correction).
-
-#### Large-prompt transport mini-spec (Phase 0 deliverable, recorded here)
-
-Phase 0 **must** produce a written mini-spec for the chosen large-prompt transport and the mini-spec **must be recorded inline in this section** before Phase 2 begins implementation. Implementation reads from this design doc, not from external Phase 0 notes that may be lost or drift.
-
-The mini-spec records exactly:
-
-1. **Selected transport mechanism.** One of:
-   - `argv` (rejected for large prompts because of `ARG_MAX`),
-   - `prompt_file` — a CLI flag the installed `claude` binary supports for reading the prompt from a file (the exact flag name as verified against `claude --help` on the installed version), or
-   - `stdin` — piping the prompt body into the subprocess's standard input and using a separate flag to signal "read prompt from stdin" if the CLI requires it.
-
-2. **Exact argv shape used for the selected transport.** A literal command-line template, not a description. For example:
-
-   ```text
-   claude -p '' --tools "" --system-prompt <system-prompt> \
-     --strict-mcp-config --mcp-config '{"mcpServers": {}}' \
-     [--model <claudeModel>] --prompt-file <path-to-temp-file>
-   ```
-
-   (The above is *illustrative only*; Phase 0 fills in the actually-verified flag name and argv positioning before Phase 2 ships.)
-
-3. **Stdin behavior** — whether stdin is closed, piped with the prompt, or left as `/dev/null`.
-
-4. **Verified-against version.** The exact `claude --version` string the mini-spec was validated against, plus the date of validation. If the installed Claude CLI version on Alex's machine changes materially before Phase 2, the mini-spec is re-validated rather than assumed.
-
-5. **Failure detection.** How the Rust code detects "CLI doesn't support this transport" (e.g., parsing stderr for an unknown-flag message, or non-zero exit with a specific code) so the app degrades gracefully rather than blocking cleanup.
-
-Until the Phase 0 mini-spec is recorded above, Phase 2 may use a temporary stdin-pipe transport for development, but no V1 release is gated as ready until this section contains the verified mini-spec.
+The subprocess runner owns the leader, process group, stdin writer, and both readers under one absolute deadline and cancellation scope. Leader exit is insufficient while descendants hold pipes open. On cancellation or timeout, signal the group with SIGTERM, then SIGKILL after `cleanup.sigkill_after_ms` even if the leader already exited; pipe draining and reaping are bounded. Transport failures follow the pipeline's existing failure policy.
 
 Prompt inputs persisted with each session:
 
@@ -869,16 +633,9 @@ pub struct PersistedPromptInputs {
 }
 ```
 
-### Future impls (not v1; trait exists so they slot in)
-
-- `WhisperRsTranscription` — local Whisper for offline transcription.
-- `AnthropicApiCleanup` — direct Anthropic API to remove subprocess dependency.
-
----
-
 ## 7. Storage Schema
 
-SQLite at `~/Library/Application Support/voice-to-text/history.sqlite` (macOS) / `$XDG_DATA_HOME/voice-to-text/history.sqlite` (Linux).
+SQLite at `~/Library/Application Support/Shama/history.sqlite` (macOS) / `$XDG_DATA_HOME/shama/history.sqlite` (Linux).
 
 **Connection-init pragmas (run on every connection by the `tokio-rusqlite` pool initializer, not only at schema creation):**
 
@@ -956,8 +713,7 @@ CREATE UNIQUE INDEX idx_corrections_attempt ON corrections(correction_attempt_id
 
 -- Application metadata. Pure runtime/machine-detected state only.
 -- Used for: schema_version, last_active_project_id, last_session_id,
--- claude_path (auto-probed), cleanup_prompt_transport (Phase-0 result),
--- hotkeys_json (versioned binding map), launch_at_login_status.
+-- hotkeys_json (versioned binding map).
 -- User-facing preferences (retention, default project) live in preferences.toml.
 -- Operational tunables (timeouts, retry, server bind, prompt caps) live in
 -- settings.toml. Single source of truth per value.
@@ -984,53 +740,10 @@ Session/correction writes and the corresponding `app_meta.last_session_id` updat
 - `last_active_project_id` is the only persistent active-project source of truth.
 - `last_session_id` is updated after successful normal sessions and successful corrections; it stores the base session ID, not a correction ID.
 - On startup, invalid `last_active_project_id` resolves to `NULL`; invalid `last_session_id` disables correction until a new successful session exists.
-- `cleanup_prompt_transport` records the Phase-0-validated large-prompt transport (`argv`, `prompt_file`, or `stdin`) and the validated `claude --version` string used by the current installed Claude CLI.
 
 ### Query patterns
 
-- **Latest revision for a session.** Use a window function over `corrections` and `LEFT JOIN` to the session:
-  ```sql
-  WITH latest AS (
-    SELECT
-      session_id,
-      revised_clean_text,
-      ROW_NUMBER() OVER (
-        PARTITION BY session_id
-        ORDER BY created_at DESC, id DESC
-      ) AS rn
-    FROM corrections
-  )
-  SELECT
-    s.id,
-    COALESCE(latest.revised_clean_text, s.clean_text) AS latest_clean_text
-  FROM sessions s
-  LEFT JOIN latest ON latest.session_id = s.id AND latest.rn = 1
-  WHERE s.id = ?;
-  ```
-  The same window-function CTE drives the history-viewer query when a "latest revision" column is shown alongside session rows.
-- **History viewer.** `SELECT ... FROM sessions WHERE (?project_id IS NULL OR project_id = ?project_id) ORDER BY created_at DESC LIMIT ? OFFSET ?`, joined with the `latest` CTE above when a revised-text column is needed.
-- **Session detail with revisions.** Fetch session by id; fetch all corrections ordered ascending; render chain.
-- **Search.** `sessions.raw_text` and `sessions.clean_text` declare `COLLATE NOCASE` so direct `LIKE` against those columns is case-insensitive without per-query collation. To match a session whose *correction* text contains the term, use `EXISTS` rather than `JOIN`+`DISTINCT`:
-  ```sql
-  SELECT s.*
-  FROM sessions s
-  WHERE (?project_id IS NULL OR s.project_id = ?project_id)
-    AND (
-         s.raw_text   LIKE ?pattern ESCAPE '\'
-      OR s.clean_text LIKE ?pattern ESCAPE '\'
-      OR EXISTS (
-        SELECT 1 FROM corrections c
-        WHERE c.session_id = s.id
-          AND (c.instructions       LIKE ?pattern ESCAPE '\'
-            OR c.revised_clean_text LIKE ?pattern ESCAPE '\')
-      )
-    )
-  ORDER BY s.created_at DESC
-  LIMIT ? OFFSET ?;
-  ```
-  - `?pattern` is the user input with SQL `LIKE` metacharacters (`%`, `_`, `\`) escaped, then wrapped as `%input%`.
-  - The `correction_attempts` table is **not** searched in v1 (failed attempts are diagnostics, not user-discoverable content). Prompt/config snapshot JSON is also not searched even when retained.
-  - FTS5 (see below) replaces the `LIKE`+`EXISTS` shape when search grows slow.
+`history/queries.rs` owns the latest-revision rule and the shared paged History projection. Search includes raw text, original clean text, correction instructions, and revision text. Project filters distinguish all projects, no project, and a selected id. The collapsed list excludes configuration/prompt blobs and projects the serve path from `voice_json_path`. Expanded details load revisions separately. History and corrections use the same latest-revision SQL rule.
 
 ### Schema versioning: wipe-and-recreate
 
@@ -1045,21 +758,21 @@ Startup sequence:
    1. Close the database.
    2. Delete `history.sqlite`, `history.sqlite-wal`, and `history.sqlite-shm` if they exist.
    3. Recreate the database from the current schema and write the new `app_meta.schema_version`.
-   4. Post a notification informing the user that history was reset due to a schema change.
+   4. Post a notification saying that history and custom hotkeys were reset due to a schema change.
    5. If any delete step fails (e.g., filesystem error, file held open by another reader), take the startup-error path instead of partially deleting or partially recreating; surface the error in the Fix-dependencies panel.
 
 **Wipe scope (V1 — narrow reading, locked).** The user's directive *"all application state should be deleted and the database recreated"* is implemented as the **narrow** reading below: only the SQLite database (and its WAL/SHM) is deleted; Keychain credentials, registry, preferences, operational settings, and logs all survive so the user does not re-enter their OpenAI key or re-add projects on every schema bump. The broad reading (wipe Keychain + TOML files) was rejected as user-hostile for a schema-bump operation that the user did not initiate.
 
 | Deleted then recreated by wipe | Survives wipe untouched |
 |---|---|
-| `history.sqlite` | `~/Library/Application Support/voice-to-text/registry.toml` |
-| `history.sqlite-wal` | `~/Library/Application Support/voice-to-text/preferences.toml` |
-| `history.sqlite-shm` | `~/Library/Application Support/voice-to-text/settings.toml` |
+| `history.sqlite` | `~/Library/Application Support/Shama/registry.toml` |
+| `history.sqlite-wal` | `~/Library/Application Support/Shama/preferences.toml` |
+| `history.sqlite-shm` | `~/Library/Application Support/Shama/settings.toml` |
 | `sessions` rows (recreated empty) | Keychain entries (service `voice-to-text-gui`, account `openai`) |
-| `corrections` rows (recreated empty) | `tracing` log files |
+| `corrections` rows (recreated empty) | LaunchAgent stdout/stderr logs |
 | `correction_attempts` rows (recreated empty) | LaunchAgent plist |
 | `projects` cache rows (rebuilt from `registry.toml` at next sync) | App bundle / binary |
-| `app_meta` rows (recreated empty) | `instance.sock` (FR-G1.5 single-instance UDS) |
+| `app_meta` rows, including custom hotkey bindings (recreated empty) | `instance.sock` (FR-G1.5 single-instance UDS) |
 
 No automated migration or backup recovery path is provided in v1. Users who need to preserve history across schema changes must export it before upgrading; export tooling that produces a portable transcript dump is **not** in v1 scope.
 
@@ -1067,58 +780,28 @@ No automated migration or backup recovery path is provided in v1. Users who need
 
 The SQLite database holds the user's transcripts (`sessions.raw_text`, `sessions.clean_text`), refinement instructions, captured prompt inputs, captured config snapshots, and diagnostic error messages. Retention controls and a privacy disclosure are explicit:
 
-- **Plaintext-storage disclosure.** All transcript text in `sessions`, `corrections`, and `correction_attempts` is stored in **plaintext, unencrypted** in the SQLite file at the path noted at the top of this section. The OpenAI API key is the only sensitive value protected by an OS secure store (macOS Keychain) — transcripts are not. Setup surfaces this fact explicitly on first launch ("Your transcripts are saved to disk in plain text at <path> so you can browse history later. Use 'Clear history' or shorten the retention policy if this is not what you want."), and the Phase 4 history viewer links back to this disclosure.
+- **Plaintext-storage disclosure.** All transcript text in `sessions`, `corrections`, and `correction_attempts` is stored in **plaintext, unencrypted** in the SQLite file at the path noted at the top of this section. The OpenAI API key is the only sensitive value protected by an OS secure store (macOS Keychain) — transcripts are not. Setup surfaces this fact explicitly on first launch ("Your transcripts are saved to disk in plain text at <path> so you can browse history later. Use 'Clear history' or shorten the retention policy if this is not what you want."), The History footer displays the same resolved storage path.
 - **File permissions.** The SQLite database and its `-wal` / `-shm` siblings are created with owner-only permissions (`0600`) where the platform permits it. The OpenAI API key is held in Keychain, never in SQLite.
-- **No encryption at rest in v1.** Adding SQLCipher or equivalent is a future opt-in; the v1 stance is "if you would not want the file at the disclosure path to leak, use a short retention policy or Clear History."
+- **No encryption at rest in v1.** The current stance is "if you would not want the file at the disclosure path to leak, use a short retention policy or Clear History."
 - **Delete-session** removes a single `sessions` row and its dependent `corrections` / `correction_attempts` rows (FK `ON DELETE CASCADE`).
-- **Clear-history** deletes all rows in `sessions`, `corrections`, `correction_attempts`, and rotates the `tracing` log file. It resets `app_meta.last_session_id` and keeps `projects` registry cache rows.
+- **Clear-history** deletes all rows in `sessions`, `corrections`, and `correction_attempts`. It resets `app_meta.last_session_id` and keeps `projects` registry cache rows.
 - **Retention policy** (`preferences.toml` `retention.*`, since retention is a user preference and not an operational tunable) supports only `mode = "forever" | "age" | "count"` plus `max_age_days` and `max_sessions`. Default is `forever`. The retention sweep runs at startup and once per day while running; it never deletes the most recent successful session if doing so would empty correction support, unless the user explicitly clears history.
-- **Audio is never stored** in v1. A future opt-in feature is required to retain WAV blobs (deferred — § 12).
-
-### FTS5 (deferred)
-
-The escaped-LIKE search in § Query patterns is sufficient until the `sessions` row count grows large or the user reports perceptible search lag. The trigger threshold for migrating to FTS5 is **either** (a) `sessions` row count exceeds **5,000**, **or** (b) measured p95 search latency exceeds **100 ms** on Alex's machine. Either condition triggers a future minor-release task that adds the virtual tables and content-sync triggers below:
-
-```sql
-CREATE VIRTUAL TABLE sessions_fts USING fts5(
-  raw_text, clean_text, content='sessions', content_rowid='id'
-);
-CREATE VIRTUAL TABLE corrections_fts USING fts5(
-  instructions, revised_clean_text, content='corrections', content_rowid='id'
-);
--- + INSERT/UPDATE/DELETE triggers on sessions and corrections to keep FTS in sync
--- + a one-shot backfill on first run after the FTS5 schema bump
-```
-
-Adding FTS5 is a `schema_version` bump and therefore triggers the wipe-and-recreate path. The retention disclosure already warns the user that schema bumps wipe history; v1 does not create automatic pre-wipe database backups.
-
----
+- **Audio is never stored** in v1. There is no audio-retention setting.
 
 ## 8. Platform Trait Surface
 
-The egui layer never calls platform APIs directly. All platform behavior is mediated by these traits. v1 implements only the macOS variants. Traits may be implemented by a proxy that sends commands to a main-thread owner; the raw platform handle itself does not need to be `Send`.
+Native UI operations run on the eframe thread. Worker-side platform behavior uses the traits below. eframe owns viewports directly. macOS supplies hotkeys, notifications, sound, and launch-at-login; Ubuntu uses the common clipboard and Unix single-instance implementation, and explicitly reports unavailable global-hotkey and launch-at-login capabilities. Traits may be implemented by a proxy that sends commands to a main-thread owner; the raw platform handle itself does not need to be `Send`.
 
 ```rust
 pub trait HotkeyBackend: Send + Sync {
     fn register(&mut self, id: HotkeyId, accel: Accelerator) -> Result<()>;
     fn unregister(&mut self, id: HotkeyId);
     fn events(&self) -> broadcast::Receiver<HotkeyEvent>;
-}
-
-pub trait OverlayBackend: Send + Sync {
-    fn prepare_indicator(&self, cfg: IndicatorConfig) -> Result<OverlayHandle>; // create hidden/prewarmed viewport
-    fn show(&self, handle: &OverlayHandle) -> Result<()>;
-    fn update(&self, handle: &OverlayHandle, state: IndicatorState);
-    fn dismiss(&self, handle: OverlayHandle);
+    fn arm(&self) -> HotkeyAccess;
 }
 
 pub trait ClipboardBackend: Send + Sync {
     fn set_text(&self, s: &str) -> Result<()>;
-}
-
-pub trait AutoInsertBackend: Send + Sync {
-    fn supported(&self) -> bool;          // v1 macOS impl returns false (not implemented)
-    fn insert_text(&self, s: &str) -> Result<()>;
 }
 
 pub trait LaunchAgentBackend: Send + Sync {
@@ -1152,13 +835,11 @@ pub enum FeedbackSoundEvent {
 
 | Trait | macOS impl | Linux X11 impl (best-effort) |
 |---|---|---|
-| `HotkeyBackend` | `global-hotkey` (Carbon-style) | `global-hotkey` (X11) |
-| `OverlayBackend` | Prewarmed egui viewport wrapped in `NSPanel` via `objc2`, validated by Phase 0 spike | egui viewport with `always_on_top` + `decorations(false)` + `transparent(true)` |
+| `HotkeyBackend` | NSEvent monitor, with Input Monitoring status returned by `arm()` | Explicitly unsupported; use recording UI |
 | `ClipboardBackend` | `arboard` | `arboard` |
-| `AutoInsertBackend` | stub (`supported() == false`) | stub |
-| `LaunchAgentBackend` | launchd plist writer at `~/Library/LaunchAgents/com.alexhuppert.voice-to-text.plist` (label finalized at codesign, see FR-G1.2) | systemd user unit (out of v1 scope unless trivial) |
-| `NotificationBackend` | `UserNotifications` via `objc2` (or `notify-rust` if simpler) | `notify-rust` |
-| `FeedbackSoundBackend` | `AudioServicesPlaySystemSoundID` via `objc2` (built-in macOS sounds, no bundled assets) | Best-effort `notify-rust` sound; otherwise no-op stub |
+| `LaunchAgentBackend` | launchd plist writer | Explicitly unsupported |
+| `NotificationBackend` | `notify-rust` via concrete main-thread delivery | `notify-rust` |
+| `FeedbackSoundBackend` | NSSound pool with system-alert fallback | No-op best-effort feedback |
 
 ---
 
@@ -1185,10 +866,11 @@ pub enum FeedbackSoundEvent {
    - Transitions `Transcribing → Cleaning` (indicator updates).
    - Calls `CleanupBackend::clean`.
 7. On cleanup outcome:
-   - If `CleanupOutcome::Ok`, writes `sessions.status = 'ok'`.
-   - If `CleanupOutcome::Fallback`, writes `sessions.status = 'cleanup_fallback'`, `clean_text = raw_text`, `cleanup_fallback = 1`, and persists the error message.
-   - Updates `app_meta.last_session_id`.
-   - Sets clipboard.
+   - If cleanup success, writes `sessions.status = 'ok'`.
+   - If normal-cleanup failure, writes `sessions.status = 'cleanup_fallback'`, `clean_text = raw_text`, `cleanup_fallback = 1`, and persists the error message.
+   - Sets clipboard independently of saving history; events report whether copying succeeded.
+   - Updates `app_meta.last_session_id` only after a successful history write.
+   - Retains produced text in a result window if both clipboard delivery and history saving fail.
    - Transitions `Cleaning → Idle`; indicator dismisses.
 8. On transcription failure or cancellation: record `status = 'transcribe_failed'` or `status = 'cancelled'` when enough metadata exists, notification, transition to `Idle`, indicator dismisses, `last_session_id` preserved.
 
@@ -1205,12 +887,12 @@ pub enum FeedbackSoundEvent {
 ### 9.3 History viewer
 
 1. User presses the history hotkey (`Control+Option+V` by default) or clicks tray "History".
-2. Actor receives `Command::OpenHistory` → spawns history viewport (if not already open).
-3. Viewport queries `sessions` with pagination, virtualizes rows.
-4. Per-row "copy cleaned" / "copy raw" → calls `ClipboardBackend::set_text` via the actor.
+2. Actor admits `Command::OpenHistory` only in Idle and emits `HistoryRequested`; the UI opens the viewport.
+3. Viewport queries the shared History projection with search/filter and pagination, virtualizes rows, and offers Load more beyond each 100-row page. Query generations discard stale responses.
+4. Per-row "copy cleaned" / "copy raw" → calls the injected clipboard service and surfaces delivery errors.
 5. Copy actions do **not** update `last_session_id`; correction of arbitrary historical rows is deferred.
 6. Expanding a row fetches that session's `corrections` chain.
-7. Search input filters by escaped case-insensitive `LIKE` across raw, clean, correction instruction, and revised text (later FTS5).
+7. Search input filters by escaped case-insensitive `LIKE` across raw, clean, correction instruction, and revised text.
 
 ### 9.4 Correction (in scope for v1)
 
@@ -1233,7 +915,7 @@ Initiated when `app_meta.last_session_id` points to a valid session.
    - On success: transcribed text is pre-filled into the typed-instructions field; user can edit before submitting.
 6. On submit:
    - Actor transitions to `Correcting::Cleaning`.
-   - Calls `CleanupBackend::clean` with `CleanupInput { raw_transcript: <original raw>, config_snapshot: <original snapshot>, prior_clean: <latest revision>, refinement_instructions: Some(...) }`.
+   - Assembles one `PreparedCleanup` from the original snapshot, original raw text, latest revision, and refinement instructions, then passes it to `CleanupBackend::clean`.
 7. On cleanup success:
    - Inserts `corrections` row linked to original `session_id`.
    - Updates `app_meta.last_session_id` to the original session ID.
@@ -1255,142 +937,30 @@ Initiated when `app_meta.last_session_id` points to a valid session.
 |---|---|---|
 | Idle RAM | ≤ 40 MB | `vmmap <pid>` post-launch + 10 min idle |
 | Idle CPU | ≤ 0.1% | Activity Monitor 60s sample |
-| Hotkey → audio capture active | ≤ 30 ms | `tracing` span at hotkey event → first captured sample. Requires prewarmed audio stream or an approved revised target from Phase 0. |
-| Recording state → indicator visible | ≤ 50 ms | `tracing` span at state transition → first visible frame. Requires hidden/prewarmed indicator viewport or an approved revised target from Phase 0. |
+| Hotkey → audio capture active | ≤ 30 ms | `tracing` span at hotkey event → first captured sample. Measure on the target device. |
+| Recording state → indicator visible | ≤ 50 ms | `tracing` span at state transition → first visible frame. Measure on the target window system. |
 | Binary size | ≤ 25 MB | `ls -l target/release/voice-to-text-gui` after `strip` |
 | Indicator update latency | ≤ 100 ms after state change | `watch` state update → viewport render |
 
 End-to-end latency from "stop recording" to "clipboard ready" is dominated by network API calls (OpenAI transcription + Claude CLI cleanup). Rust is protecting idle footprint, responsiveness, and reliability — not making the API calls themselves faster.
 
-Idle RAM and binary size are budget targets validated during Phase 0. They do not by themselves force an architecture change unless measured values exceed the budget by a material margin after release-mode optimization.
+Idle RAM and binary size are release measurement targets. They do not by themselves force an architecture change unless measured values exceed the budget by a material margin after release-mode optimization.
 
 ---
 
-## 11. Phasing
+## 11. Delivery scope
 
-Each phase is independently shippable.
-
-### Phase 0 — Risk spike
-- Validate eframe multi-viewport + macOS `NSPanel` wrapping. If brittle, choose a documented fallback before Phase 2.
-- Validate `NSPanel` status-bar-level behavior across fullscreen apps, Spaces, display changes, and shielding-window contexts; if the panel cannot reliably stay visible without stealing focus, choose a documented overlay fallback before Phase 2.
-- Validate the `tray-icon` crate against current target macOS versions and NSStatusBar behavior from a codesigned/notarized app launched by launchd.
-- Measure the final single-instance UDS path byte length on macOS and Linux and verify it fits each platform's `sockaddr_un.sun_path` limit with room for the socket filename.
-- Validate LaunchAgent environment and `claude` subprocess resolution from a codesigned/notarized app context, including PATH handling and the cleanup transport mechanism.
-- Validate `tokio::process::Command::pre_exec` + `libc::setsid()` / `setpgid()` process-group setup under a Tokio runtime, because process-group cancellation is load-bearing for `claude` child cleanup.
-- **Produce the large-prompt transport mini-spec and record it inline in § 6** ("Large-prompt transport mini-spec"). This includes the selected transport, the exact argv shape, stdin behavior, the verified Claude CLI version string, and the failure-detection strategy. Phase 2 reads from § 6, not from Phase 0 notes.
-- Validate the representative macOS main-thread surface in one codesigned bundle launched by launchd: tray menu open/close, NSPanel show/hide, UserNotifications post, Keychain read, `claude` subprocess spawn, and a `FeedbackSoundBackend::play` call without thread-affinity panics or main-thread stalls.
-- Prototype prewarmed indicator and the configured-but-not-armed `cpal` stream (NFR-G3); measure hotkey-to-audio and state-to-visible-indicator latency on real macOS hardware (Apple Silicon).
-- **Microphone-active indicator check (privacy-critical).** Confirm that macOS's orange microphone-active indicator dot in the menu bar does **not** appear while the `cpal` stream is constructed-but-not-armed (`stream.play()` not yet called). The indicator must only light up at the moment recording actually starts. If the indicator appears during the prewarmed state, the configured-but-not-armed strategy is rejected and an alternative latency strategy (e.g., open-on-hotkey with measured latency) must be evaluated before Phase 2.
-- **Notched-display indicator check.** On a real notched MacBook Pro display, confirm the indicator anchor respects `NSScreen.safeAreaInsets.top` (FR-G3.5) and is not clipped/obscured by the notch across orientation changes and external display attach/detach.
-- Build release binary with LTO/strip and measure **realistic** idle RAM/CPU/binary size, including the prewarmed indicator viewport and configured-but-not-armed audio stream actually loaded (not a minimal Hello-World). Record the measured baseline so NFR-G1/NFR-G5 budgets can be confirmed or revised with data.
-
-**Phase 0 authority — explicit scope:**
-
-Phase 0 **may** revise (with a written rationale recorded in the spec):
-- The `OverlayBackend` strategy. Acceptable fallbacks include raw winit/AppKit indicator window, **Slint or GPUI for the indicator viewport only** (single-process, indicator only — the rest of the UI stays in egui), or a revised overlay primitive. The single-process and no-internal-daemon/UI-IPC commitments are preserved.
-- The NFR-G3 / NFR-G4 latency targets — replacing the 30 ms / 50 ms numbers with measured-and-justified values.
-- The NFR-G1 RAM budget — replacing the 40 MB ceiling with a measured-and-justified value.
-- The NFR-G5 binary-size budget — replacing the 25 MB ceiling with a measured-and-justified value.
-- The cleanup transport mechanism (`--prompt-file` vs stdin streaming, § 6).
-
-Phase 0 **may not** reopen:
-- The implementation language (Rust).
-- The GUI library family for non-indicator UI (eframe/egui).
-- The single-process architecture, no-internal-daemon/UI-IPC commitment, or no-second-language commitment.
-- The v1 cleanup backend (Claude CLI subprocess, locked by user answer Q2).
-- The v1 transcription backend (OpenAI `gpt-4o-transcribe`, locked by inheritance from the TS CLI).
-- The `voice.json` schema reuse (locked by user answer Q1).
-
-**Exit criteria:** macOS overlay/tray/notification/Keychain/subprocess path has a known viable implementation in a launchd-launched app bundle; latency, footprint, and binary-size targets are either confirmed or explicitly revised with measurement notes recorded in this section.
-
-### Phase 1 — Headless Rust core (parity)
-- Audio capture (cpal) → WAV (hound) → OpenAI transcribe → Claude CLI cleanup → clipboard.
-- Reads existing `voice.json` from cwd only as a temporary Phase-1 harness; this does not reintroduce cwd coupling into the resident app architecture.
-- Parses every current `voice.json` key per § 4.0.1.
-- Writes `sessions` rows to SQLite with status and persisted prompt inputs/config snapshot; Phase-1 harness rows use `project_id = NULL`.
-- No UI yet (logs to stderr).
-- **Exit criteria:** behaves like the existing TS CLI's clipboard mode end-to-end, run as a CLI subcommand for testing.
-
-### Phase 2 — macOS resident app
-- `eframe` shell, tray icon, recording indicator (NSPanel), launchd plist.
-- **Lock the LaunchAgent label** (FR-G1.2). Once chosen here, it cannot change without a documented breaking upgrade.
-- Global record hotkey drives Phase-1 pipeline.
-- Indicator shows elapsed time, phase label, `(no project)`. Notch-aware anchor (FR-G3.5).
-- Minimal Setup surface: first-launch wizard, Fix-dependencies panel, Rebind panel, microphone/Input Monitoring/notification handling, OpenAI key entry, `claude` path/self-test, launch-at-login status, and the plaintext-storage disclosure (§ 7 History retention).
-- User-visible cancel for processing jobs and for in-progress `Recording` (discard semantics per FR-G3.6).
-- Single-instance via Unix-domain socket (FR-G1.5).
-- `FeedbackSoundBackend` macOS impl wired to recording-start, recording-stop, and cleanup-fallback events (§ 6 sound mapping; honors per-project `beepEnabled`).
-- TOML settings file parser with compiled-in defaults for all configurable tunables (§ 4.0.3, FR-G5.7, FR-G5.11, § 5.5, § 6), plus the `preferences.toml` parser.
-- Dev-loop docs: a short note in the project README/CONTRIBUTING-style file explaining how to run `cargo run` against the LaunchAgent (`launchctl unload`/`load` of the plist) so contributors are not blocked by the single-instance socket.
-- **Exit criteria:** Launches at login. Hotkey works system-wide or Setup/Rebind explains why it cannot. Indicator appears and dismisses correctly, anchored correctly on a notched display. `beepEnabled = true` produces feedback sounds; `beepEnabled = false` is silent. Permission/dependency failures produce actionable UI/notifications. A second launch does not start a second resident process and reports a usable message to a developer running `cargo run`. The LaunchAgent label is recorded in the spec and the codebase, identical between the two.
-
-### Phase 3 — Project registry + switching
-- `registry.toml` reader.
-- SQLite `projects` table sync.
-- Voice.json cache with mtime invalidation.
-- Tray menu: project radio list, set-active.
-- Active project persisted in SQLite `app_meta`.
-- Indicator shows active project name.
-- `RecordingJob` carries `RecordingConfigSnapshot`.
-- **Exit criteria:** Multiple projects registered; switching is one click; mid-recording switch does not corrupt result.
-
-### Phase 4 — History viewer + shell-command mode + HTTP server
-- Hotkey + tray-menu opens viewport.
-- Virtualized list, per-row copy, expand-to-detail, project filter.
-- Escaped case-insensitive `LIKE` search across raw, clean, instructions, and revisions.
-- Delete-session, clear-history, storage-path display, and retention policy.
-- **Shell-command mode (FR-G11)**: shell-record hotkey wired to a shell-mode `RecordingConfigSnapshot`; shell-mode prompt set assembly; sessions written with `mode = 'shell'`; history badge/filter for shell rows.
-- **HTTP server mode (FR-G10)**: in-process Axum/Hyper server on the same Tokio runtime; endpoint paths/defaults match TS `serve` except for the documented breaking `POST /transcribe` response-shape change; bind address/port configurable via TOML; sessions written with `mode = 'serve'`; concurrent operation with hotkeys validated.
-- **Exit criteria:** Browsing 1000+ rows is smooth; copy buttons work; project filter/search works; retention operations work. Shell-mode hotkey produces a `mode = 'shell'` session with clipboard output. HTTP server accepts a recording request while a hotkey-initiated recording is idle, and refuses to start a second recording while one is in flight.
-
-### Phase 5 — Correction mode (incl. voice refinement)
-- Correction hotkey + correction viewport.
-- Typed and dictated refinement instructions.
-- Multi-step refinement (including against shell-mode and serve-mode sessions).
-- `corrections` rows linked to sessions; history viewer renders chain.
-- **Exit criteria:** Can correct a result with typed instructions; can correct with dictated instructions; can correct a correction; can correct a shell-mode or serve-mode session.
-
-### Phase 6 — Polish
-- Settings window (hotkey rebind for all configurable hotkeys, default project, retention controls, etc.).
-- Polished permissions onboarding (mic + Input Monitoring) with helpful explainer screens.
-- Robust error notifications.
-- Diagnostic bundle generation.
-- Codesign + notarize pipeline for distribution.
-- TS CLI retirement: distribute Rust app as the only supported install path; remove TS install instructions from documentation.
-
-### Phase 7 — Linux X11 (optional)
-- Implement Linux variants of `HotkeyBackend`, `OverlayBackend`, `LaunchAgentBackend`.
-- Only if it does not require architectural compromises on the macOS path.
-- Wayland remains out of scope.
-
----
-
-## 12. Open Items (deferred or TBD)
-
-| Item | Deferred to |
-|---|---|
-| Exact UI design of each viewport (layout, typography, color, dimensions, motion). | Separate UI design phase (per Alex's instruction). |
-| Full settings UI schema beyond required v1 controls. | Phase 6. |
-| Audio retention as opt-in feature (storing WAV alongside sessions). | Future. |
-| FTS5 full-text search. | When `LIKE` becomes too slow. |
-| Direct Anthropic API cleanup (replacing subprocess). | Behind `CleanupBackend` trait, post-v1. |
-| Local Whisper transcription. | Behind `TranscriptionBackend` trait, post-v1. |
-| Auto-insert at cursor. | Behind `AutoInsertBackend` trait, post-v1. |
-| Wayland Linux support. | Indefinite. |
-| Multi-device history sync. | Out of project scope. |
-| **Update strategy** — auto-update channel (Sparkle / built-in updater / Homebrew cask only), signing/notarization pipeline integration, rollback story, telemetry-free update check. | Phase 6 (codesign + notarize) packaging design. |
-
----
+The implementation covers the resident macOS app and a reduced Ubuntu desktop mode with recording controls, clipboard, Unix single-instance behavior, and the HTTP service. Global hotkeys and launch-at-login are explicitly unavailable on Ubuntu. Audio retention, sync, auto-insert, alternate model providers, diagnostic bundles, and automatic updates have no placeholder contracts in this specification.
 
 ## 13. Locked User Decisions (this conversation)
 
 | # | Question | Decision |
 |---|---|---|
 | Q1 | Reuse existing TS prompts and vocabulary format, or redesign? | **Reuse verbatim for v1.** No `voice.json` schema changes. |
-| Q2 | Cleanup backend on day 1: subprocess to Claude CLI or direct Anthropic API? | **Shell out to Claude CLI** using the exact current invocation contract. Direct API behind trait, later. |
+| Q2 | Cleanup backend on day 1: subprocess to Claude CLI or direct Anthropic API? | **Shell out to Claude CLI** using the exact current invocation contract.  |
 | Q3 | Correction input: typed only, or typed + voice? | **Voice corrections in scope for v1.** Nested recording flow with editable transcribed-instruction text. |
 | Q4 | Indicator project name display? | **Always visible** (dim text) so the active project is never ambiguous. |
-| Q5 | Auto-insert in v1? | **No.** Clipboard-only output. Trait exists for future opt-in. |
+| Q5 | Auto-insert in v1? | **No.** Clipboard-only output. |
 
 ---
 
@@ -1403,7 +973,7 @@ Phase 0 **may not** reopen:
 | SQLite is mandatory | Required for history, corrections, attempts, and app metadata. Schema changes wipe-and-recreate (§ 7) rather than migrate. |
 | `app_meta` is authoritative for active project and last session | Avoids split-brain between JSON state files and SQLite. |
 | Current TS prompt formats are behavior contracts | Preserves known cleanup/transcription behavior for v1. |
-| Phase 0 must validate macOS overlay/subprocess/performance assumptions | Prevents Phase 2 from depending on unproven AppKit/LaunchAgent behavior. |
+| Native capability verification | On-device release checks cover permissions, overlays, audio, and performance; unit tests do not establish these hardware-dependent claims. |
 
 ---
 
@@ -1419,7 +989,7 @@ Phase 0 **may not** reopen:
 | FR6 (feedback) | Visible indicator pill replaces terminal status. **Beeps are supported in v1** via `FeedbackSoundBackend` (§ 8) using built-in macOS system sounds — no bundled audio assets; per-project `beepEnabled` (default true, matches TS CLI) gates playback. Error and notification sounds remain routed through `NotificationBackend`. |
 | FR7 (config) | Per-project `voice.json` parsed verbatim per § 4.0.1, including shell-mode keys. CLI-arg layer obsolete for individual recordings. Active project replaces cwd-based resolution. |
 | FR8 (lifecycle) | Background app via launchd. Tray icon replaces ready-message. The Rust GUI fully replaces the TS CLI; there is no parallel CLI install path. |
-| FR9 (server mode) | **In scope for v1.** The single resident GUI process hosts the existing `serve` HTTP API behavior (FR-G10) in-process alongside global hotkeys. The Rust server keeps TS-compatible endpoint paths, request fields, status-code classes, CORS defaults, and default bind. **Intentional breaking change:** `POST /transcribe` no longer returns `{ "text": "<cleaned text>" }`; it returns `{ "rawText", "cleanText", "status", "sessionId" }`, and clients must read `cleanText`. `GET /health` remains additive-compatible with TS by preserving `status` and `version` while adding `activeJob`. The TS `serve` subcommand is retired with the rest of the TS CLI. |
+| FR9 (server mode) | **In scope for v1.** The single resident GUI process hosts the existing `serve` HTTP API behavior (FR-G10) in-process alongside global hotkeys. The Rust server keeps TS-compatible endpoint paths, request fields, status-code classes, CORS defaults, and default bind. **Intentional breaking change:** `POST /transcribe` no longer returns `{ "text": "<cleaned text>" }`; it returns `{ "rawText", "cleanText", "status", "sessionId", "historySaved" }`, and clients must read `cleanText`. `GET /health` remains additive-compatible with TS by preserving `status` and `version` while adding `activeJob`. The TS `serve` subcommand is retired with the rest of the TS CLI. |
 | FR10 (installer) | Rust-side: codesigned `.app` bundle, launchd plist install on first run, permissions onboarding. |
 | Shell-command mode | **In scope for v1** (FR-G11). Shell-mode `voice.json` keys (`shellContextFile`, `shellVocabularyFile`, `shellInstructionsFile`, `shellClaudeModel`) are honored. |
 
@@ -1444,33 +1014,13 @@ Testing is layered to match the resident-app architecture: deterministic actor t
 
 ### 16.1 State-actor unit tests
 
-The state actor exposes deterministic `Command`-in / `(AppState, Vec<UiEvent>)`-out transitions. Tests are written as state-machine traces with mocked backends:
-
-```rust
-#[tokio::test]
-async fn record_transcribe_clean_happy_path() {
-    let mut harness = StateActorHarness::with_mocks()
-        .transcription(FakeTranscriber::ok("hello world"))
-        .cleanup(FakeCleanup::ok("Hello, world."))
-        .build();
-
-    harness.send(Command::StartRecording).await;
-    harness.assert_state(matches!(_, AppState::Recording { .. }));
-    harness.send(Command::StopRecording).await;
-    harness.run_until_idle().await;
-
-    harness.assert_state_idle();
-    let session = harness.last_session().expect("session written");
-    assert_eq!(session.status, "ok");
-    assert_eq!(session.clean_text.as_deref(), Some("Hello, world."));
-}
-```
+Colocated tests use the actor, FakeCapture ring producer, fake network/process backends, and a real temporary SQLite store. Production composition tests cover catalog refresh followed by a selected-project recording, one-time notification delivery, exact prepared prompts, and store-backed search before revision expansion.
 
 Coverage targets:
 
 - Every state transition in § 5.3 (including all four `Correcting::*` sub-states).
 - Every cancel path (FR-G3.6, FR-G9.x) — verify state-specific persistence: cleanup cancellation writes `cleanup_fallback`, pre-attempt correction cancel writes no row, and post-attempt correction cancel writes a cancelled `correction_attempts` row.
-- Cleanup outcome mapping: normal cleanup `CleanupOutcome::Ok` writes `status = 'ok'`; normal `CleanupOutcome::Fallback` writes `status = 'cleanup_fallback'` plus diagnostic error; correction `CleanupOutcome::Failed` writes `correction_attempts.status = 'cleanup_failed'`, writes no `corrections` row, leaves clipboard/latest revision unchanged, and keeps the correction UI retryable.
+- Cleanup outcome mapping: normal cleanup success writes `status = 'ok'`; normal cleanup failure writes `status = 'cleanup_fallback'` plus diagnostic error; correction cleanup failure writes `correction_attempts.status = 'cleanup_failed'`, writes no `corrections` row, leaves clipboard/latest revision unchanged, and keeps the correction UI retryable.
 - Recording-config-snapshot stability across mid-flight project switches (FR-G4 / § 5.4).
 - Correction multi-step (latest-revision pre-fill, FR-G7.2.a; vocabulary reuse, FR-G7.5.a).
 - Hotkey ignore semantics during non-`Idle` states (§ 5.3 hotkey table).
@@ -1484,8 +1034,8 @@ There is no migration system to test (§ 7 wipe-and-recreate). The integration t
 3. **Version mismatch wipe.** Seed a database with sessions/corrections/correction_attempts/projects rows under schema version `N`, then run startup against a binary built for schema version `N+1`. Assert that:
    - The `history.sqlite`, `history.sqlite-wal`, and `history.sqlite-shm` files are deleted, not renamed aside.
    - A new database is created with `app_meta.schema_version = N+1` and the new schema.
-   - The `projects` registry cache, OpenAI Keychain entry, and `registry.toml` are untouched.
-   - A user-facing notification was produced indicating history was reset.
+   - Credentials and TOML files remain untouched; the projects cache is rebuilt from the registry and custom hotkeys return to defaults.
+   - A user-facing notification says history and custom hotkeys were reset.
 4. **Wipe failure handling.** Simulate a filesystem error during wipe (e.g., file held open by another reader) and assert the startup error path is taken instead of partial deletion.
 
 ### 16.3 Prompt-assembly snapshot tests against TS CLI vectors
@@ -1497,7 +1047,7 @@ To enforce parity with the TS CLI cleanup prompt (the § 6 contract), the test s
 
 Rust tests load each vector, run the Rust prompt assembly, and assert byte-for-byte equality with the expected output. Any prompt drift requires both an explicit fixture update **and** a documented behavior note in this design's § 14 PRD-mapping table.
 
-At least one vector must exceed the 256 KiB argv threshold to exercise and lock the large-prompt transport path selected in Phase 0.
+At least one vector must exceed the 256 KiB argv threshold to exercise and lock the large-prompt stdin transport path.
 
 ### 16.4 Audio pipeline unit tests
 
@@ -1517,12 +1067,12 @@ Because the V1 GUI intentionally keeps the TS `serve` endpoint paths/defaults wh
 1. **`GET /health`** returns `200` with `{ "status": "ok", "version": "...", "activeJob": null }` when idle.
 2. **`OPTIONS /transcribe`** preflight returns the headers enumerated in FR-G10.3.
 3. **`POST /transcribe` missing `audio`** returns `400` with `{ "error": "..." }`; no session row written.
-4. **`POST /transcribe` happy path** (mocked backends `ok`) returns `200` with `{ "rawText", "cleanText", "status": "ok", "sessionId" }`; it intentionally does **not** return the legacy `{ "text": ... }` success shape. Session written with `mode = 'serve'`, `status = 'ok'`.
+4. **`POST /transcribe` happy path** (mocked backends `ok`) returns `200` with `{ "rawText", "cleanText", "status": "ok", "sessionId", "historySaved": true }`; it intentionally does **not** return the legacy `{ "text": ... }` success shape. Session written with `mode = 'serve'`, `status = 'ok'`.
 5. **`POST /transcribe` cleanup-fallback** (mocked cleanup fails) returns `200` with `status: "cleanup_fallback"`; session written with `status = 'cleanup_fallback'`.
 6. **`POST /transcribe` transcription failure** (mocked transcription fails) returns `5xx` with `{ "error": "...", "status": "transcribe_failed" }`; session written with `status = 'transcribe_failed'`.
 7. **`POST /transcribe` while pipeline active** (drive state to `Transcribing` via a separate channel; issue HTTP request) returns `409` with `{ "error": "...", "state": "Transcribing" }`; no second session is written.
 8. **Hotkey rejects while serve-initiated pipeline is active** — symmetric: drive a serve request to in-flight, then simulate a hotkey press, assert it is ignored with the § 5.3 notification.
-9. **Temp-file cleanup** — after success, error, and cancellation, no temp WAVs remain in the app's tempdir (matches NFR-G8).
+9. **Storage failure and cancellation.** Produced text still returns HTTP 200 with null sessionId and false historySaved when saving fails. Cancellation during transcription returns 500; cancellation during cleanup returns 200 with raw-text fallback.
 10. **`projectPath` resolution** — request with a registered-project path uses the registry's `voice.json`; request with an unregistered path resolves `voice.json` at that path as a per-request snapshot without mutating the registry and writes `sessions.project_id = NULL`.
 11. **`serve.enabled = false`** — server does not bind; `GET /health` returns connection-refused; hotkeys still work.
 12. **Default-port collision with legacy TS `serve`** — when binding the default port fails and `GET /health` on that port returns the legacy TS shape, the Fix-dependencies diagnostic says "legacy TS serve is already running on this port" rather than the generic bind-failure message.
@@ -1531,7 +1081,7 @@ If TS `serve` adds endpoints or fields post-V1, fixtures are updated and § 14 r
 
 ### 16.5 Manual release checklist
 
-Versioned at `tests/manual/RELEASE_CHECKLIST.md`, updated alongside Phase 6 polish. Covers behavior outside CI's reach:
+Versioned at `tests/manual/RELEASE_CHECKLIST.md`, updated when native behavior changes. Covers behavior outside CI's reach:
 
 - Hotkey conflict handling (e.g., default accelerator already claimed by another app or denied by Input Monitoring) → FR-G2.8 rebind panel works.
 - Press-to-toggle sanity (FR-G2.1) on a real keyboard.
@@ -1540,7 +1090,14 @@ Versioned at `tests/manual/RELEASE_CHECKLIST.md`, updated alongside Phase 6 poli
 - Microphone permission denied → notification + Settings deep-link works.
 - Input Monitoring permission denied → hotkey registration failure UI (FR-G2.8) works.
 - Notarization smoke test on a clean macOS account (Gatekeeper accepts the launch).
-- Diagnostic-bundle generation (§ 5.8) produces a complete zip with log file, `app_meta`, registry metadata, and recent error rows.
 - HTTP server (FR-G10) accepts a `serve` API request while a hotkey-initiated recording is idle, and refuses concurrent recording attempts cleanly.
 - Shell-command-mode hotkey (FR-G11) records, transcribes with shell-mode vocabulary, cleans with shell-mode prompt set, and produces a `mode = 'shell'` session in history.
 - Schema-version mismatch on launch (simulate by bumping the embedded version) wipes `history.sqlite` and notifies the user without crashing.
+
+## Design review decisions (October 2026)
+
+- History is disposable. Produced clipboard/HTTP text survives failed history writes; `last_session_id` changes only after a successful save. A failed clipboard write never produces a copied toast.
+- Schema wipes may reset hotkey bindings. The reset notice explicitly says that history and custom hotkeys were reset; credentials, registry, and TOML preferences remain intact.
+- History search, project filtering, and latest-revision selection belong to the store and cover all sessions through bounded pages, independently of row expansion. Removed project names come from the synchronized catalog.
+- History opens only after actor admission. Record hotkeys send a toggle command; the actor resolves it against its actual phase. Project switches and readiness updates remain valid during stage awaits.
+- Default project is used only when no saved active selection exists; an explicitly saved no-project selection survives restart. Retention runs at startup and daily and protects the current correction target.

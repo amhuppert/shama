@@ -72,8 +72,8 @@ CREATE UNIQUE INDEX idx_corrections_attempt ON corrections(correction_attempt_id
 
 -- Application metadata. Pure runtime/machine-detected state only.
 -- Used for: schema_version, last_active_project_id, last_session_id,
--- claude_path (auto-probed), cleanup_prompt_transport (Phase-0 result),
--- hotkeys_json (versioned binding map), launch_at_login_status.
+-- claude_path (auto-probed), hotkeys_json (versioned binding map).
+-- Schema wipes reset this binding map as well as history.
 -- User-facing preferences (retention, default project) live in preferences.toml.
 -- Operational tunables (timeouts, retry, server bind, prompt caps) live in
 -- settings.toml. Single source of truth per value.

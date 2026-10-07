@@ -11,10 +11,12 @@
 //! the projected `*Vm`. They are deliberately free of `egui`/platform calls.
 
 use crate::bootstrap::{ApiKeySource, DependencyReport};
-use crate::domain::ids::{HotkeyId, Mode};
+use crate::domain::ids::HotkeyId;
 use crate::history::models::{CorrectionSource, Session, SessionMode};
 use crate::history::queries::{HistoryRow, SessionDetail};
 use crate::platform::Accelerator;
+use crate::projects::ProjectCatalog;
+#[cfg(test)]
 use crate::projects::ValidProject;
 
 use super::correction::CorrectionTarget;
@@ -45,11 +47,27 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
-/// Format an epoch-millisecond timestamp as a compact local-style label
-/// (e.g. `"May 30, 2:48 PM"`). UTC-based (no timezone DB dependency); the goal
-/// is a stable, readable history label, not zone-accurate wall-clock. Pure →
-/// unit-tested.
+/// Format epoch milliseconds in the local timezone, including its DST offset.
 pub fn format_timestamp(epoch_ms: i64) -> String {
+    let offset = local_utc_offset(epoch_ms.div_euclid(1000));
+    format_timestamp_at_offset(epoch_ms, offset)
+}
+#[cfg(unix)]
+fn local_utc_offset(seconds: i64) -> i64 {
+    let seconds = seconds as libc::time_t;
+    let mut output = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: output is a writable tm and localtime_r initializes it on success.
+    if unsafe { libc::localtime_r(&seconds, output.as_mut_ptr()) }.is_null() {
+        return 0;
+    }
+    unsafe { output.assume_init() }.tm_gmtoff
+}
+#[cfg(not(unix))]
+fn local_utc_offset(_: i64) -> i64 {
+    0
+}
+fn format_timestamp_at_offset(epoch_ms: i64, offset: i64) -> String {
+    let epoch_ms = epoch_ms.saturating_add(offset.saturating_mul(1000));
     let secs = epoch_ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400); // seconds into the day
@@ -82,33 +100,27 @@ pub fn format_duration(duration_ms: i64) -> String {
 /// (FR-G4.7 "· removed" chip), `(None, false)` for a no-project session.
 pub fn resolve_project(
     project_id: Option<&str>,
-    projects: &[ValidProject],
+    projects: &ProjectCatalog,
 ) -> (Option<String>, bool) {
     match project_id {
         None => (None, false),
-        Some(id) => match projects.iter().find(|p| p.id == id) {
-            Some(p) => (Some(p.name.clone()), false),
+        Some(id) => match projects.lookup(id) {
+            Some(p) => (Some(p.project.name), p.removed),
             None => (Some(id.to_string()), true), // id retained but no longer registered
         },
     }
 }
 
-/// Re-resolve the **live** active-project display name (for the indicator pill
-/// footer + the idle root surface) from the registry.
-///
-/// `Actor::on_set_active_project` clears `AppState::active_project_name` on every
-/// switch — name resolution is deliberately deferred to this L4/L5 layer — and
-/// the pill's `PillModel::from_state` only reads that now-`None` field. So the
-/// rendering layer must recover the name here from the still-present
-/// `active_project_id`. Returns the registered project's name, or `None`
-/// (→ the footer's "(no project)" fallback) when there is no active project or
-/// its id is no longer registered. Unlike [`resolve_project`], a removed id maps
-/// to `None` (not the raw id) because you can never *switch to* a removed
-/// project — the registry poll clears it (FR-G4.7) — so any unresolved id here
-/// is treated as "no project".
-pub fn indicator_project_name(active_id: Option<&str>, projects: &[ValidProject]) -> Option<String> {
+/// Resolve the active-project label through the catalog; removed ids are not selectable.
+pub fn indicator_project_name(
+    active_id: Option<&str>,
+    projects: &ProjectCatalog,
+) -> Option<String> {
     let id = active_id?;
-    projects.iter().find(|p| p.id == id).map(|p| p.name.clone())
+    projects
+        .lookup(id)
+        .filter(|p| !p.removed)
+        .map(|p| p.project.name)
 }
 
 // ===========================================================================
@@ -126,15 +138,17 @@ fn correction_source_word(src: CorrectionSource) -> &'static str {
 /// Project a store [`HistoryRow`] (collapsed list row) into a [`HistoryRowVm`].
 /// The revision chain is left empty until the row is expanded and a
 /// [`SessionDetail`] is loaded (then [`attach_detail`] fills it in).
-pub fn history_row_vm(row: &HistoryRow, projects: &[ValidProject]) -> HistoryRowVm {
+pub fn history_row_vm(row: &HistoryRow, projects: &ProjectCatalog) -> HistoryRowVm {
     let s = &row.session;
     let (project_name, project_removed) = resolve_project(s.project_id.as_deref(), projects);
     // Serve sessions record their projectPath in the snapshot; surface it as the
     // folder chip when present.
     let serve_path = if s.mode == SessionMode::Serve {
-        s.config_snapshot_json
-            .as_deref()
-            .and_then(serve_path_from_snapshot)
+        row.serve_path.clone().or_else(|| {
+            s.config_snapshot_json
+                .as_deref()
+                .and_then(serve_path_from_snapshot)
+        })
     } else {
         None
     };
@@ -151,7 +165,11 @@ pub fn history_row_vm(row: &HistoryRow, projects: &[ValidProject]) -> HistoryRow
         clean_text: s.clean_text.clone(),
         raw_text: s.raw_text.clone(),
         error_message: s.error_message.clone(),
-        duration_label: format_duration(s.duration_ms),
+        duration_label: if s.mode == SessionMode::Serve && s.duration_ms == 0 {
+            "unknown".into()
+        } else {
+            format_duration(s.duration_ms)
+        },
         revisions: Vec::new(),
     }
 }
@@ -162,18 +180,21 @@ pub fn history_row_vm(row: &HistoryRow, projects: &[ValidProject]) -> HistoryRow
 /// sessions from removed projects stay filterable.
 pub fn filter_projects(
     rows: &[HistoryRowVm],
-    projects: &[ValidProject],
+    projects: &ProjectCatalog,
 ) -> Vec<super::history::FilterProject> {
     let mut out: Vec<super::history::FilterProject> = projects
-        .iter()
+        .all()
+        .into_iter()
         .map(|p| super::history::FilterProject {
-            id: p.id.clone(),
-            name: p.name.clone(),
-            removed: false,
+            id: p.project.id,
+            name: p.project.name,
+            removed: p.removed,
         })
         .collect();
     for row in rows {
-        if let (true, Some(id), Some(name)) = (row.project_removed, &row.project_id, &row.project_name) {
+        if let (true, Some(id), Some(name)) =
+            (row.project_removed, &row.project_id, &row.project_name)
+        {
             if !out.iter().any(|f| &f.id == id) {
                 out.push(super::history::FilterProject {
                     id: id.clone(),
@@ -189,11 +210,9 @@ pub fn filter_projects(
 /// Pull a serve `projectPath` out of a session's config-snapshot JSON, if any.
 /// Best-effort: an absent/!string field yields `None`.
 fn serve_path_from_snapshot(json: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    v.get("project_path")
-        .or_else(|| v.get("projectPath"))
-        .and_then(|p| p.as_str())
-        .map(str::to_string)
+    serde_json::from_str::<crate::domain::RecordingConfigSnapshot>(json)
+        .ok()?
+        .voice_json_path
 }
 
 /// Build the full revision chain for an expanded row from a [`SessionDetail`]:
@@ -224,30 +243,20 @@ pub fn revision_chain(detail: &SessionDetail) -> Vec<RevisionVm> {
 // Correction target projection.
 // ===========================================================================
 
-/// Map a [`SessionMode`] back to the pipeline [`Mode`] the correction window
-/// uses for its shell badge.
-fn mode_from_session(mode: SessionMode) -> Mode {
-    match mode {
-        SessionMode::Clipboard => Mode::Clipboard,
-        SessionMode::Shell => Mode::Shell,
-        SessionMode::Serve => Mode::Serve,
-    }
-}
-
 /// Project the base session (+ its latest revision text + revision count) into a
 /// [`CorrectionTarget`] for the Correction window (FR-G7.3).
 pub fn correction_target(
     session: &Session,
     latest_text: &str,
     revision_count: usize,
-    projects: &[ValidProject],
+    projects: &ProjectCatalog,
 ) -> CorrectionTarget {
     let (project_name, project_removed) = resolve_project(session.project_id.as_deref(), projects);
     CorrectionTarget {
         timestamp: format_timestamp(session.created_at),
         project_name,
         project_removed,
-        mode: mode_from_session(session.mode),
+        mode: session.mode,
         latest_text: latest_text.to_string(),
         revision_count,
     }
@@ -320,18 +329,14 @@ pub fn dependency_rows(deps: &DependencyReport, launch_installed: bool) -> Vec<D
             description: if deps.claude_available {
                 "Cleanup enabled".into()
             } else {
-                "Not found — raw transcript only".into()
+                "Install claude in PATH and relaunch; raw transcript only until then".into()
             },
             status_word: if deps.claude_available {
                 "Found".into()
             } else {
                 "Not found".into()
             },
-            action_label: if deps.claude_available {
-                None
-            } else {
-                Some("Locate…".into())
-            },
+            action_label: None,
         },
         DepRow {
             id: DepId::Notifications,
@@ -346,8 +351,16 @@ pub fn dependency_rows(deps: &DependencyReport, launch_installed: bool) -> Vec<D
             state: DepState::Ok,
             name: "Launch at login".into(),
             description: "Start Shama automatically".into(),
-            status_word: if launch_installed { "Enabled".into() } else { "Disabled".into() },
-            action_label: Some(if launch_installed { "Disable".into() } else { "Enable".into() }),
+            status_word: if launch_installed {
+                "Enabled".into()
+            } else {
+                "Disabled".into()
+            },
+            action_label: Some(if launch_installed {
+                "Disable".into()
+            } else {
+                "Enable".into()
+            }),
         },
     ]
 }
@@ -356,7 +369,7 @@ pub fn dependency_rows(deps: &DependencyReport, launch_installed: bool) -> Vec<D
 /// hotkey ids that failed to register (conflicts → red, handoff §12). `combo` is
 /// rendered from the [`Accelerator`] via [`accelerator_glyphs`].
 pub fn hotkey_rows(
-    bindings: &[(HotkeyId, Accelerator)],
+    bindings: &[(HotkeyId, Option<Accelerator>)],
     conflicts: &[HotkeyId],
 ) -> Vec<HotkeyRow> {
     bindings
@@ -364,7 +377,10 @@ pub fn hotkey_rows(
         .map(|(id, accel)| HotkeyRow {
             id: *id,
             name: hotkey_name(*id).to_string(),
-            combo: accelerator_glyphs(accel),
+            combo: accel
+                .as_ref()
+                .map(accelerator_glyphs)
+                .unwrap_or_else(|| "Unbound".into()),
             conflict: conflicts.contains(id),
         })
         .collect()
@@ -378,6 +394,14 @@ fn hotkey_name(id: HotkeyId) -> &'static str {
         HotkeyId::CorrectLast => "Correct last result",
         HotkeyId::OpenHistory => "Open history",
     }
+}
+
+pub fn binding_label(bindings: &[(HotkeyId, Option<Accelerator>)], id: HotkeyId) -> Option<String> {
+    bindings
+        .iter()
+        .find(|(key, _)| *key == id)
+        .and_then(|(_, accelerator)| accelerator.as_ref())
+        .map(accelerator_glyphs)
 }
 
 /// Render an [`Accelerator`] as the menu-style glyph string (e.g. `"⌃⌥Space"`).
@@ -415,6 +439,7 @@ fn key_token_label(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Mode;
     use crate::history::models::SessionStatus;
     use crate::platform::Modifiers;
     use std::path::PathBuf;
@@ -429,7 +454,7 @@ mod tests {
 
     #[test]
     fn filter_projects_includes_removed_projects_referenced_by_rows() {
-        let registry = vec![vp("p1", "Project One")];
+        let registry = ProjectCatalog::from_projects(vec![vp("p1", "Project One")]);
         let row_for = |id: Option<&str>| {
             let (project_name, project_removed) = resolve_project(id, &registry);
             crate::ui::history::HistoryRowVm {
@@ -469,18 +494,24 @@ mod tests {
     #[test]
     fn timestamp_formats_known_epoch() {
         // 2021-05-30 14:48:00 UTC = 1622386080 s = 1622386080000 ms.
-        assert_eq!(format_timestamp(1_622_386_080_000), "May 30, 2:48 PM");
+        assert_eq!(
+            format_timestamp_at_offset(1_622_386_080_000, 0),
+            "May 30, 2:48 PM"
+        );
         // Midnight is 12:00 AM; noon is 12:00 PM.
         // 2021-01-01 00:00:00 UTC = 1609459200 s.
-        assert_eq!(format_timestamp(1_609_459_200_000), "Jan 1, 12:00 AM");
+        assert_eq!(
+            format_timestamp_at_offset(1_609_459_200_000, 0),
+            "Jan 1, 12:00 AM"
+        );
         // 2021-01-01 12:05:00 UTC = 1609459200 + 12*3600 + 300.
         assert_eq!(
-            format_timestamp((1_609_459_200 + 12 * 3600 + 300) * 1000),
+            format_timestamp_at_offset((1_609_459_200 + 12 * 3600 + 300) * 1000, 0),
             "Jan 1, 12:05 PM"
         );
         // 1 AM single-digit hour.
         assert_eq!(
-            format_timestamp((1_609_459_200 + 3600) * 1000),
+            format_timestamp_at_offset((1_609_459_200 + 3600) * 1000, 0),
             "Jan 1, 1:00 AM"
         );
     }
@@ -495,10 +526,16 @@ mod tests {
 
     #[test]
     fn resolve_project_marks_removed_and_no_project() {
-        let projects = vec![vp("p1", "Project One")];
-        assert_eq!(resolve_project(Some("p1"), &projects), (Some("Project One".into()), false));
+        let projects = ProjectCatalog::from_projects(vec![vp("p1", "Project One")]);
+        assert_eq!(
+            resolve_project(Some("p1"), &projects),
+            (Some("Project One".into()), false)
+        );
         // Unknown id → retained but removed.
-        assert_eq!(resolve_project(Some("gone"), &projects), (Some("gone".into()), true));
+        assert_eq!(
+            resolve_project(Some("gone"), &projects),
+            (Some("gone".into()), true)
+        );
         // No project.
         assert_eq!(resolve_project(None, &projects), (None, false));
     }
@@ -506,9 +543,9 @@ mod tests {
     #[test]
     fn indicator_name_reresolves_active_project_from_registry() {
         // The fix for the "pill shows (no project) after a tray switch" bug: the
-        // actor leaves active_project_name = None post-switch, so the indicator
+        // active-project changes must resolve the new name, so the indicator
         // recovers the name from the registry by the (still-present) id.
-        let projects = vec![vp("ai-resources", "AI Resources")];
+        let projects = ProjectCatalog::from_projects(vec![vp("ai-resources", "AI Resources")]);
         assert_eq!(
             indicator_project_name(Some("ai-resources"), &projects).as_deref(),
             Some("AI Resources")
@@ -541,8 +578,9 @@ mod tests {
 
     #[test]
     fn history_row_projects_fields() {
-        let projects = vec![vp("p1", "Project One")];
+        let projects = ProjectCatalog::from_projects(vec![vp("p1", "Project One")]);
         let row = HistoryRow {
+            serve_path: None,
             session: session(7, SessionStatus::Ok, SessionMode::Clipboard),
             latest_clean_text: Some("Hello there".into()),
         };
@@ -553,16 +591,26 @@ mod tests {
         assert_eq!(vm.latest_text.as_deref(), Some("Hello there"));
         assert_eq!(vm.duration_label, "0:11");
         assert!(vm.revisions.is_empty());
-        assert_eq!(vm.timestamp, "May 30, 2:48 PM");
+        assert_eq!(vm.timestamp, format_timestamp(1_622_386_080_000));
     }
 
     #[test]
     fn serve_row_extracts_project_path() {
-        let projects: Vec<ValidProject> = vec![];
+        let projects = ProjectCatalog::default();
         let mut s = session(9, SessionStatus::Ok, SessionMode::Serve);
         s.project_id = None;
-        s.config_snapshot_json = Some(r#"{"project_path":"/code/thing"}"#.into());
-        let row = HistoryRow { session: s, latest_clean_text: Some("x".into()) };
+        s.config_snapshot_json = Some(
+            serde_json::to_string(&crate::domain::RecordingConfigSnapshot {
+                voice_json_path: Some("/code/thing".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let row = HistoryRow {
+            serve_path: None,
+            session: s,
+            latest_clean_text: Some("x".into()),
+        };
         let vm = history_row_vm(&row, &projects);
         assert_eq!(vm.serve_path.as_deref(), Some("/code/thing"));
     }
@@ -595,7 +643,7 @@ mod tests {
 
     #[test]
     fn correction_target_projects_revision_count_and_mode() {
-        let projects = vec![vp("p1", "Project One")];
+        let projects = ProjectCatalog::from_projects(vec![vp("p1", "Project One")]);
         let s = session(3, SessionStatus::Ok, SessionMode::Shell);
         let t = correction_target(&s, "current text", 2, &projects);
         assert_eq!(t.revision_count, 2);
@@ -619,6 +667,10 @@ mod tests {
         assert!(key.action_label.is_some());
         let claude = rows.iter().find(|r| r.id == DepId::ClaudeCli).unwrap();
         assert_eq!(claude.state, DepState::Degraded);
+        assert!(
+            claude.action_label.is_none(),
+            "do not offer an unimplemented CLI picker"
+        );
         // Healthy → both Ok, no action on the key row.
         let healthy = DependencyReport {
             api_key_source: ApiKeySource::Keychain,
@@ -643,15 +695,33 @@ mod tests {
             accelerator_glyphs(&Accelerator::new(Modifiers::CTRL_ALT, "KeyR")),
             "⌃⌥R"
         );
-        let mods = Modifiers { ctrl: false, alt: false, shift: true, meta: true };
+        let mods = Modifiers {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            meta: true,
+        };
         assert_eq!(accelerator_glyphs(&Accelerator::new(mods, "Digit5")), "⇧⌘5");
+    }
+
+    #[test]
+    fn unbound_shortcut_does_not_display_an_active_default() {
+        let bindings = [(HotkeyId::RecordClipboard, None)];
+        assert_eq!(hotkey_rows(&bindings, &[])[0].combo, "Unbound");
+        assert_eq!(binding_label(&bindings, HotkeyId::RecordClipboard), None);
     }
 
     #[test]
     fn hotkey_rows_flag_conflicts() {
         let bindings = vec![
-            (HotkeyId::RecordClipboard, Accelerator::default_for(HotkeyId::RecordClipboard)),
-            (HotkeyId::OpenHistory, Accelerator::default_for(HotkeyId::OpenHistory)),
+            (
+                HotkeyId::RecordClipboard,
+                Some(Accelerator::default_for(HotkeyId::RecordClipboard)),
+            ),
+            (
+                HotkeyId::OpenHistory,
+                Some(Accelerator::default_for(HotkeyId::OpenHistory)),
+            ),
         ];
         let rows = hotkey_rows(&bindings, &[HotkeyId::OpenHistory]);
         assert_eq!(rows.len(), 2);

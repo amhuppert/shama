@@ -32,14 +32,16 @@ use crate::config::paths::AppPaths;
 use crate::error::{AppError, Result};
 use crate::history::{SCHEMA_SQL, SCHEMA_VERSION};
 
+pub const APP_META_CLAUDE_PATH: &str = "claude_path";
+
 /// `app_meta.schema_version` key.
-const KEY_SCHEMA_VERSION: &str = "schema_version";
+pub(crate) const KEY_SCHEMA_VERSION: &str = "schema_version";
 /// `app_meta.last_session_id` key (spec § 7 `app_meta` rules).
-const KEY_LAST_SESSION_ID: &str = "last_session_id";
+pub(crate) const KEY_LAST_SESSION_ID: &str = "last_session_id";
 /// `app_meta.last_active_project_id` key (spec § 7 `app_meta` rules).
-const KEY_LAST_ACTIVE_PROJECT_ID: &str = "last_active_project_id";
+pub(crate) const KEY_LAST_ACTIVE_PROJECT_ID: &str = "last_active_project_id";
 /// `app_meta.hotkeys_json` key — the versioned hotkey binding envelope (FR-G2.1).
-const KEY_HOTKEYS_JSON: &str = "hotkeys_json";
+pub(crate) const KEY_HOTKEYS_JSON: &str = "hotkeys_json";
 
 /// Notified when the database is wiped due to a schema-version mismatch
 /// (spec § 7 step 4.4, § 16.2 case 3). A DI seam so tests can capture the
@@ -293,9 +295,28 @@ impl HistoryStore {
         Ok(raw.and_then(|s| s.parse::<i64>().ok()))
     }
 
+    pub async fn initial_project_id(
+        &self,
+        default_project_id: Option<String>,
+    ) -> Result<Option<String>> {
+        Ok(match self.get_meta(KEY_LAST_ACTIVE_PROJECT_ID).await? {
+            Some(id) => {
+                if id.is_empty() {
+                    None
+                } else {
+                    Some(id)
+                }
+            }
+            None => default_project_id,
+        })
+    }
+
     /// Read `app_meta.last_active_project_id` (spec § 7).
     pub async fn last_active_project_id(&self) -> Result<Option<String>> {
-        self.get_meta(KEY_LAST_ACTIVE_PROJECT_ID).await
+        Ok(self
+            .get_meta(KEY_LAST_ACTIVE_PROJECT_ID)
+            .await?
+            .filter(|id| !id.is_empty()))
     }
 
     /// Write (upsert) `app_meta.last_active_project_id`; `None` deletes the row
@@ -303,7 +324,10 @@ impl HistoryStore {
     pub async fn set_last_active_project_id(&self, project_id: Option<String>) -> Result<()> {
         match project_id {
             Some(id) => self.set_meta(KEY_LAST_ACTIVE_PROJECT_ID, id).await,
-            None => self.delete_meta(KEY_LAST_ACTIVE_PROJECT_ID).await,
+            None => {
+                self.set_meta(KEY_LAST_ACTIVE_PROJECT_ID, String::new())
+                    .await
+            }
         }
     }
 
@@ -320,7 +344,10 @@ impl HistoryStore {
     /// envelope (FR-G2.1). All four V1 ids are always written (cleared ⇒ `null`).
     pub async fn set_hotkeys(
         &self,
-        bindings: &[(crate::domain::ids::HotkeyId, Option<crate::platform::Accelerator>)],
+        bindings: &[(
+            crate::domain::ids::HotkeyId,
+            Option<crate::platform::Accelerator>,
+        )],
     ) -> Result<()> {
         let json = crate::history::hotkeys::serialize_envelope(bindings);
         self.set_meta(KEY_HOTKEYS_JSON, json).await
@@ -331,12 +358,12 @@ impl HistoryStore {
         let key = key.to_string();
         self.conn
             .call(move |c| {
-                Ok(c.query_row(
-                    "SELECT value FROM app_meta WHERE key = ?1",
-                    [key],
-                    |r| r.get::<_, String>(0),
+                Ok(
+                    c.query_row("SELECT value FROM app_meta WHERE key = ?1", [key], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .ok(),
                 )
-                .ok())
             })
             .await
             .map_err(map_tokio_sqlite)
@@ -432,9 +459,13 @@ mod tests {
     fn init_connection_sets_pragmas_on_a_raw_conn() {
         let c = SqliteConnection::open_in_memory().unwrap();
         init_connection(&c).unwrap();
-        let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        let fk: i64 = c
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(fk, 1);
-        let bt: i64 = c.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        let bt: i64 = c
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(bt, 5000);
         let ts: i64 = c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
         assert_eq!(ts, 2); // 2 == MEMORY
@@ -457,20 +488,23 @@ mod tests {
     async fn same_version_reopen_keeps_meta() {
         let (_d, db, wal, shm) = tmp_paths();
         {
-            let (store, _) =
-                HistoryStore::open_at(db.clone(), wal.clone(), shm.clone(), Arc::new(NoopWipeNotifier))
-                    .await
-                    .unwrap();
+            let (store, _) = HistoryStore::open_at(
+                db.clone(),
+                wal.clone(),
+                shm.clone(),
+                Arc::new(NoopWipeNotifier),
+            )
+            .await
+            .unwrap();
             store
                 .set_meta(KEY_LAST_SESSION_ID, "42".into())
                 .await
                 .unwrap();
             // Drop closes the bg thread / sqlite handle.
         }
-        let (store2, outcome) =
-            HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
-                .await
-                .unwrap();
+        let (store2, outcome) = HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
+            .await
+            .unwrap();
         assert_eq!(outcome, OpenOutcome::OpenedExisting);
         assert_eq!(store2.last_session_id().await.unwrap(), Some(42));
     }
@@ -495,17 +529,24 @@ mod tests {
             .unwrap();
         }
         let notifier = Arc::new(CapturingNotifier::default());
-        let (store, outcome) =
-            HistoryStore::open_at(db, wal, shm, notifier.clone())
-                .await
-                .unwrap();
-        assert_eq!(outcome, OpenOutcome::Wiped { from: Some(SCHEMA_VERSION + 1) });
+        let (store, outcome) = HistoryStore::open_at(db, wal, shm, notifier.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            OpenOutcome::Wiped {
+                from: Some(SCHEMA_VERSION + 1)
+            }
+        );
         // Recreated empty at the new version; stale row gone.
         assert_eq!(store.schema_version().await.unwrap(), Some(SCHEMA_VERSION));
         assert_eq!(store.get_meta("stale").await.unwrap(), None);
         // Notified exactly once with from/to.
         assert_eq!(notifier.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*notifier.last_from.lock().unwrap(), Some(Some(SCHEMA_VERSION + 1)));
+        assert_eq!(
+            *notifier.last_from.lock().unwrap(),
+            Some(Some(SCHEMA_VERSION + 1))
+        );
         assert_eq!(*notifier.last_to.lock().unwrap(), Some(SCHEMA_VERSION));
     }
 
@@ -522,11 +563,34 @@ mod tests {
             )
             .unwrap();
         }
-        let (_store, outcome) =
-            HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
-                .await
-                .unwrap();
+        let (_store, outcome) = HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
+            .await
+            .unwrap();
         assert_eq!(outcome, OpenOutcome::Wiped { from: None });
+    }
+
+    #[tokio::test]
+    async fn default_project_applies_only_before_an_explicit_selection() {
+        let (_d, db, wal, shm) = tmp_paths();
+        let (store, _) = HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .initial_project_id(Some("default".into()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("default")
+        );
+        store.set_last_active_project_id(None).await.unwrap();
+        assert_eq!(
+            store
+                .initial_project_id(Some("default".into()))
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -565,10 +629,9 @@ mod tests {
     #[tokio::test]
     async fn last_active_project_roundtrips_and_clears() {
         let (_d, db, wal, shm) = tmp_paths();
-        let (store, _) =
-            HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
-                .await
-                .unwrap();
+        let (store, _) = HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
+            .await
+            .unwrap();
         assert_eq!(store.last_active_project_id().await.unwrap(), None);
         store
             .set_last_active_project_id(Some("proj-a".into()))

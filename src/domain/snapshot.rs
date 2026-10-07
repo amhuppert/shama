@@ -43,24 +43,24 @@ pub struct ResolvedFileSnapshot {
 /// (FR-G5.1), but the snapshot records it explicitly for diagnostics and so a
 /// future format change is auditable in history.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct AudioFormat {
+pub struct PcmFormat {
     pub sample_rate_hz: u32,
     pub channels: u16,
     pub bits_per_sample: u16,
 }
 
-impl AudioFormat {
+impl PcmFormat {
     /// The locked OpenAI transcription target format (FR-G5.1).
-    pub const OPENAI_PCM16_16K_MONO: AudioFormat = AudioFormat {
+    pub const OPENAI_PCM16_16K_MONO: PcmFormat = PcmFormat {
         sample_rate_hz: 16_000,
         channels: 1,
         bits_per_sample: 16,
     };
 }
 
-impl Default for AudioFormat {
+impl Default for PcmFormat {
     fn default() -> Self {
-        AudioFormat::OPENAI_PCM16_16K_MONO
+        PcmFormat::OPENAI_PCM16_16K_MONO
     }
 }
 
@@ -112,7 +112,7 @@ pub struct RecordingConfigSnapshot {
 
     /// Audio capture/normalization target.
     #[serde(default)]
-    pub audio_format: AudioFormat,
+    pub audio_format: PcmFormat,
 
     /// Set when any captured file was truncated, or total snapshot size hit the
     /// 4 MiB cap (FR-G5.12).
@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn openai_format_is_16k_mono_pcm16() {
-        let f = AudioFormat::default();
+        let f = PcmFormat::default();
         assert_eq!(f.sample_rate_hz, 16_000);
         assert_eq!(f.channels, 1);
         assert_eq!(f.bits_per_sample, 16);
@@ -171,7 +171,7 @@ mod tests {
         let json = r#"{"max_duration_ms":300000,"beep_enabled":true,"notification_enabled":false}"#;
         let snap: RecordingConfigSnapshot = serde_json::from_str(json).unwrap();
         assert!(snap.vocabulary_files.is_empty());
-        assert_eq!(snap.audio_format, AudioFormat::default());
+        assert_eq!(snap.audio_format, PcmFormat::default());
         assert!(!snap.content_truncated);
     }
 }

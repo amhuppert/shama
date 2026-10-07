@@ -98,7 +98,7 @@ pub fn parse_registry(text: &str) -> RegistryReadResult {
 }
 
 /// Apply the FR-G4.8 validation rules to an already-parsed registry.
-fn validate(raw: RawRegistry) -> RegistryReadResult {
+pub(super) fn validate(raw: RawRegistry) -> RegistryReadResult {
     let mut projects = Vec::new();
     let mut warnings = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -240,7 +240,10 @@ mod tests {
     #[test]
     fn empty_or_missing_table_is_no_projects_no_warnings() {
         assert_eq!(parse_registry(""), RegistryReadResult::default());
-        assert_eq!(parse_registry("# just a comment\n"), RegistryReadResult::default());
+        assert_eq!(
+            parse_registry("# just a comment\n"),
+            RegistryReadResult::default()
+        );
     }
 
     #[test]

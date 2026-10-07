@@ -18,9 +18,9 @@ use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind, Ui, Vec2};
 use crate::domain::ids::HotkeyId;
 use crate::platform::{Accelerator, Modifiers};
 
+use super::icons::{self, Glyph};
 use super::theme::{accent, bg, border, radius, text};
 use super::widgets::{self, font, BtnSize, BtnVariant, KeycapSize};
-use super::icons::{self, Glyph};
 
 /// Window width (handoff §17: "Setup / Rebind 540px wide").
 pub const WIDTH: f32 = 540.0;
@@ -157,10 +157,35 @@ fn egui_key_to_code(key: egui::Key) -> Option<String> {
     use egui::Key;
     // Letters A–Z → KeyA..KeyZ.
     if let Some(c) = key.symbol_or_name().chars().next() {
-        if matches!(key, Key::A | Key::B | Key::C | Key::D | Key::E | Key::F | Key::G | Key::H
-            | Key::I | Key::J | Key::K | Key::L | Key::M | Key::N | Key::O | Key::P | Key::Q
-            | Key::R | Key::S | Key::T | Key::U | Key::V | Key::W | Key::X | Key::Y | Key::Z)
-            && c.is_ascii_alphabetic()
+        if matches!(
+            key,
+            Key::A
+                | Key::B
+                | Key::C
+                | Key::D
+                | Key::E
+                | Key::F
+                | Key::G
+                | Key::H
+                | Key::I
+                | Key::J
+                | Key::K
+                | Key::L
+                | Key::M
+                | Key::N
+                | Key::O
+                | Key::P
+                | Key::Q
+                | Key::R
+                | Key::S
+                | Key::T
+                | Key::U
+                | Key::V
+                | Key::W
+                | Key::X
+                | Key::Y
+                | Key::Z
+        ) && c.is_ascii_alphabetic()
         {
             return Some(format!("Key{}", c.to_ascii_uppercase()));
         }
@@ -229,6 +254,7 @@ pub fn count_blockers(deps: &[DepRow]) -> usize {
 /// Mutable UI state for the Setup window.
 #[derive(Clone, Debug)]
 pub struct SetupUiState {
+    pub storage_path: String,
     pub view: SetupView,
     /// The hotkey currently capturing a new chord, if any.
     pub capturing: Option<HotkeyId>,
@@ -239,7 +265,12 @@ pub struct SetupUiState {
 
 impl Default for SetupUiState {
     fn default() -> Self {
-        SetupUiState { view: SetupView::Dependencies, capturing: None, api_key_input: None }
+        SetupUiState {
+            storage_path: String::from("history.sqlite"),
+            view: SetupView::Dependencies,
+            capturing: None,
+            api_key_input: None,
+        }
     }
 }
 
@@ -273,13 +304,31 @@ pub fn show_setup(
             let (ir, _) = ui.allocate_exact_size(Vec2::splat(17.0), Sense::hover());
             icons::paint(ui.painter(), Glyph::Cog, ir, accent::CYAN);
         }
-        let title = if state.view == SetupView::Hotkeys { "Hotkeys" } else { "Setup" };
-        ui.label(egui::RichText::new(title).font(widgets::display(font::WIN_TITLE)).color(text::PRIMARY));
+        let title = if state.view == SetupView::Hotkeys {
+            "Hotkeys"
+        } else {
+            "Setup"
+        };
+        ui.label(
+            egui::RichText::new(title)
+                .font(widgets::display(font::WIN_TITLE))
+                .color(text::PRIMARY),
+        );
         let sub = match state.view {
             SetupView::Hotkeys => "4 bindings".to_string(),
-            SetupView::Dependencies => if first_run { "first launch".into() } else { "fix dependencies".into() },
+            SetupView::Dependencies => {
+                if first_run {
+                    "first launch".into()
+                } else {
+                    "fix dependencies".into()
+                }
+            }
         };
-        ui.label(egui::RichText::new(sub).font(widgets::mono(font::HINT)).color(text::TERTIARY));
+        ui.label(
+            egui::RichText::new(sub)
+                .font(widgets::mono(font::HINT))
+                .color(text::TERTIARY),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::ghost_icon_button(ui, Glyph::X).clicked() {
                 action = Some(SetupAction::Close);
@@ -327,7 +376,7 @@ pub fn show_setup(
                     ui.add_space(6.0);
                 }
                 ui.add_space(widgets::spacing::SM);
-                disclosure(ui);
+                disclosure(ui, &state.storage_path);
             }
             SetupView::Hotkeys => {
                 ui.add_space(widgets::spacing::MD);
@@ -362,14 +411,24 @@ pub fn show_setup(
     ui.separator();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        let toggle_label = if state.view == SetupView::Hotkeys { "Dependencies" } else { "Hotkeys" };
+        let toggle_label = if state.view == SetupView::Hotkeys {
+            "Dependencies"
+        } else {
+            "Hotkeys"
+        };
         if widgets::button(ui, toggle_label, BtnVariant::Default, BtnSize::Small, true).clicked() {
-            let next = if state.view == SetupView::Hotkeys { SetupView::Dependencies } else { SetupView::Hotkeys };
+            let next = if state.view == SetupView::Hotkeys {
+                SetupView::Dependencies
+            } else {
+                SetupView::Hotkeys
+            };
             state.view = next;
             action = Some(SetupAction::SwitchView(next));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::button(ui, done_label, BtnVariant::Primary, BtnSize::Default, true).clicked() {
+            if widgets::button(ui, done_label, BtnVariant::Primary, BtnSize::Default, true)
+                .clicked()
+            {
                 action = Some(SetupAction::Close);
             }
             // Status summary (left of the primary).
@@ -385,7 +444,11 @@ pub fn show_setup(
                         .color(accent::RED_TEXT),
                     );
                 } else {
-                    ui.label(egui::RichText::new("All set").font(widgets::mono(font::HINT)).color(accent::GREEN));
+                    ui.label(
+                        egui::RichText::new("All set")
+                            .font(widgets::mono(font::HINT))
+                            .color(accent::GREEN),
+                    );
                 }
             }
         });
@@ -452,17 +515,34 @@ fn dep_row(ui: &mut Ui, d: &DepRow) -> Option<SetupAction> {
                 dep_tile(ui, d);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(egui::RichText::new(&d.name).font(widgets::mono(font::FIELD)).strong().color(text::PRIMARY));
-                    ui.label(egui::RichText::new(&d.description).font(widgets::mono(font::HINT)).color(text::TERTIARY));
+                    ui.label(
+                        egui::RichText::new(&d.name)
+                            .font(widgets::mono(font::FIELD))
+                            .strong()
+                            .color(text::PRIMARY),
+                    );
+                    ui.label(
+                        egui::RichText::new(&d.description)
+                            .font(widgets::mono(font::HINT))
+                            .color(text::TERTIARY),
+                    );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(label) = &d.action_label {
-                        let variant = if d.state == DepState::Blocker { BtnVariant::Primary } else { BtnVariant::Default };
+                        let variant = if d.state == DepState::Blocker {
+                            BtnVariant::Primary
+                        } else {
+                            BtnVariant::Default
+                        };
                         if widgets::button(ui, label, variant, BtnSize::Small, true).clicked() {
                             action = Some(SetupAction::RunDepAction(d.id));
                         }
                     }
-                    ui.label(egui::RichText::new(&d.status_word).font(widgets::mono(font::CHIP)).color(d.status_color()));
+                    ui.label(
+                        egui::RichText::new(&d.status_word)
+                            .font(widgets::mono(font::CHIP))
+                            .color(d.status_color()),
+                    );
                 });
             });
         });
@@ -473,20 +553,38 @@ fn dep_row(ui: &mut Ui, d: &DepRow) -> Option<SetupAction> {
 fn dep_tile(ui: &mut Ui, d: &DepRow) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
     let (tile_border, glyph_col) = match d.state {
-        DepState::Ok => (Color32::from_rgba_unmultiplied(0x00, 0xe6, 0x76, 77), accent::GREEN),
-        DepState::Blocker => (Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 77), accent::RED_TEXT),
-        DepState::Degraded => (Color32::from_rgba_unmultiplied(0xff, 0xb3, 0x00, 77), accent::AMBER),
+        DepState::Ok => (
+            Color32::from_rgba_unmultiplied(0x00, 0xe6, 0x76, 77),
+            accent::GREEN,
+        ),
+        DepState::Blocker => (
+            Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 77),
+            accent::RED_TEXT,
+        ),
+        DepState::Degraded => (
+            Color32::from_rgba_unmultiplied(0xff, 0xb3, 0x00, 77),
+            accent::AMBER,
+        ),
     };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(radius::MD), bg::RAISED);
-    painter.rect_stroke(rect, CornerRadius::same(radius::MD), Stroke::new(1.0, tile_border), StrokeKind::Inside);
-    let glyph = if d.state == DepState::Ok { Glyph::Check } else { d.id.icon() };
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius::MD),
+        Stroke::new(1.0, tile_border),
+        StrokeKind::Inside,
+    );
+    let glyph = if d.state == DepState::Ok {
+        Glyph::Check
+    } else {
+        d.id.icon()
+    };
     let g = egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0));
     icons::paint(painter, glyph, g, glyph_col);
 }
 
 /// The plaintext-storage privacy disclosure (`.setup-disclosure`).
-fn disclosure(ui: &mut Ui) {
+fn disclosure(ui: &mut Ui, storage_path: &str) {
     egui::Frame::new()
         .fill(bg::BASE)
         .stroke(Stroke::new(1.0, border::SUBTLE))
@@ -499,7 +597,7 @@ fn disclosure(ui: &mut Ui) {
                 icons::paint(ui.painter(), Glyph::Lock, lr, text::TERTIARY);
                 ui.label(
                     egui::RichText::new(
-                        "Your transcripts are saved to disk in plain text at ~/Library/Application Support/Shama/history.sqlite so you can browse history later. Use Clear history or a shorter retention policy if that's not what you want. Only your API key is held in the Keychain.",
+                        format!("Your transcripts are saved to disk in plain text at {storage_path} so you can browse history later. Use Clear history or a shorter retention policy if that's not what you want. Only your API key is held in the system credential store."),
                     )
                     .font(widgets::mono(font::HINT))
                     .color(text::TERTIARY),
@@ -532,7 +630,11 @@ fn rebind_row(
                 ui.spacing_mut().item_spacing.x = 11.0;
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(egui::RichText::new(&h.name).font(widgets::mono(font::FIELD)).color(text::PRIMARY));
+                    ui.label(
+                        egui::RichText::new(&h.name)
+                            .font(widgets::mono(font::FIELD))
+                            .color(text::PRIMARY),
+                    );
                     let (status, col) = if capturing {
                         ("Press a new chord…", accent::CYAN)
                     } else if h.conflict {
@@ -540,12 +642,22 @@ fn rebind_row(
                     } else {
                         ("OK · registered", accent::GREEN)
                     };
-                    ui.label(egui::RichText::new(status).font(widgets::mono(font::CHIP)).color(col));
+                    ui.label(
+                        egui::RichText::new(status)
+                            .font(widgets::mono(font::CHIP))
+                            .color(col),
+                    );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let btn_label = if capturing { "Cancel" } else { "Re-record" };
-                    if widgets::button(ui, btn_label, BtnVariant::Default, BtnSize::Small, true).clicked() {
-                        action = Some(if capturing { SetupAction::CancelRebind } else { SetupAction::StartRebind(h.id) });
+                    if widgets::button(ui, btn_label, BtnVariant::Default, BtnSize::Small, true)
+                        .clicked()
+                    {
+                        action = Some(if capturing {
+                            SetupAction::CancelRebind
+                        } else {
+                            SetupAction::StartRebind(h.id)
+                        });
                     }
                     // Keycaps (pulse + cyan border while capturing).
                     if capturing {
@@ -628,12 +740,15 @@ fn api_key_field(ui: &mut Ui, buf: &mut String) -> Option<ApiKeyFieldEvent> {
                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_save = !buf.trim().is_empty();
-                    if widgets::button(ui, "Save", BtnVariant::Primary, BtnSize::Small, can_save).clicked()
+                    if widgets::button(ui, "Save", BtnVariant::Primary, BtnSize::Small, can_save)
+                        .clicked()
                         || (submit_via_enter && can_save)
                     {
                         event = Some(ApiKeyFieldEvent::Submit(buf.trim().to_string()));
                     }
-                    if widgets::button(ui, "Cancel", BtnVariant::Default, BtnSize::Small, true).clicked() {
+                    if widgets::button(ui, "Cancel", BtnVariant::Default, BtnSize::Small, true)
+                        .clicked()
+                    {
                         event = Some(ApiKeyFieldEvent::Cancel);
                     }
                 });
@@ -644,15 +759,31 @@ fn api_key_field(ui: &mut Ui, buf: &mut String) -> Option<ApiKeyFieldEvent> {
 
 /// The pulsing cyan "…" keycap shown while capturing a new chord.
 fn capturing_keycap(ui: &mut Ui, time: f64, reduced_motion: bool) {
-    let (_scale, opacity) = if reduced_motion { (1.0, 1.0) } else { widgets::pulse(time / 1.2 * 1.6) };
+    let (_scale, opacity) = if reduced_motion {
+        (1.0, 1.0)
+    } else {
+        widgets::pulse(time / 1.2 * 1.6)
+    };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::hover());
     let painter = ui.painter();
     let cyan = widgets::fade(accent::CYAN, opacity);
     painter.rect_filled(rect, CornerRadius::same(6), bg::RAISED);
-    painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, cyan), StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, cyan),
+        StrokeKind::Inside,
+    );
     // glow ring.
-    painter.rect_stroke(rect.expand(2.0), CornerRadius::same(6), Stroke::new(2.0, widgets::fade(accent::CYAN, opacity * 0.3)), StrokeKind::Outside);
-    let g = ui.painter().layout_no_wrap("…".to_string(), widgets::mono(font::KEYCAP), cyan);
+    painter.rect_stroke(
+        rect.expand(2.0),
+        CornerRadius::same(6),
+        Stroke::new(2.0, widgets::fade(accent::CYAN, opacity * 0.3)),
+        StrokeKind::Outside,
+    );
+    let g = ui
+        .painter()
+        .layout_no_wrap("…".to_string(), widgets::mono(font::KEYCAP), cyan);
     ui.painter().galley(rect.center() - g.size() / 2.0, g, cyan);
 }
 
@@ -660,16 +791,27 @@ fn capturing_keycap(ui: &mut Ui, time: f64, reduced_motion: bool) {
 fn back_button(ui: &mut Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(radius::MD), bg::RAISED);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(radius::MD), bg::RAISED);
     }
-    let col = if resp.hovered() { text::PRIMARY } else { text::SECONDARY };
+    let col = if resp.hovered() {
+        text::PRIMARY
+    } else {
+        text::SECONDARY
+    };
     // Use chevron-down rotated is hard; just draw a left-pointing chevron via
     // mirrored chevron-right points.
     let painter = ui.painter();
     let c = rect.center();
     let s = 5.0;
-    painter.line_segment([c + egui::vec2(s, -s), c + egui::vec2(-s, 0.0)], Stroke::new(1.5, col));
-    painter.line_segment([c + egui::vec2(-s, 0.0), c + egui::vec2(s, s)], Stroke::new(1.5, col));
+    painter.line_segment(
+        [c + egui::vec2(s, -s), c + egui::vec2(-s, 0.0)],
+        Stroke::new(1.5, col),
+    );
+    painter.line_segment(
+        [c + egui::vec2(-s, 0.0), c + egui::vec2(s, s)],
+        Stroke::new(1.5, col),
+    );
     resp.clicked()
 }
 
@@ -704,9 +846,18 @@ mod tests {
 
     #[test]
     fn status_colors_match_state() {
-        assert_eq!(dep(DepId::Microphone, DepState::Ok).status_color(), accent::GREEN);
-        assert_eq!(dep(DepId::Microphone, DepState::Blocker).status_color(), accent::RED_TEXT);
-        assert_eq!(dep(DepId::Microphone, DepState::Degraded).status_color(), accent::AMBER);
+        assert_eq!(
+            dep(DepId::Microphone, DepState::Ok).status_color(),
+            accent::GREEN
+        );
+        assert_eq!(
+            dep(DepId::Microphone, DepState::Blocker).status_color(),
+            accent::RED_TEXT
+        );
+        assert_eq!(
+            dep(DepId::Microphone, DepState::Degraded).status_color(),
+            accent::AMBER
+        );
     }
 
     #[test]
@@ -731,7 +882,11 @@ mod tests {
     fn egui_chord_maps_ctrl_alt_letter_to_accelerator() {
         // Ctrl+Alt+S → our CTRL_ALT modifiers + "KeyS" (matches the default chord
         // serialization), the inverse of the Rebind capture path (FR-G2.1).
-        let mods = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
+        let mods = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
         let accel = egui_chord_to_accelerator(egui::Key::S, mods).unwrap();
         assert_eq!(accel, Accelerator::new(Modifiers::CTRL_ALT, "KeyS"));
         // It round-trips through the chord string used for persistence.
@@ -741,7 +896,11 @@ mod tests {
     #[test]
     fn egui_chord_maps_space_digits_and_cmd_modifier() {
         // Space is a named code; ⌘ (mac_cmd) maps to meta, not command/ctrl.
-        let mods = egui::Modifiers { mac_cmd: true, command: true, ..Default::default() };
+        let mods = egui::Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Default::default()
+        };
         let accel = egui_chord_to_accelerator(egui::Key::Space, mods).unwrap();
         assert_eq!(accel.code, "Space");
         assert!(accel.mods.meta && !accel.mods.ctrl);

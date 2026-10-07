@@ -21,9 +21,7 @@ pub use models::{
     AttemptSource, AttemptStatus, Correction, CorrectionAttempt, CorrectionSource, Session,
     SessionMode, SessionStatus,
 };
-pub use queries::{
-    HistoryRow, NewCorrection, NewCorrectionAttempt, NewSession, SessionDetail,
-};
+pub use queries::{HistoryRow, NewCorrection, NewCorrectionAttempt, NewSession, SessionDetail};
 pub use store::{HistoryStore, NoopWipeNotifier, OpenOutcome, WipeNotifier};
 
 #[cfg(test)]
@@ -42,7 +40,8 @@ mod tests {
             assert!(SCHEMA_SQL.contains(table), "missing: {table}");
         }
         // CHECK constraints present.
-        assert!(SCHEMA_SQL.contains("status IN ('ok', 'cleanup_fallback', 'transcribe_failed', 'cancelled')"));
+        assert!(SCHEMA_SQL
+            .contains("status IN ('ok', 'cleanup_fallback', 'transcribe_failed', 'cancelled')"));
         assert!(SCHEMA_SQL.contains("mode IN ('clipboard', 'shell', 'serve')"));
         // Pragmas documented as a comment (run per-connection, not in DDL).
         assert!(SCHEMA_SQL.contains("PRAGMA journal_mode = WAL"));
@@ -53,7 +52,8 @@ mod tests {
     fn schema_is_valid_sqlite_ddl() {
         // Apply the schema to an in-memory db to prove it parses & executes.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA_SQL).expect("schema.sql must be valid DDL");
+        conn.execute_batch(SCHEMA_SQL)
+            .expect("schema.sql must be valid DDL");
         // Spot-check a table and an index exist.
         let n: i64 = conn
             .query_row(

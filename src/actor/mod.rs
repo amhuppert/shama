@@ -29,7 +29,6 @@
 //! project switch cannot corrupt an in-progress transcription (§ 9.2 step 4).
 
 pub mod pipeline;
-pub mod supervisor;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,12 +37,15 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::audio::capture::{AudioCapture, CaptureSession};
+#[cfg(test)]
+use crate::backends::PreparedCleanup;
 use crate::backends::{
-    AudioBytes, CleanupBackend, CleanupInput, CleanupOutcome, RawTranscript, TranscriptionBackend,
-    TranscriptionContext,
+    AudioBytes, CleanupBackend, RawTranscript, TranscriptionBackend, TranscriptionContext,
 };
 use crate::config::AppConfig;
-use crate::domain::commands::{Command, ServeStatus, ServeTranscribe, ServeTranscribeResponse};
+use crate::domain::commands::{
+    Command, ServeError, ServeResult, ServeStatus, ServeTranscribe, ServeTranscribeResponse,
+};
 use crate::domain::events::{ErrorLevel, UiEvent, UI_EVENT_CHANNEL_CAPACITY};
 use crate::domain::ids::{Mode, ProjectId};
 use crate::domain::job::RecordingJob;
@@ -91,16 +93,13 @@ pub struct ActorBackends {
     pub notification: Arc<dyn NotificationBackend>,
     pub feedback: Arc<dyn FeedbackSoundBackend>,
     pub snapshot_resolver: Arc<dyn SnapshotResolver>,
-    /// Live audio capture (DI seam, spec § 5.7). `Some` in production (cpal);
-    /// `None` in actor unit tests, which inject audio via [`StateActor::supply_audio`]
-    /// instead (§ 16.4: CI does not exercise the cpal device path).
-    pub audio_capture: Option<Arc<dyn AudioCapture>>,
+    pub audio_capture: Arc<dyn AudioCapture>,
 }
 
 /// Audio captured for a recording, already normalized + encoded to WAV by the
 /// time it reaches the pipeline for native capture. The serve API can inject
 /// other OpenAI-supported formats and carries their metadata alongside the
-/// bytes. Tests inject it directly via [`StateActor::supply_audio`] so the
+/// bytes. Capture tests use the same ring-buffer path through FakeCapture so the
 /// §16.1 traces don't need a `cpal` device (spec § 16.4 "CI does not exercise
 /// the cpal path").
 #[derive(Clone, Debug)]
@@ -108,7 +107,7 @@ pub struct CapturedAudio {
     /// Encoded bytes for the transcription backend.
     pub bytes: Vec<u8>,
     /// Canonical filename/MIME for those bytes.
-    pub format: crate::audio::AudioFormat,
+    pub format: crate::audio::UploadFormat,
     /// Normalized capture duration in ms (drives the FR-G5.9 sub-300 ms discard).
     pub duration_ms: u64,
     /// Diagnostics from normalization (e.g. saturation count) to persist.
@@ -116,21 +115,11 @@ pub struct CapturedAudio {
 }
 
 impl CapturedAudio {
-    /// A trivially-usable clip (≥ 300 ms) for tests that already hold WAV bytes.
-    pub fn from_wav(wav: Vec<u8>, duration_ms: u64) -> Self {
-        CapturedAudio {
-            bytes: wav,
-            format: crate::audio::AudioFormat::wav(),
-            duration_ms,
-            diagnostics: Vec::new(),
-        }
-    }
-
     /// A trivially-usable clip (≥ 300 ms) for serve callers that already hold
     /// encoded audio bytes plus upload-derived metadata.
     pub fn from_upload(
         bytes: Vec<u8>,
-        format: crate::audio::AudioFormat,
+        format: crate::audio::UploadFormat,
         duration_ms: u64,
     ) -> Self {
         CapturedAudio {
@@ -139,6 +128,27 @@ impl CapturedAudio {
             duration_ms,
             diagnostics: Vec::new(),
         }
+    }
+}
+
+/// Resources with the same capture lifetime live together; backend work remains
+/// local to the awaited pipeline stage instead of a second mirrored state machine.
+struct ActiveCapture {
+    session: CaptureSession,
+    samples: Vec<f32>,
+    started: tokio::time::Instant,
+    limit_ms: u64,
+}
+impl ActiveCapture {
+    fn open(backend: &dyn AudioCapture, limit_ms: u64) -> Result<Self> {
+        let mut session = backend.open()?;
+        session.arm()?;
+        Ok(Self {
+            session,
+            samples: Vec::new(),
+            started: tokio::time::Instant::now(),
+            limit_ms: limit_ms.max(1),
+        })
     }
 }
 
@@ -180,6 +190,7 @@ const AUDIO_DRAIN_INTERVAL_MS: u64 = 100;
 enum RunEvent {
     Cmd(Option<Command>),
     Tick,
+    Retention,
 }
 
 /// The single source of truth for app phase + the pipeline owner (spec § 5).
@@ -196,35 +207,22 @@ pub struct StateActor {
     /// The in-flight normal recording job's snapshot + cancel token (§ 5.4).
     /// `Some` from `Recording` entry until the pipeline ends.
     job: Option<RecordingJob>,
-    /// The live capture session armed at `Recording` entry (spec § 5.7). `Some`
-    /// only while a normal recording's stream is armed; dropped (releasing the
-    /// mic) when the recording ends/stops/cancels by any path (FR-G3.6).
-    recording_session: Option<CaptureSession>,
-    /// Audio captured for the in-flight job (drained+normalized at stop, or
-    /// injected by tests via [`StateActor::supply_audio`]).
-    captured: Option<CapturedAudio>,
-    /// Interleaved `f32` samples accumulated from the capture ring by the
-    /// periodic drain tick while a session is armed (spec § 5.7). The ring holds
-    /// only ~5 s, so it must be emptied continuously — not just at stop — or
-    /// recordings longer than the ring overflow. Reset at arm; consumed at stop.
-    recording_samples: Vec<f32>,
-    /// Monotonic start of the active recording / dictation sub-recording, used to
-    /// advance the indicator's `elapsed_ms` on the periodic tick (FR-G3.2, ≥5 Hz).
-    /// `Some` only while `Phase::Recording` / `CorrectingRecordingInstr`.
-    recording_started: Option<std::time::Instant>,
+    capture: Option<ActiveCapture>,
     /// Correction context while a `Correcting::*` phase is active.
     correction: Option<CorrectionContext>,
-    /// Audio captured for an in-flight dictated-instruction sub-recording.
-    correction_audio: Option<CapturedAudio>,
     /// Cancellation token for the in-flight correction sub-stage (instruction
     /// transcription / correction cleanup). `Some` only while one is running.
     correction_cancel: Option<CancellationToken>,
     /// Reply channel for an in-flight `serve` request (FR-G10.3).
-    serve_reply: Option<tokio::sync::oneshot::Sender<Result<ServeTranscribeResponse>>>,
+    serve_reply: Option<tokio::sync::oneshot::Sender<ServeResult>>,
     /// Set when a `QuitConfirmed` is consumed *mid-stage* by [`Self::await_stage`]
     /// (the command never reaches [`Self::handle`], so the run loop checks this
     /// flag to end after the stage finalizes its §5.3 durable persistence).
     quit_pending: bool,
+    has_api_key: bool,
+    dependencies_degraded: bool,
+    hotkeys_available: bool,
+    hotkey_conflicts: bool,
 }
 
 /// Handles returned by [`StateActor::new`] so callers (L5 / tests) can drive the
@@ -249,6 +247,10 @@ impl StateActor {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
 
         let actor = StateActor {
+            has_api_key: initial.health != crate::domain::Health::Setup,
+            dependencies_degraded: initial.health == crate::domain::Health::Degraded,
+            hotkeys_available: true,
+            hotkey_conflicts: initial.health == crate::domain::Health::Conflict,
             state: initial,
             state_tx,
             event_tx: event_tx.clone(),
@@ -257,12 +259,8 @@ impl StateActor {
             store,
             config,
             job: None,
-            recording_session: None,
-            captured: None,
-            recording_samples: Vec::new(),
-            recording_started: None,
+            capture: None,
             correction: None,
-            correction_audio: None,
             correction_cancel: None,
             serve_reply: None,
             quit_pending: false,
@@ -282,12 +280,7 @@ impl StateActor {
     /// published state and `Phase` invariants (cancel availability, elapsed
     /// reset on `Idle`) in lockstep.
     fn set_phase(&mut self, phase: Phase) {
-        self.state.cancel_available = phase.cancel_available();
-        if phase == Phase::Idle {
-            self.state.elapsed_ms = 0;
-            self.state.mode = Mode::Clipboard;
-        }
-        self.state.phase = phase;
+        self.state.set_phase(phase);
         self.publish();
     }
 
@@ -335,55 +328,44 @@ impl StateActor {
             .unwrap_or(0)
     }
 
-    // ---- test/serve audio injection --------------------------------------
-
-    /// Supply the captured audio for the in-flight normal recording. The real
-    /// drain stage calls this when the ring is drained + normalized + encoded;
-    /// tests call it directly to inject a clip without a `cpal` device. No-op if
-    /// not currently `Recording` for a normal job.
-    pub fn supply_audio(&mut self, audio: CapturedAudio) {
-        if self.state.phase == Phase::Recording {
-            self.captured = Some(audio);
-        } else if self.state.phase == Phase::CorrectingRecordingInstr {
-            self.correction_audio = Some(audio);
-        }
-    }
-
     // ---- the run loop -----------------------------------------------------
 
     /// Run the actor until the command channel closes or a `QuitConfirmed` is
     /// processed. Each command is fully handled before the next is taken; long
     /// pipeline stages internally listen for cancel/quit (see module docs).
     pub async fn run(mut self) {
+        self.retain_history().await;
+        let day = std::time::Duration::from_secs(86400);
+        let mut retention = tokio::time::interval_at(tokio::time::Instant::now() + day, day);
         // Publish the initial state so late UI subscribers see it.
         self.publish();
         // Drive commands and — while a capture stream is armed — a periodic drain
         // of the audio ring into `recording_samples` (spec § 5.7: the ~5 s ring
         // must be emptied continuously, not only at stop). The drain branch is
         // disabled (zero overhead) whenever no session is armed.
-        let mut drain = tokio::time::interval(std::time::Duration::from_millis(
-            AUDIO_DRAIN_INTERVAL_MS,
-        ));
+        let mut drain =
+            tokio::time::interval(std::time::Duration::from_millis(AUDIO_DRAIN_INTERVAL_MS));
         drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let event = tokio::select! {
                 maybe = self.cmd_rx.recv() => RunEvent::Cmd(maybe),
-                _ = drain.tick(), if self.recording_started.is_some() => RunEvent::Tick,
+                _ = drain.tick(), if self.capture.is_some() => RunEvent::Tick,
+                _ = retention.tick(), if self.state.phase == Phase::Idle => RunEvent::Retention,
             };
             match event {
                 RunEvent::Cmd(Some(cmd)) => {
                     if self.handle(cmd).await {
                         break; // QuitConfirmed
                     }
-                    if self.quit_pending {
-                        // A QuitConfirmed was consumed mid-stage by
-                        // `await_stage` (inside the pipeline this `handle`
-                        // drove); its durable persistence is done — stop now.
-                        break;
-                    }
                 }
                 RunEvent::Cmd(None) => break, // all senders dropped
-                RunEvent::Tick => self.recording_tick(),
+                RunEvent::Tick => self.recording_tick().await,
+                RunEvent::Retention => self.retain_history().await,
+            }
+            // Both commands and capture-limit ticks can await a pipeline stage.
+            // Honor a quit consumed there only after durable finalization.
+            if self.quit_pending {
+                break;
             }
         }
         // Channel closed (all senders dropped) or quit: best-effort shutdown.
@@ -396,33 +378,158 @@ impl StateActor {
     /// (spec § 5.7), and (2) advance the indicator's `elapsed_ms` from the
     /// monotonic start and republish so the pill timer counts up (FR-G3.2). The
     /// 100 ms cadence is 10 Hz, above the ≥5 Hz indicator requirement.
-    fn recording_tick(&mut self) {
-        if let Some(session) = self.recording_session.as_ref() {
-            session.consumer.drain_into(&mut self.recording_samples);
+    async fn recording_tick(&mut self) {
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        capture.session.consumer.drain_into(&mut capture.samples);
+        self.state.elapsed_ms = capture.started.elapsed().as_millis() as u64;
+        let failed =
+            capture.session.consumer.stream_failed() || capture.session.consumer.overflowed();
+        let full = self.state.elapsed_ms >= capture.limit_ms;
+        self.publish();
+        if failed || full {
+            if self.state.phase == Phase::CorrectingRecordingInstr {
+                self.on_stop_dictate().await;
+            } else {
+                self.on_stop_recording().await;
+            }
         }
-        if let Some(started) = self.recording_started {
-            self.state.elapsed_ms = started.elapsed().as_millis() as u64;
-            self.publish();
+    }
+
+    async fn handle_common(&mut self, cmd: Command) -> Option<Command> {
+        match cmd {
+            Command::SetActiveProject(id) => self.on_set_active_project(id).await,
+            Command::CatalogChanged(ids) => {
+                if self
+                    .state
+                    .active_project_id
+                    .as_ref()
+                    .is_some_and(|id| !ids.contains(id))
+                {
+                    self.on_set_active_project(None).await;
+                } else {
+                    self.emit(UiEvent::ActiveProjectChanged);
+                }
+            }
+            Command::DependencyReadiness {
+                has_api_key,
+                degraded,
+            } => {
+                self.has_api_key = has_api_key;
+                self.dependencies_degraded = degraded;
+                self.publish_readiness();
+            }
+            Command::HotkeyReadiness {
+                available,
+                conflicts,
+            } => {
+                self.hotkeys_available = available;
+                self.hotkey_conflicts = conflicts;
+                self.publish_readiness();
+            }
+            Command::DeleteSession(id) => self.mutate_history(Some(id)).await,
+            Command::ClearHistory => self.mutate_history(None).await,
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn publish_readiness(&mut self) {
+        use crate::domain::Health;
+        self.state.health = if !self.has_api_key {
+            Health::Setup
+        } else if !self.hotkeys_available || self.hotkey_conflicts {
+            Health::Conflict
+        } else if self.dependencies_degraded {
+            Health::Degraded
+        } else {
+            Health::Ok
+        };
+        self.publish();
+    }
+
+    async fn mutate_history(&mut self, session_id: Option<i64>) {
+        if self.state.phase != Phase::Idle {
+            self.notify_ignored();
+            return;
+        }
+        let result = match session_id {
+            Some(id) => self.store.delete_session(id).await.map(|_| ()),
+            None => self.store.clear_history().await,
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_last_session().await;
+                self.emit(UiEvent::HistoryChanged);
+            }
+            Err(e) => self.error(
+                ErrorLevel::Error,
+                format!("history could not be changed: {e}"),
+            ),
+        }
+    }
+
+    async fn refresh_last_session(&mut self) {
+        match self.store.last_session_id().await {
+            Ok(id) => {
+                self.state.last_session_id = id;
+                self.publish();
+            }
+            Err(e) => self.error(ErrorLevel::Error, format!("history could not be read: {e}")),
+        }
+    }
+
+    async fn retain_history(&mut self) {
+        match self
+            .store
+            .apply_retention(self.config.preferences.retention.clone(), Self::now_ms())
+            .await
+        {
+            Ok(n) if n > 0 => {
+                self.refresh_last_session().await;
+                self.emit(UiEvent::HistoryChanged);
+            }
+            Ok(_) => {}
+            Err(e) => self.error(ErrorLevel::Warn, format!("history retention failed: {e}")),
         }
     }
 
     /// Dispatch one command. Returns `true` when the actor should stop (quit).
     async fn handle(&mut self, cmd: Command) -> bool {
+        let Some(cmd) = self.handle_common(cmd).await else {
+            return false;
+        };
         match cmd {
+            Command::DeleteSession(_)
+            | Command::ClearHistory
+            | Command::CatalogChanged(_)
+            | Command::DependencyReadiness { .. }
+            | Command::HotkeyReadiness { .. }
+            | Command::SetActiveProject(_) => unreachable!("handled by common dispatch"),
+            Command::RecordToggle(mode) => match self.state.phase {
+                Phase::Idle => self.on_start_recording(mode).await,
+                Phase::Recording => self.on_stop_recording().await,
+                Phase::CorrectingAwaitingInstructions => self.on_start_dictate().await,
+                Phase::CorrectingRecordingInstr => self.on_stop_dictate().await,
+                Phase::Transcribing
+                | Phase::Cleaning
+                | Phase::CorrectingTranscribingInstr
+                | Phase::CorrectingCleaning => self.notify_ignored(),
+            },
             Command::StartRecording(mode) => self.on_start_recording(mode).await,
             Command::StopRecording => self.on_stop_recording().await,
             Command::Cancel => self.on_cancel().await,
-            Command::SetActiveProject(id) => self.on_set_active_project(id).await,
             Command::OpenHistory => self.on_open_history(),
-            Command::OpenSetup => { /* surface-only; opening is an L4 viewport concern */ }
             Command::CorrectLast => self.on_correct_last().await,
             Command::StartDictateInstructions => self.on_start_dictate().await,
             Command::StopDictateInstructions => self.on_stop_dictate().await,
-            Command::SubmitCorrection { instructions } => self.on_submit_correction(instructions).await,
+            Command::SubmitCorrection { instructions } => {
+                self.on_submit_correction(instructions).await
+            }
             Command::ServeTranscribe(req) => self.on_serve_transcribe(req).await,
-            Command::Quit => self.on_quit().await,
             Command::QuitConfirmed => {
-                self.on_quit_confirmed().await;
+                self.shutdown().await;
                 return true;
             }
         }
@@ -436,6 +543,13 @@ impl StateActor {
     /// `Idle → Recording`: build the job snapshot, play the start sound, and arm
     /// capture. Hotkey-ignore semantics apply in any non-`Idle` phase (§ 5.3).
     async fn on_start_recording(&mut self, mode: Mode) {
+        if self.state.health == crate::domain::Health::Setup {
+            self.error(
+                ErrorLevel::Warn,
+                "Save an OpenAI API key in Setup before recording",
+            );
+            return;
+        }
         if self.state.phase != Phase::Idle {
             self.notify_ignored();
             return;
@@ -448,48 +562,26 @@ impl StateActor {
             tracing::debug!(diagnostic = %d, "snapshot resolution diagnostic");
         }
         let job = RecordingJob::new(mode, self.state.active_project_id.clone(), snapshot);
-        self.backends
-            .feedback
-            .play(FeedbackSoundEvent::RecordingStarted, job.config_snapshot.beep_enabled);
+        self.backends.feedback.play(
+            FeedbackSoundEvent::RecordingStarted,
+            job.config_snapshot.beep_enabled,
+        );
 
-        self.state.mode = mode;
-        self.job = Some(job);
-        self.captured = None;
-        self.recording_session = None;
-        self.recording_samples.clear();
-        self.recording_started = Some(std::time::Instant::now());
-        self.set_phase(Phase::Recording);
-
-        // Arm the live capture stream (spec § 5.7). Tests leave `audio_capture`
-        // None and inject audio via `supply_audio`, so the existing traces are
-        // unchanged. `open()` is on-record for v1.
-        // TODO(NFR-G3): prewarm a configured-but-not-armed stream at startup so
-        // hotkey→capture latency excludes device open; rebuild on device change.
-        if let Some(cap) = self.backends.audio_capture.clone() {
-            let mut session = match cap.open() {
-                Ok(s) => s,
-                Err(e) => {
-                    // FR-G5/§5.7: a denied/absent mic surfaces here. Surface the
-                    // spec-worded notice and never enter a broken Recording.
-                    let msg = if e.to_string().contains("incompatible") {
-                        "audio device incompatible"
-                    } else {
-                        "microphone unavailable"
-                    };
-                    self.error(ErrorLevel::Error, msg);
-                    tracing::warn!(error = %e, "audio capture open failed");
-                    self.finish_to_idle();
-                    return;
-                }
-            };
-            if let Err(e) = session.arm() {
-                self.error(ErrorLevel::Error, "microphone unavailable");
-                tracing::warn!(error = %e, "audio capture arm failed");
-                self.finish_to_idle();
+        let limit_ms = if mode == Mode::Shell {
+            self.config.settings.recording.shell_max_duration_ms
+        } else {
+            job.config_snapshot.max_duration_ms
+        };
+        match ActiveCapture::open(self.backends.audio_capture.as_ref(), limit_ms) {
+            Ok(capture) => self.capture = Some(capture),
+            Err(e) => {
+                self.error(ErrorLevel::Error, format!("microphone unavailable: {e}"));
                 return;
             }
-            self.recording_session = Some(session);
         }
+        self.state.mode = mode;
+        self.job = Some(job);
+        self.set_phase(Phase::Recording);
     }
 
     /// `Recording → Transcribing → Cleaning → Idle` (stop-and-process, § 9.1).
@@ -505,44 +597,22 @@ impl StateActor {
             self.set_phase(Phase::Idle);
             return;
         };
-        self.backends
-            .feedback
-            .play(FeedbackSoundEvent::RecordingStopped, job.config_snapshot.beep_enabled);
-        // Freeze the indicator timer at the final recording length (no longer
-        // advanced once we leave `Recording`; `set_phase` clears it at `Idle`).
-        self.recording_started = None;
-
-        // Live capture (spec § 5.7): stop the stream, drain the ring, normalize +
-        // encode to a WAV, and stash it as `captured`. On any failure, notify +
-        // recover to Idle (no session row). A silent/denied-mic stream drains to a
-        // tiny/empty clip that the sub-300 ms guard below discards gracefully
-        // instead of sending an empty WAV to OpenAI. Tests leave `recording_session`
-        // None and inject via `supply_audio`, so the existing traces are unchanged.
-        if let Some(mut session) = self.recording_session.take() {
-            let samples = std::mem::take(&mut self.recording_samples);
-            match Self::drain_and_encode(
-                &mut session,
-                samples,
-                self.config.settings.recording.in_memory_threshold_bytes,
-            ) {
-                Ok(captured) => self.captured = Some(captured),
-                Err(e) => {
-                    self.error(ErrorLevel::Error, format!("audio capture failed: {e}"));
-                    self.finish_to_idle();
-                    return;
-                }
+        self.backends.feedback.play(
+            FeedbackSoundEvent::RecordingStopped,
+            job.config_snapshot.beep_enabled,
+        );
+        let Some(capture) = self.capture.take() else {
+            self.finish_to_idle();
+            return;
+        };
+        let audio = match Self::drain_and_encode(capture) {
+            Ok(audio) => audio,
+            Err(e) => {
+                self.error(ErrorLevel::Error, format!("audio capture failed: {e}"));
+                self.finish_to_idle();
+                return;
             }
-            // `session` drops here, releasing the mic/stream regardless.
-        }
-
-        // The drain stage (above) or a test's `supply_audio` supplies the audio.
-        // If none was supplied (e.g. zero captured frames), treat as sub-min.
-        let audio = self.captured.take().unwrap_or_else(|| CapturedAudio {
-            bytes: Vec::new(),
-            format: crate::audio::AudioFormat::wav(),
-            duration_ms: 0,
-            diagnostics: vec!["no audio captured".into()],
-        });
+        };
 
         // FR-G5.9: sub-300 ms is accidental — discard with notification, no row.
         let min_ms = self.config.settings.recording.min_capture_ms;
@@ -566,11 +636,9 @@ impl StateActor {
     /// keeping the borrow on `self.recording_session` short. Surfaces a ring
     /// overflow as an `audio_buffer_overflow` error (the actor notifies + returns
     /// to Idle, spec § 5.7 overflow policy).
-    fn drain_and_encode(
-        session: &mut CaptureSession,
-        mut samples: Vec<f32>,
-        in_memory_threshold_bytes: usize,
-    ) -> Result<CapturedAudio> {
+    fn drain_and_encode(mut capture: ActiveCapture) -> Result<CapturedAudio> {
+        let session = &mut capture.session;
+        let mut samples = capture.samples;
         // Stop delivering, then drain whatever the producer committed since the
         // last periodic drain tick (`samples` already holds the bulk of a long
         // recording). The loop guards against a final block landing between drains.
@@ -581,23 +649,30 @@ impl StateActor {
                 break;
             }
         }
+        if session.consumer.stream_failed() {
+            return Err(crate::error::CaptureFailure::StreamFailed.into());
+        }
         if session.consumer.overflowed() {
-            return Err(AppError::Audio(
-                "audio_buffer_overflow: capture ring overflowed; recording could not be trusted"
-                    .into(),
-            ));
+            return Err(crate::error::CaptureFailure::Overflow.into());
         }
 
+        // Bound even a final callback block to the configured duration.
+        let sample_cap = (capture.limit_ms as u128
+            * session.format.sample_rate as u128
+            * session.format.channels as u128
+            / 1000)
+            .min(usize::MAX as u128) as usize;
+        samples.truncate(sample_cap);
         let src = session.sample_source(&samples);
         let norm = crate::audio::normalize_to_pcm16_16k_mono(src)?;
-        let encoded = crate::audio::encode_wav_16k_mono(&norm.samples, in_memory_threshold_bytes)?;
+        let encoded = crate::audio::encode_wav_16k_mono(&norm.samples)?;
         let mut diagnostics = Vec::new();
         if let Some(d) = norm.saturation_diagnostic() {
             diagnostics.push(d);
         }
         Ok(CapturedAudio {
-            bytes: encoded.bytes().to_vec(),
-            format: crate::audio::AudioFormat::wav(),
+            bytes: encoded,
+            format: crate::audio::UploadFormat::wav(),
             duration_ms: norm.duration_ms,
             diagnostics,
         })
@@ -634,7 +709,10 @@ impl StateActor {
             // so file mode is irrelevant here.
             None,
         );
-        let vocab = pre.transcription_prompt.clone();
+        let vocab = pre
+            .transcription_prompt
+            .clone()
+            .unwrap_or_else(|| crate::prompts::TRANSCRIPTION_BASE.into());
 
         // Safe diagnostic (length + duration only, never the bytes) so future
         // audio issues — e.g. an empty WAV reaching OpenAI — are diagnosable.
@@ -647,11 +725,11 @@ impl StateActor {
         let transcript = {
             let backend = self.backends.transcription.clone();
             let ctx = TranscriptionContext {
-                vocabulary_prompt: vocab.as_deref(),
+                vocabulary_prompt: Some(&vocab),
                 language_hint: None,
                 audio_format: audio.format,
             };
-            let fut = backend.transcribe(AudioBytes(audio.bytes.clone()), &ctx, job.cancel.clone());
+            let fut = backend.transcribe(AudioBytes(audio.bytes), &ctx, job.cancel.clone());
             self.await_stage(fut, &job.cancel).await
         };
 
@@ -667,7 +745,7 @@ impl StateActor {
                     Some("cancelled during transcription".into()),
                 )
                 .await;
-                self.fail_serve("cancelled", "transcribe_failed");
+                self.fail_serve("cancelled");
                 self.finish_to_idle();
                 return;
             }
@@ -683,7 +761,7 @@ impl StateActor {
                     Some(msg.clone()),
                 )
                 .await;
-                self.fail_serve(&msg, "transcribe_failed");
+                self.fail_serve(&msg);
                 self.finish_to_idle();
                 return;
             }
@@ -698,45 +776,22 @@ impl StateActor {
             self.config.settings.prompt.transcription_cap_bytes,
             prior_output,
         );
-        let persisted = prompts.to_persisted(snapshot, &audio.diagnostics);
 
         let outcome = {
             let backend = self.backends.cleanup.clone();
-            let input = CleanupInput {
-                raw_transcript: &raw,
-                config_snapshot: snapshot,
-                prompt_inputs: Some(&persisted),
-                prior_clean: None,
-                refinement_instructions: None,
-                prior_output,
-            };
-            let fut = backend.clean(input, job.cancel.clone());
+            let fut = backend.clean(&prompts.cleanup, job.cancel.clone());
             self.await_stage(fut, &job.cancel).await
         };
 
-        let outcome = match outcome {
-            Ok(o) => o,
-            Err(AppError::Cancelled) => {
-                // Cancel during normal Cleaning → cleanup_fallback (§ 5.3):
-                // raw exists, so we never throw it away. clipboard = raw.
-                CleanupOutcome::Fallback {
-                    text: raw.clone(),
-                    error: "cancelled during cleanup".into(),
-                }
-            }
-            Err(e) => {
-                // Unexpected cleanup error → fallback carrying the error so raw
-                // is preserved (the Claude backend itself returns Fallback, but
-                // a transport-level Err is mapped defensively here).
-                CleanupOutcome::Fallback {
-                    text: raw.clone(),
-                    error: e.to_string(),
-                }
-            }
-        };
-
-        self.commit_normal_session(&job, raw, audio.duration_ms, &outcome, &prompts, &audio.diagnostics)
-            .await;
+        self.commit_normal_session(
+            &job,
+            raw,
+            audio.duration_ms,
+            &outcome,
+            &prompts,
+            &audio.diagnostics,
+        )
+        .await;
     }
 
     /// Persist the terminal normal-session row, set the clipboard, emit the
@@ -747,7 +802,7 @@ impl StateActor {
         job: &RecordingJob,
         raw: String,
         duration_ms: u64,
-        outcome: &CleanupOutcome,
+        outcome: &Result<String>,
         prompts: &AssembledPrompts,
         extra_diagnostics: &[String],
     ) {
@@ -765,32 +820,47 @@ impl StateActor {
         let clipboard_text = new.clean_text.clone().unwrap_or_else(|| raw.clone());
         let status = new.status;
 
-        match self.store.insert_session(new).await {
-            Ok(session_id) => {
-                self.state.last_session_id = Some(session_id);
-                // Clipboard (§ 9.1 step 7). A clipboard failure is surfaced but
-                // does not undo the durable row.
-                if let Err(e) = self.backends.clipboard.set_text(&clipboard_text) {
-                    self.error(ErrorLevel::Warn, format!("clipboard set failed: {e}"));
-                }
-                if status == SessionStatus::CleanupFallback {
-                    self.backends
-                        .feedback
-                        .play(FeedbackSoundEvent::CleanupFallback, job.config_snapshot.beep_enabled);
-                }
+        let copied = self.copy_result(&clipboard_text);
+        if status == SessionStatus::CleanupFallback {
+            self.backends.feedback.play(
+                FeedbackSoundEvent::CleanupFallback,
+                job.config_snapshot.beep_enabled,
+            );
+        }
+        let session_id = match self.store.insert_session(new).await {
+            Ok(id) => {
+                self.state.last_session_id = Some(id);
                 self.emit(UiEvent::SessionCommitted {
-                    session_id,
+                    session_id: id,
                     status,
+                    copied,
                 });
-                // Reply to a pending serve request (FR-G10.3).
-                self.reply_serve_ok(&raw, &clipboard_text, status, session_id);
+                Some(id)
             }
             Err(e) => {
-                self.error(ErrorLevel::Error, format!("failed to persist session: {e}"));
-                self.fail_serve(&e.to_string(), "cleanup_failed");
+                self.error(
+                    ErrorLevel::Error,
+                    format!("text produced, but history could not be saved: {e}"),
+                );
+                self.emit(UiEvent::ResultUnsaved {
+                    text: clipboard_text.clone(),
+                    copied,
+                });
+                None
+            }
+        };
+        self.reply_serve_ok(&raw, &clipboard_text, status, session_id);
+        self.finish_to_idle();
+    }
+
+    fn copy_result(&self, text: &str) -> bool {
+        match self.backends.clipboard.set_text(text) {
+            Ok(()) => true,
+            Err(e) => {
+                self.error(ErrorLevel::Warn, format!("clipboard set failed: {e}"));
+                false
             }
         }
-        self.finish_to_idle();
     }
 
     /// Persist a `transcribe_failed` / `cancelled` diagnostic session row when
@@ -815,7 +885,10 @@ impl StateActor {
             &job.config_snapshot,
         );
         if let Err(e) = self.store.insert_session(new).await {
-            self.error(ErrorLevel::Error, format!("failed to persist diagnostic row: {e}"));
+            self.error(
+                ErrorLevel::Error,
+                format!("failed to persist diagnostic row: {e}"),
+            );
         }
     }
 
@@ -825,7 +898,6 @@ impl StateActor {
     fn finish_to_idle(&mut self) {
         self.discard_recording_session();
         self.job = None;
-        self.captured = None;
         self.serve_reply = None;
         self.set_phase(Phase::Idle);
     }
@@ -835,11 +907,8 @@ impl StateActor {
     /// encoding (cancel/quit/error). A best-effort `stop()` error is ignored —
     /// dropping the session releases the device regardless.
     fn discard_recording_session(&mut self) {
-        self.recording_samples.clear();
-        self.recording_started = None;
-        if let Some(mut session) = self.recording_session.take() {
-            let _ = session.stop();
-            // `session` drops here, releasing the cpal stream.
+        if let Some(mut capture) = self.capture.take() {
+            let _ = capture.session.stop();
         }
     }
 
@@ -892,7 +961,6 @@ impl StateActor {
                 self.discard_recording_session();
                 self.write_cancelled_correction(AttemptSource::DictatedAborted, None)
                     .await;
-                self.correction_audio = None;
                 if let Some(c) = &mut self.correction {
                     c.attempt_started_at = None;
                 }
@@ -905,7 +973,7 @@ impl StateActor {
                     tok.cancel();
                 }
             }
-            _ => { /* Idle/Error: no-op (§ 5.3) */ }
+            Phase::Idle => {}
         }
     }
 
@@ -917,11 +985,13 @@ impl StateActor {
     /// snapshot is immutable, § 5.4); the change applies to the next recording.
     async fn on_set_active_project(&mut self, id: Option<ProjectId>) {
         self.state.active_project_id = id.clone();
-        // active_project_name resolution is an L4 concern (registry lookup); the
+        // Display names are resolved from ProjectCatalog; the
         // actor stores the id and lets the tray/UI resolve the display name.
-        self.state.active_project_name = None;
         if let Err(e) = self.store.set_last_active_project_id(id).await {
-            self.error(ErrorLevel::Warn, format!("failed to persist active project: {e}"));
+            self.error(
+                ErrorLevel::Warn,
+                format!("failed to persist active project: {e}"),
+            );
         }
         self.publish();
         self.emit(UiEvent::ActiveProjectChanged);
@@ -937,8 +1007,9 @@ impl StateActor {
     fn on_open_history(&mut self) {
         if self.state.phase != Phase::Idle {
             self.notify_ignored();
+        } else {
+            self.emit(UiEvent::HistoryRequested);
         }
-        // In Idle: the L4 UI layer observes the command/opens the viewport.
     }
 
     // =======================================================================
@@ -954,20 +1025,20 @@ impl StateActor {
             return;
         }
         let Some(session_id) = self.state.last_session_id else {
-            self.backends.notification.notify(
-                NoticeLevel::Info,
-                "Shama",
-                "no correctable session",
-            );
+            self.backends
+                .notification
+                .notify(NoticeLevel::Info, "Shama", "no correctable session");
             return;
         };
         // Load the base session + latest revision by value (FR-G7.3/7.5.c).
         let session = match self.store.get_session(session_id).await {
             Ok(Some(s)) => s,
             Ok(None) => {
-                self.backends
-                    .notification
-                    .notify(NoticeLevel::Info, "Shama", "no correctable session");
+                self.backends.notification.notify(
+                    NoticeLevel::Info,
+                    "Shama",
+                    "no correctable session",
+                );
                 return;
             }
             Err(e) => {
@@ -975,13 +1046,16 @@ impl StateActor {
                 return;
             }
         };
-        let latest = self
-            .store
-            .latest_clean_text(session_id)
-            .await
-            .ok()
-            .flatten()
-            .flatten();
+        let latest = match self.store.latest_clean_text(session_id).await {
+            Ok(text) => text.flatten(),
+            Err(e) => {
+                self.error(
+                    ErrorLevel::Error,
+                    format!("could not load latest revision: {e}"),
+                );
+                return;
+            }
+        };
 
         let snapshot: Option<RecordingConfigSnapshot> = session
             .config_snapshot_json
@@ -990,7 +1064,9 @@ impl StateActor {
         let transcription_prompt: Option<String> = session
             .prompt_inputs_json
             .as_deref()
-            .and_then(|j| serde_json::from_str::<crate::domain::prompt::PersistedPromptInputs>(j).ok())
+            .and_then(|j| {
+                serde_json::from_str::<crate::domain::prompt::PersistedPromptInputs>(j).ok()
+            })
             .and_then(|p| p.transcription_prompt);
 
         match pipeline::evaluate_correctability(
@@ -1016,7 +1092,7 @@ impl StateActor {
             pipeline::Correctability::Full => {}
         }
 
-        let session_mode = self.mode_from_session(&session);
+        let session_mode = session.mode;
         self.correction = Some(CorrectionContext {
             session_id,
             mode: session_mode,
@@ -1032,51 +1108,34 @@ impl StateActor {
         self.set_phase(Phase::CorrectingAwaitingInstructions);
     }
 
-    /// Map a loaded session's [`crate::history::models::SessionMode`] back to a
-    /// pipeline [`Mode`] for prompt-set selection during correction (FR-G11.6).
-    fn mode_from_session(&self, session: &crate::history::models::Session) -> Mode {
-        match session.mode {
-            crate::history::models::SessionMode::Clipboard => Mode::Clipboard,
-            crate::history::models::SessionMode::Shell => Mode::Shell,
-            crate::history::models::SessionMode::Serve => Mode::Serve,
-        }
-    }
-
     /// `Correcting::AwaitingInstructions → RecordingCorrInstr` (§ 9.4 step 5).
     async fn on_start_dictate(&mut self) {
+        if self.state.health == crate::domain::Health::Setup {
+            self.error(
+                ErrorLevel::Warn,
+                "Save an OpenAI API key in Setup before recording",
+            );
+            return;
+        }
         if self.state.phase != Phase::CorrectingAwaitingInstructions {
             self.notify_ignored();
             return;
         }
-        // Arm the mic for the dictated-instruction sub-recording (spec § 5.7 /
-        // FR-G7.5); the run loop's drain tick empties the ring while we record.
-        // Tests leave `audio_capture` None and inject via `supply_*`, so they skip
-        // this and `recording_session` stays None. On open/arm failure we surface
-        // the notice and stay in `AwaitingInstructions` (window open, retryable).
-        if let Some(cap) = self.backends.audio_capture.clone() {
-            let mut session = match cap.open() {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, "dictation capture open failed");
-                    self.error(ErrorLevel::Error, "microphone unavailable");
-                    return;
-                }
-            };
-            if let Err(e) = session.arm() {
-                tracing::warn!(error = %e, "dictation capture arm failed");
-                self.error(ErrorLevel::Error, "microphone unavailable");
+        match ActiveCapture::open(
+            self.backends.audio_capture.as_ref(),
+            self.config.settings.correction.instruction_max_duration_ms,
+        ) {
+            Ok(capture) => self.capture = Some(capture),
+            Err(e) => {
+                self.error(ErrorLevel::Error, format!("microphone unavailable: {e}"));
                 return;
             }
-            self.recording_samples.clear();
-            self.recording_session = Some(session);
-            self.recording_started = Some(std::time::Instant::now());
         }
         // The dictated-instruction recording starts the attempt (§ 5.3 lifecycle).
         if let Some(c) = &mut self.correction {
             c.attempt_started_at = Some(Self::now_ms());
             c.dictated = true;
         }
-        self.correction_audio = None;
         // Reuse the recording-started sound (best effort).
         let beep = self
             .correction
@@ -1101,41 +1160,39 @@ impl StateActor {
             self.finish_to_idle();
             return;
         };
-        let beep = ctx.snapshot.as_ref().map(|s| s.beep_enabled).unwrap_or(true);
+        let beep = ctx
+            .snapshot
+            .as_ref()
+            .map(|s| s.beep_enabled)
+            .unwrap_or(true);
         self.backends
             .feedback
             .play(FeedbackSoundEvent::RecordingStopped, beep);
-        self.recording_started = None; // freeze the indicator timer
-
-        // In production a session was armed in `on_start_dictate`: stop + drain +
-        // encode it (the run loop already drained most of it into
-        // `recording_samples`). On capture failure (e.g. overflow) surface the
-        // notice and stay in `AwaitingInstructions`. Tests inject `correction_audio`
-        // and leave `recording_session` None, so they take the else branch.
-        let audio = if let Some(mut session) = self.recording_session.take() {
-            let samples = std::mem::take(&mut self.recording_samples);
-            match Self::drain_and_encode(
-                &mut session,
-                samples,
-                self.config.settings.recording.in_memory_threshold_bytes,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(error = %e, "dictation capture failed");
-                    self.error(ErrorLevel::Error, format!("audio capture failed: {e}"));
-                    self.set_phase(Phase::CorrectingAwaitingInstructions);
-                    return;
-                }
-            }
-        } else {
-            self.correction_audio.take().unwrap_or_else(|| CapturedAudio {
-                bytes: Vec::new(),
-                format: crate::audio::AudioFormat::wav(),
-                duration_ms: 0,
-                diagnostics: Vec::new(),
-            })
+        let Some(capture) = self.capture.take() else {
+            self.stay_open_for_retry();
+            return;
         };
-
+        let audio = match Self::drain_and_encode(capture) {
+            Ok(audio) => audio,
+            Err(e) => {
+                self.error(ErrorLevel::Error, format!("audio capture failed: {e}"));
+                self.write_transcribe_failed_or_cancelled_correction(false, &e.to_string())
+                    .await;
+                self.stay_open_for_retry();
+                return;
+            }
+        };
+        if crate::audio::is_below_min_capture(
+            audio.duration_ms,
+            self.config.settings.recording.min_capture_ms,
+        ) {
+            self.error(
+                ErrorLevel::Info,
+                "instruction recording too short — discarded",
+            );
+            self.stay_open_for_retry();
+            return;
+        }
         let cancel = CancellationToken::new();
         self.correction_cancel = Some(cancel.clone());
         self.set_phase(Phase::CorrectingTranscribingInstr);
@@ -1145,11 +1202,15 @@ impl StateActor {
         let transcript = {
             let backend = self.backends.transcription.clone();
             let ctx_t = TranscriptionContext {
-                vocabulary_prompt: ctx.transcription_prompt.as_deref(),
+                vocabulary_prompt: Some(
+                    ctx.transcription_prompt
+                        .as_deref()
+                        .unwrap_or(crate::prompts::TRANSCRIPTION_BASE),
+                ),
                 language_hint: None,
                 audio_format: audio.format,
             };
-            let fut = backend.transcribe(AudioBytes(audio.bytes.clone()), &ctx_t, cancel.clone());
+            let fut = backend.transcribe(AudioBytes(audio.bytes), &ctx_t, cancel.clone());
             self.await_stage(fut, &cancel).await
         };
 
@@ -1174,8 +1235,11 @@ impl StateActor {
                 // to AwaitingInstructions with a retry affordance (durable
                 // lifecycle), not Idle. Mirrors the RecordingCorrInstr cancel +
                 // commit_correction_failure stay-open pattern.
-                self.write_transcribe_failed_or_cancelled_correction(true, "cancelled instruction transcription")
-                    .await;
+                self.write_transcribe_failed_or_cancelled_correction(
+                    true,
+                    "cancelled instruction transcription",
+                )
+                .await;
                 self.stay_open_for_retry();
             }
             Err(e) => {
@@ -1183,7 +1247,10 @@ impl StateActor {
                 // with the failed instructions + a retry affordance; do not drop
                 // the CorrectionContext or return to Idle.
                 let msg = e.to_string();
-                self.error(ErrorLevel::Error, format!("instruction transcription failed: {msg}"));
+                self.error(
+                    ErrorLevel::Error,
+                    format!("instruction transcription failed: {msg}"),
+                );
                 self.write_transcribe_failed_or_cancelled_correction(false, &msg)
                     .await;
                 self.stay_open_for_retry();
@@ -1198,7 +1265,6 @@ impl StateActor {
     /// [`CorrectionContext`], drop any partial dictation audio, and return to
     /// `CorrectingAwaitingInstructions`. Mirrors [`commit_correction_failure`].
     fn stay_open_for_retry(&mut self) {
-        self.correction_audio = None;
         if let Some(c) = &mut self.correction {
             c.attempt_started_at = None;
         }
@@ -1254,19 +1320,10 @@ impl StateActor {
             &ctx.prior_clean,
             &ctx.instructions,
         );
-        let persisted = prompts.to_persisted(&snapshot, &[]);
 
         let outcome = {
             let backend = self.backends.cleanup.clone();
-            let input = CleanupInput {
-                raw_transcript: &ctx.raw_transcript,
-                config_snapshot: &snapshot,
-                prompt_inputs: Some(&persisted),
-                prior_clean: Some(&ctx.prior_clean),
-                refinement_instructions: Some(&ctx.instructions),
-                prior_output: None,
-            };
-            let fut = backend.clean(input, cancel.clone());
+            let fut = backend.clean(&prompts.cleanup, cancel.clone());
             self.await_stage(fut, &cancel).await
         };
 
@@ -1277,41 +1334,43 @@ impl StateActor {
         };
 
         match outcome {
-            Ok(CleanupOutcome::Ok { text }) => {
+            Ok(text) => {
                 let revised = text.clone();
                 self.commit_correction(
                     ctx.session_id,
                     started_at,
                     ctx.instructions,
                     source,
-                    &CleanupOutcome::Ok { text },
-                    prompts.claude_model.clone(),
+                    &Ok(text),
+                    prompts.cleanup.model.clone(),
                     &revised,
                 )
                 .await;
             }
-            Ok(o) => {
-                // Fallback/Failed in a correction → cleanup_failed attempt, no
-                // revision, nothing else mutated (FR-G7.6 / § 5.3).
-                self.commit_correction_failure(ctx.session_id, started_at, ctx.instructions, source, &o)
-                    .await;
-            }
             Err(AppError::Cancelled) => {
                 // Cancel during correction Cleaning → cancelled attempt, never
                 // mutate the base session (§ 5.3 / FR-G7.8).
-                self.write_cancelled_correction_for(ctx.session_id, started_at, source, Some(ctx.instructions))
-                    .await;
+                self.write_cancelled_correction_for(
+                    ctx.session_id,
+                    started_at,
+                    source,
+                    Some(ctx.instructions),
+                )
+                .await;
                 self.return_correction_to_idle();
             }
             Err(e) => {
                 let msg = e.to_string();
-                self.error(ErrorLevel::Error, format!("correction cleanup failed: {msg}"));
+                self.error(
+                    ErrorLevel::Error,
+                    format!("correction cleanup failed: {msg}"),
+                );
                 self.commit_correction_failure(
                     ctx.session_id,
                     started_at,
                     ctx.instructions,
                     source,
-                    &CleanupOutcome::Failed { error: msg },
+                    &Err(e),
                 )
                 .await;
             }
@@ -1328,7 +1387,7 @@ impl StateActor {
         started_at: i64,
         instructions: String,
         source: AttemptSource,
-        outcome: &CleanupOutcome,
+        outcome: &Result<String>,
         cleanup_model: Option<String>,
         revised: &str,
     ) {
@@ -1341,28 +1400,37 @@ impl StateActor {
             outcome,
             cleanup_model,
         );
+        let copied = self.copy_result(revised);
         match self
             .store
             .insert_correction_attempt(write.attempt, write.revision)
             .await
         {
             Ok((_attempt_id, Some(correction_id))) => {
-                if let Err(e) = self.backends.clipboard.set_text(revised) {
-                    self.error(ErrorLevel::Warn, format!("clipboard set failed: {e}"));
-                }
                 self.emit(UiEvent::CorrectionCommitted {
                     session_id,
                     correction_id,
+                    copied,
                 });
                 // last_session_id remains the base id (FR-G7.9). Keep our cached
                 // value coherent (the store set it to the base id).
                 self.state.last_session_id = Some(session_id);
             }
             Ok((_attempt_id, None)) => {
-                self.error(ErrorLevel::Error, "correction succeeded but no revision row was written");
+                self.error(
+                    ErrorLevel::Error,
+                    "correction succeeded but no revision row was written",
+                );
             }
             Err(e) => {
-                self.error(ErrorLevel::Error, format!("failed to persist correction: {e}"));
+                self.error(
+                    ErrorLevel::Error,
+                    format!("text produced, but correction history could not be saved: {e}"),
+                );
+                self.emit(UiEvent::ResultUnsaved {
+                    text: revised.into(),
+                    copied,
+                });
             }
         }
         self.return_correction_to_idle();
@@ -1378,7 +1446,7 @@ impl StateActor {
         started_at: i64,
         instructions: String,
         source: AttemptSource,
-        outcome: &CleanupOutcome,
+        outcome: &Result<String>,
     ) {
         let write = correction_from_cleanup(
             session_id,
@@ -1395,13 +1463,17 @@ impl StateActor {
             .insert_correction_attempt(write.attempt, None)
             .await
         {
-            self.error(ErrorLevel::Error, format!("failed to persist correction attempt: {e}"));
+            self.error(
+                ErrorLevel::Error,
+                format!("failed to persist correction attempt: {e}"),
+            );
         }
         let err = match outcome {
-            CleanupOutcome::Failed { error } | CleanupOutcome::Fallback { error, .. } => error.clone(),
-            CleanupOutcome::Ok { .. } => String::new(),
+            Err(error) => error.to_string(),
+            Ok(_) => String::new(),
         };
         self.error(ErrorLevel::Error, format!("correction failed: {err}"));
+        self.emit(UiEvent::CorrectionAttemptFailed);
         // Stay open for retry (§ 9.4 step 8): reset the attempt start so a retry
         // stamps fresh, keep the instructions in the context.
         if let Some(c) = &mut self.correction {
@@ -1435,7 +1507,10 @@ impl StateActor {
     ) {
         let attempt = cancelled_correction_attempt(session_id, started_at, source, instructions);
         if let Err(e) = self.store.insert_correction_attempt(attempt, None).await {
-            self.error(ErrorLevel::Error, format!("failed to persist cancelled attempt: {e}"));
+            self.error(
+                ErrorLevel::Error,
+                format!("failed to persist cancelled attempt: {e}"),
+            );
         }
     }
 
@@ -1451,12 +1526,24 @@ impl StateActor {
         };
         let started_at = c.attempt_started_at.unwrap_or_else(Self::now_ms);
         let attempt = if cancelled {
-            cancelled_correction_attempt(c.session_id, started_at, AttemptSource::DictatedAborted, None)
+            cancelled_correction_attempt(
+                c.session_id,
+                started_at,
+                AttemptSource::DictatedAborted,
+                None,
+            )
         } else {
-            pipeline::transcribe_failed_correction_attempt(c.session_id, started_at, error.to_string())
+            pipeline::transcribe_failed_correction_attempt(
+                c.session_id,
+                started_at,
+                error.to_string(),
+            )
         };
         if let Err(e) = self.store.insert_correction_attempt(attempt, None).await {
-            self.error(ErrorLevel::Error, format!("failed to persist instruction attempt: {e}"));
+            self.error(
+                ErrorLevel::Error,
+                format!("failed to persist instruction attempt: {e}"),
+            );
         }
     }
 
@@ -1464,7 +1551,6 @@ impl StateActor {
     /// correction outcome that ends the flow).
     fn return_correction_to_idle(&mut self) {
         self.correction = None;
-        self.correction_audio = None;
         self.correction_cancel = None;
         self.set_phase(Phase::Idle);
     }
@@ -1479,10 +1565,15 @@ impl StateActor {
     async fn on_serve_transcribe(&mut self, req: ServeTranscribe) {
         if self.state.phase != Phase::Idle {
             // 409 Conflict (FR-G10.2): the handler maps this Err to the body.
-            let _ = req.reply.send(Err(AppError::Other(format!(
-                "recording or transcription already in progress|{}",
-                phase_name(&self.state.phase)
-            ))));
+            let _ = req
+                .reply
+                .send(Err(ServeError::Busy(self.state.phase.clone())));
+            return;
+        }
+        if self.state.health == crate::domain::Health::Setup {
+            let _ = req.reply.send(Err(ServeError::Unavailable(
+                "Save an OpenAI API key in Setup".into(),
+            )));
             return;
         }
         // Resolve a per-request snapshot (FR-G10.6) from the projectPath, if any.
@@ -1501,15 +1592,21 @@ impl StateActor {
         let audio = CapturedAudio::from_upload(
             req.audio,
             req.audio_format,
-            self.config.settings.recording.min_capture_ms,
+            0, // Uploaded audio has no decoded duration.
         );
         self.set_phase(Phase::Recording); // brief; run_normal_pipeline advances it
-        // The `context` form field (FR-G10.3) flows into file-mode cleanup.
+                                          // The `context` form field (FR-G10.3) flows into file-mode cleanup.
         self.run_normal_pipeline(job, audio, req.context).await;
     }
 
     /// Reply OK to a pending serve request (FR-G10.3).
-    fn reply_serve_ok(&mut self, raw: &str, clean: &str, status: SessionStatus, session_id: i64) {
+    fn reply_serve_ok(
+        &mut self,
+        raw: &str,
+        clean: &str,
+        status: SessionStatus,
+        session_id: Option<i64>,
+    ) {
         if let Some(reply) = self.serve_reply.take() {
             let serve_status = match status {
                 SessionStatus::Ok => ServeStatus::Ok,
@@ -1527,64 +1624,15 @@ impl StateActor {
     }
 
     /// Reply with an error to a pending serve request (FR-G10.3 5xx mapping).
-    /// `kind` is the serve `status` field (`transcribe_failed` / `cleanup_failed`).
-    fn fail_serve(&mut self, error: &str, kind: &str) {
+    fn fail_serve(&mut self, error: &str) {
         if let Some(reply) = self.serve_reply.take() {
-            let _ = reply.send(Err(AppError::Other(format!("{error}|{kind}"))));
+            let _ = reply.send(Err(ServeError::Transcription(error.into())));
         }
     }
 
     // =======================================================================
     // Shutdown (§ 5.3 Quit rows / § 9.4 / FR-G9.4)
     // =======================================================================
-
-    /// `Quit`: if idle, quit immediately (the run loop ends when the channel
-    /// closes). While busy, this is the *request*; the L4 tray surfaces a
-    /// confirmation and sends [`Command::QuitConfirmed`] on accept (FR-G9.3/4).
-    /// The actor does not force-cancel here so a user can decline.
-    async fn on_quit(&mut self) {
-        // Surface-only: the confirmation UI decides. The cancel-in-flight
-        // durable behavior is applied in `on_quit_confirmed`.
-        if self.state.phase == Phase::Idle {
-            // Nothing in flight; the bootstrap will drop the command sender to
-            // end the loop. We emit nothing here.
-        }
-    }
-
-    /// `QuitConfirmed`: apply the state-specific cancel-and-quit durable behavior
-    /// (§ 5.3 Quit column, FR-G9.4) then stop. In particular, a normal `Cleaning`
-    /// with raw text already produced persists `cleanup_fallback` (copy raw to
-    /// clipboard) rather than discarding it (FR-G9.4).
-    async fn on_quit_confirmed(&mut self) {
-        match self.state.phase {
-            Phase::Cleaning => {
-                // FR-G9.4: same durable behavior as the indicator Cancel — write
-                // cleanup_fallback, copy raw to clipboard. The in-flight cleanup
-                // future (if any) is tripped; the awaiting pipeline will see the
-                // token and finalize. But on quit we cannot keep awaiting, so we
-                // trip + let the run loop end; the pipeline persistence already
-                // handles the Cancelled→Fallback mapping if it gets a chance. To
-                // be deterministic on quit, we trip the token here.
-                if let Some(job) = &self.job {
-                    job.cancel.cancel();
-                }
-            }
-            Phase::Recording | Phase::Transcribing => {
-                if let Some(job) = &self.job {
-                    job.cancel.cancel();
-                }
-            }
-            Phase::CorrectingRecordingInstr
-            | Phase::CorrectingTranscribingInstr
-            | Phase::CorrectingCleaning => {
-                if let Some(tok) = &self.correction_cancel {
-                    tok.cancel();
-                }
-            }
-            _ => {}
-        }
-        self.shutdown().await;
-    }
 
     /// Best-effort shutdown: trip any live token, return to `Idle`. SQLite is
     /// flushed by dropping the store handle (its bg thread drains writes).
@@ -1605,37 +1653,29 @@ impl StateActor {
     // Stage await helper
     // =======================================================================
 
-    /// Await a backend future while concurrently servicing the command channel
-    /// so a `Cancel`/`QuitConfirmed` can trip `cancel` mid-stage (module docs);
-    /// an unconfirmed `Quit` is noted but does not cancel (FR-G9.3/9.4 — the
-    /// confirmation UI decides). Commands that are *not* cancel/quit during a
-    /// stage are ignored with the busy notification (§ 5.3: the actor never
-    /// accepts a hotkey state change while a job is in progress). Returns the
-    /// backend's result once it resolves.
+    /// Await a backend while admitting shared commands and cancellation. A quit
+    /// cancels the stage and waits for its stage-specific durable finalization.
     async fn await_stage<F, T>(&mut self, fut: F, cancel: &CancellationToken) -> Result<T>
     where
         F: std::future::Future<Output = Result<T>>,
     {
         tokio::pin!(fut);
+        let mut commands_open = true;
         loop {
             tokio::select! {
                 biased;
                 res = &mut fut => return res,
-                maybe_cmd = self.cmd_rx.recv() => {
+                maybe_cmd = self.cmd_rx.recv(), if commands_open => {
+                    let maybe_cmd = match maybe_cmd {
+                        Some(cmd) => match self.handle_common(cmd).await { Some(cmd) => Some(cmd), None => continue },
+                        None => None,
+                    };
                     match maybe_cmd {
                         Some(Command::Cancel) => {
                             cancel.cancel();
                             // Keep awaiting; the backend honors the token and
                             // returns Cancelled, which the caller maps to the
                             // state-specific persistence.
-                        }
-                        Some(Command::Quit) => {
-                            // The unconfirmed quit *request* (FR-G9.3/9.4): the
-                            // L4 surface owns the confirmation and sends
-                            // `QuitConfirmed` on accept. Cancelling here would
-                            // abort the user's in-flight work before they
-                            // confirmed anything, so the stage keeps running.
-                            tracing::debug!("quit requested during busy stage; awaiting confirmation");
                         }
                         Some(Command::QuitConfirmed) => {
                             // Trip + keep awaiting so the in-flight result is
@@ -1653,10 +1693,7 @@ impl StateActor {
                             // otherwise drop the command (and its reply sender),
                             // closing the oneshot — so we reply with the same
                             // conflict encoding `on_serve_transcribe` uses.
-                            let _ = req.reply.send(Err(AppError::Other(format!(
-                                "recording or transcription already in progress|{}",
-                                phase_name(&self.state.phase)
-                            ))));
+                            let _ = req.reply.send(Err(ServeError::Busy(self.state.phase.clone())));
                         }
                         Some(other) => {
                             // Any other command during a busy stage is ignored
@@ -1666,27 +1703,14 @@ impl StateActor {
                         }
                         None => {
                             // All command senders dropped: trip + finish.
+                            commands_open = false;
+                            self.quit_pending = true;
                             cancel.cancel();
                         }
                     }
                 }
             }
         }
-    }
-}
-
-/// Stable lowercase state name for the serve 409 body (`"state"` field, FR-G10.2).
-fn phase_name(phase: &Phase) -> &'static str {
-    match phase {
-        Phase::Idle => "idle",
-        Phase::Recording => "recording",
-        Phase::Transcribing => "transcribing",
-        Phase::Cleaning => "cleaning",
-        Phase::CorrectingAwaitingInstructions => "correcting_awaiting_instructions",
-        Phase::CorrectingRecordingInstr => "correcting_recording_instr",
-        Phase::CorrectingTranscribingInstr => "correcting_transcribing_instr",
-        Phase::CorrectingCleaning => "correcting_cleaning",
-        Phase::Error => "error",
     }
 }
 
@@ -1705,7 +1729,7 @@ mod tests {
     use super::*;
     use crate::audio::capture::test_support::FakeCapture;
     use crate::audio::capture::CaptureFormat;
-    use crate::backends::{CleanupOutcome, FakeCleanup, FakeTranscriber};
+    use crate::backends::{FakeCleanup, FakeTranscriber};
     use crate::config::AppConfig;
     use crate::domain::snapshot::{FileSource, ResolvedFileSnapshot};
     use crate::history::models::{AttemptStatus, SessionMode, SessionStatus};
@@ -1795,9 +1819,9 @@ mod tests {
     impl CleanupBackend for BlockingCleanup {
         async fn clean(
             &self,
-            _input: CleanupInput<'_>,
+            _input: &PreparedCleanup,
             cancel: CancellationToken,
-        ) -> Result<CleanupOutcome> {
+        ) -> Result<String> {
             cancel.cancelled().await;
             Err(AppError::Cancelled)
         }
@@ -1821,6 +1845,7 @@ mod tests {
     // ---- harness ----
 
     struct Harness {
+        capture: Arc<FakeCapture>,
         actor: StateActor,
         handles: ActorHandles,
         clipboard: Arc<RecordingClipboard>,
@@ -1842,12 +1867,10 @@ mod tests {
         fn new() -> Self {
             HarnessBuilder {
                 transcription: Arc::new(FakeTranscriber::returning("hello world")),
-                cleanup: Arc::new(FakeCleanup::returning(CleanupOutcome::Ok {
-                    text: "Hello, world.".into(),
-                })),
+                cleanup: Arc::new(FakeCleanup::returning(Ok("Hello, world.".into()))),
                 snapshot: snapshot_with_vocab(),
                 initial: AppState::default(),
-                // Default: no live capture → existing traces inject via supply_audio.
+                // Default: a FakeCapture whose producer the test can feed.
                 audio_capture: None,
             }
         }
@@ -1878,6 +1901,13 @@ mod tests {
             let notifier = Arc::new(RecordingNotifier::default());
             let sound = Arc::new(RecordingSound::default());
 
+            let capture = Arc::new(FakeCapture::delivering(
+                CaptureFormat {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                vec![],
+            ));
             let backends = ActorBackends {
                 transcription: self.transcription,
                 cleanup: self.cleanup,
@@ -1887,12 +1917,13 @@ mod tests {
                 snapshot_resolver: Arc::new(FakeResolver {
                     snapshot: self.snapshot,
                 }),
-                audio_capture: self.audio_capture,
+                audio_capture: self.audio_capture.unwrap_or_else(|| capture.clone()),
             };
             let (actor, handles) =
                 StateActor::new(backends, store.clone(), AppConfig::default(), self.initial);
             let events = handles.event_tx.subscribe();
             Harness {
+                capture,
                 actor,
                 handles,
                 clipboard,
@@ -1923,7 +1954,7 @@ mod tests {
         /// Supply captured audio for the in-flight recording (stands in for the
         /// drain stage; § 16.4 — no cpal device in CI).
         fn supply(&mut self, duration_ms: u64) {
-            self.actor.supply_audio(CapturedAudio::from_wav(vec![1, 2, 3, 4], duration_ms));
+            self.capture.push(&vec![0.1; duration_ms as usize * 16]);
         }
         /// Drain all currently-available UiEvents.
         fn drain_events(&mut self) -> Vec<UiEvent> {
@@ -1944,6 +1975,282 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn record_toggle_uses_actor_phase_and_history_requires_admission() {
+        let mut h = HarnessBuilder::new().build().await;
+        h.send(Command::RecordToggle(Mode::Clipboard)).await;
+        assert_eq!(h.phase(), Phase::Recording);
+        h.send(Command::OpenHistory).await;
+        assert!(!h.drain_events().contains(&UiEvent::HistoryRequested));
+        h.supply(1000);
+        h.send(Command::RecordToggle(Mode::Clipboard)).await;
+        assert_eq!(h.phase(), Phase::Idle);
+        h.send(Command::OpenHistory).await;
+        assert!(h.drain_events().contains(&UiEvent::HistoryRequested));
+    }
+
+    #[tokio::test]
+    async fn deletion_refreshes_correction_target_and_busy_clear_is_rejected() {
+        let mut h = HarnessBuilder::new().build().await;
+        let first = seed_ok_session(&h.store).await;
+        let last = seed_ok_session(&h.store).await;
+        h.actor.state.last_session_id = Some(last);
+        h.send(Command::DeleteSession(last)).await;
+        assert_eq!(h.state().last_session_id, None);
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        h.send(Command::ClearHistory).await;
+        assert!(h.store.get_session(first).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn saved_key_unlocks_actor_and_hotkey_conflict_stays_visible() {
+        let mut b = HarnessBuilder::new();
+        b.initial.health = crate::domain::Health::Setup;
+        let mut h = b.build().await;
+        h.send(Command::HotkeyReadiness {
+            available: true,
+            conflicts: true,
+        })
+        .await;
+        h.send(Command::DependencyReadiness {
+            has_api_key: true,
+            degraded: false,
+        })
+        .await;
+        assert_eq!(h.state().health, crate::domain::Health::Conflict);
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        assert_eq!(h.phase(), Phase::Recording);
+    }
+
+    #[tokio::test]
+    async fn catalog_backed_recording_persists_without_manually_seeded_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = tmp.path().join("registry.toml");
+        let root = tmp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("voice.json"), "{}").unwrap();
+        std::fs::write(
+            &registry,
+            format!(
+                "[[project]]\nid='p'\nname='Project One'\nproject_root='{}'\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        let mut h = HarnessBuilder::new().build().await;
+        let catalog = crate::projects::ProjectCatalog::default();
+        catalog.refresh(&registry, &h.store).await.unwrap();
+        h.actor.backends.snapshot_resolver =
+            Arc::new(crate::bootstrap::RegistrySnapshotResolver::new(
+                tmp.path().join("global.json"),
+                AppConfig::default(),
+                catalog,
+            ));
+        h.send(Command::SetActiveProject(Some("p".into()))).await;
+        h.send(Command::RecordToggle(Mode::Clipboard)).await;
+        h.supply(1000);
+        h.send(Command::RecordToggle(Mode::Clipboard)).await;
+        let id = h
+            .state()
+            .last_session_id
+            .expect("selected-project recording must save");
+        let session = h.store.get_session(id).await.unwrap().unwrap();
+        assert_eq!(session.project_id.as_deref(), Some("p"));
+        assert_eq!(session.status, SessionStatus::Ok);
+        assert_eq!(h.clipboard_last().as_deref(), Some("Hello, world."));
+    }
+
+    #[tokio::test]
+    async fn correction_delivery_survives_history_failure_without_changing_target() {
+        let mut h = HarnessBuilder::new().build().await;
+        let target = seed_ok_session(&h.store).await;
+        h.actor.state.last_session_id = Some(target);
+        h.store.conn().call(|c| {
+            c.execute_batch("CREATE TRIGGER reject_revision BEFORE INSERT ON corrections BEGIN SELECT RAISE(FAIL, 'disk full'); END")?;
+            Ok::<_, rusqlite::Error>(())
+        }).await.unwrap();
+        h.send(Command::CorrectLast).await;
+        h.send(Command::SubmitCorrection {
+            instructions: "shorten".into(),
+        })
+        .await;
+        assert_eq!(h.clipboard_last().as_deref(), Some("Hello, world."));
+        assert_eq!(h.state().last_session_id, Some(target));
+        assert!(h
+            .store
+            .session_detail(target)
+            .await
+            .unwrap()
+            .unwrap()
+            .corrections
+            .is_empty());
+        assert!(h
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, UiEvent::ResultUnsaved { copied: true, .. })));
+    }
+
+    #[tokio::test]
+    async fn clipboard_failure_is_reported_for_sessions_and_corrections() {
+        struct UnavailableClipboard;
+        impl ClipboardBackend for UnavailableClipboard {
+            fn set_text(&self, _: &str) -> Result<()> {
+                Err(AppError::Platform("clipboard unavailable".into()))
+            }
+        }
+        let mut h = HarnessBuilder::new().build().await;
+        h.actor.backends.clipboard = Arc::new(UnavailableClipboard);
+        h.send(Command::RecordToggle(Mode::Clipboard)).await;
+        h.supply(1000);
+        h.send(Command::RecordToggle(Mode::Clipboard)).await;
+        assert!(h
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, UiEvent::SessionCommitted { copied: false, .. })));
+        h.send(Command::CorrectLast).await;
+        h.send(Command::SubmitCorrection {
+            instructions: "shorten".into(),
+        })
+        .await;
+        assert!(h
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, UiEvent::CorrectionCommitted { copied: false, .. })));
+    }
+
+    #[tokio::test]
+    async fn shell_and_instruction_capture_enforce_their_own_caps() {
+        let mut h = HarnessBuilder::new().build().await;
+        h.actor.config.settings.recording.shell_max_duration_ms = 500;
+        h.actor
+            .config
+            .settings
+            .correction
+            .instruction_max_duration_ms = 500;
+        h.send(Command::RecordToggle(Mode::Shell)).await;
+        h.supply(1000);
+        h.actor.capture.as_mut().unwrap().started =
+            tokio::time::Instant::now() - std::time::Duration::from_secs(1);
+        h.actor.recording_tick().await;
+        assert_eq!(h.phase(), Phase::Idle);
+        let session = h
+            .store
+            .get_session(h.state().last_session_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.duration_ms, 500);
+        h.send(Command::CorrectLast).await;
+        h.send(Command::RecordToggle(Mode::Clipboard)).await;
+        h.supply(1000);
+        h.actor.capture.as_mut().unwrap().started =
+            tokio::time::Instant::now() - std::time::Duration::from_secs(1);
+        h.actor.recording_tick().await;
+        assert_eq!(h.phase(), Phase::CorrectingAwaitingInstructions);
+        assert!(h
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, UiEvent::DictationTranscribed { .. })));
+    }
+
+    #[tokio::test]
+    async fn recording_cap_stops_and_processes_audio() {
+        let mut builder = HarnessBuilder::new();
+        builder.snapshot.max_duration_ms = 500;
+        let mut h = builder.build().await;
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        h.supply(500);
+        h.actor.capture.as_mut().unwrap().started =
+            tokio::time::Instant::now() - std::time::Duration::from_secs(1);
+        h.actor.recording_tick().await;
+        assert_eq!(
+            h.phase(),
+            Phase::Idle,
+            "the configured cap must stop capture"
+        );
+        assert_eq!(h.clipboard_last().as_deref(), Some("Hello, world."));
+    }
+
+    #[tokio::test]
+    async fn stream_failure_discards_samples_instead_of_transcribing() {
+        let mut capture = FakeCapture::delivering(
+            CaptureFormat {
+                sample_rate: 16000,
+                channels: 1,
+            },
+            vec![0.1; 16000],
+        );
+        capture.fail_after_samples = true;
+        let mut h = HarnessBuilder::new()
+            .audio_capture(Arc::new(capture))
+            .build()
+            .await;
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        h.send(Command::StopRecording).await;
+        assert_eq!(
+            h.clipboard_last(),
+            None,
+            "a failed stream must not yield a successful transcript"
+        );
+        assert_eq!(h.state().last_session_id, None);
+    }
+
+    #[tokio::test]
+    async fn produced_text_survives_history_write_failure() {
+        let mut h = HarnessBuilder::new().build().await;
+        h.store.conn().call(|c| {
+            c.execute_batch("CREATE TRIGGER reject_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(FAIL, 'disk full'); END")?;
+            Ok::<_, rusqlite::Error>(())
+        }).await.unwrap();
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        h.supply(1000);
+        h.send(Command::StopRecording).await;
+        assert_eq!(h.clipboard_last().as_deref(), Some("Hello, world."));
+        assert_eq!(h.state().last_session_id, None);
+    }
+
+    #[tokio::test]
+    async fn transcription_sends_base_prompt_without_vocabulary() {
+        let transcriber = Arc::new(FakeTranscriber::returning("hello"));
+        let mut builder = HarnessBuilder::new().transcription(transcriber.clone());
+        builder.snapshot.vocabulary_files.clear();
+        let mut h = builder.build().await;
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        h.supply(1000);
+        h.send(Command::StopRecording).await;
+        assert_eq!(
+            transcriber
+                .last_vocabulary_prompt
+                .lock()
+                .unwrap()
+                .as_deref(),
+            Some(crate::prompts::TRANSCRIPTION_BASE)
+        );
+    }
+
+    #[tokio::test]
+    async fn project_switch_during_transcription_applies_to_next_recording() {
+        let mut h = HarnessBuilder::new()
+            .transcription(Arc::new(BlockingTranscriber))
+            .build()
+            .await;
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        h.supply(1000);
+        h.queue(Command::SetActiveProject(Some("next".into())));
+        h.queue(Command::Cancel);
+        h.send(Command::StopRecording).await;
+        assert_eq!(h.state().active_project_id.as_deref(), Some("next"));
+    }
+
+    #[tokio::test]
+    async fn missing_api_key_blocks_recording() {
+        let mut builder = HarnessBuilder::new();
+        builder.initial.health = crate::domain::state::Health::Setup;
+        let mut h = builder.build().await;
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        assert_eq!(h.phase(), Phase::Idle);
+    }
+
     // =====================================================================
     // Indicator timer (FR-G3.2): the periodic tick advances `elapsed_ms`
     // =====================================================================
@@ -1953,11 +2260,12 @@ mod tests {
         let mut h = HarnessBuilder::new().build().await;
         // Simulate a recording that began 1500 ms ago (the run loop sets
         // `recording_started` at `Recording` entry; the tick fires every 100 ms).
-        h.actor.recording_started =
-            Some(std::time::Instant::now() - std::time::Duration::from_millis(1500));
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        h.actor.capture.as_mut().unwrap().started =
+            tokio::time::Instant::now() - std::time::Duration::from_millis(1500);
         assert_eq!(h.state().elapsed_ms, 0, "elapsed starts at zero");
 
-        h.actor.recording_tick();
+        h.actor.recording_tick().await;
 
         assert!(
             h.state().elapsed_ms >= 1500,
@@ -1970,8 +2278,8 @@ mod tests {
     async fn recording_tick_is_noop_when_not_recording() {
         let mut h = HarnessBuilder::new().build().await;
         // No active recording → `recording_started` is None → elapsed unchanged.
-        assert!(h.actor.recording_started.is_none());
-        h.actor.recording_tick();
+        assert!(h.actor.capture.is_none());
+        h.actor.recording_tick().await;
         assert_eq!(h.state().elapsed_ms, 0);
     }
 
@@ -1985,7 +2293,7 @@ mod tests {
 
         h.send(Command::StartRecording(Mode::Clipboard)).await;
         assert_eq!(h.phase(), Phase::Recording);
-        assert!(h.state().cancel_available);
+        assert!(h.state().phase.cancel_available());
         assert_eq!(h.state().mode, Mode::Clipboard);
 
         h.supply(1500);
@@ -1993,7 +2301,7 @@ mod tests {
 
         // Returned to Idle.
         assert_eq!(h.phase(), Phase::Idle);
-        assert!(!h.state().cancel_available);
+        assert!(!h.state().phase.cancel_available());
 
         // Session written ok with the cleaned text on the clipboard.
         let sid = h.state().last_session_id.expect("session committed");
@@ -2008,7 +2316,7 @@ mod tests {
         let events = h.drain_events();
         assert!(events.iter().any(|e| matches!(
             e,
-            UiEvent::SessionCommitted { session_id, status }
+            UiEvent::SessionCommitted { session_id, status, .. }
                 if *session_id == sid && *status == SessionStatus::Ok
         )));
 
@@ -2051,7 +2359,9 @@ mod tests {
     async fn live_capture_drains_normalizes_encodes_and_commits_real_wav() {
         // FakeCapture delivers 1 s of 16 kHz mono audio on arm; the actor must
         // drain+normalize+encode it into a valid WAV and commit an `ok` session.
-        let scripted: Vec<f32> = (0..16_000).map(|i| ((i % 160) as f32 / 160.0) * 0.4).collect();
+        let scripted: Vec<f32> = (0..16_000)
+            .map(|i| ((i % 160) as f32 / 160.0) * 0.4)
+            .collect();
         let fake = Arc::new(FakeCapture::delivering(
             CaptureFormat {
                 sample_rate: 16_000,
@@ -2071,13 +2381,13 @@ mod tests {
         // The Some(audio_capture) arm was taken: open() called, session armed.
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(h.phase(), Phase::Recording);
-        assert!(h.actor.recording_session.is_some());
+        assert!(h.actor.capture.is_some());
 
-        // No supply_audio: the live drain stage must produce the audio.
+        // The live drain stage must produce the encoded audio.
         h.send(Command::StopRecording).await;
         assert_eq!(h.phase(), Phase::Idle);
         // Session released after stop.
-        assert!(h.actor.recording_session.is_none());
+        assert!(h.actor.capture.is_none());
 
         // A valid WAV (16 kHz mono i16, ~1 s) reached the transcriber.
         let wav = transcriber
@@ -2129,7 +2439,7 @@ mod tests {
             .notifications()
             .iter()
             .any(|(_, m)| m.contains("too short")));
-        assert!(h.actor.recording_session.is_none());
+        assert!(h.actor.capture.is_none());
     }
 
     #[tokio::test]
@@ -2141,7 +2451,7 @@ mod tests {
 
         h.send(Command::StartRecording(Mode::Clipboard)).await;
         assert_eq!(h.phase(), Phase::Idle);
-        assert!(h.actor.recording_session.is_none());
+        assert!(h.actor.capture.is_none());
         assert!(h.state().last_session_id.is_none());
         assert!(h.store.list_history(None, 10, 0).await.unwrap().is_empty());
         assert!(h
@@ -2163,11 +2473,11 @@ mod tests {
         ));
         let mut h = HarnessBuilder::new().audio_capture(fake).build().await;
         h.send(Command::StartRecording(Mode::Clipboard)).await;
-        assert!(h.actor.recording_session.is_some());
+        assert!(h.actor.capture.is_some());
         h.send(Command::Cancel).await;
         assert_eq!(h.phase(), Phase::Idle);
         // Session released; nothing captured/committed.
-        assert!(h.actor.recording_session.is_none());
+        assert!(h.actor.capture.is_none());
         assert!(h.state().last_session_id.is_none());
     }
 
@@ -2210,10 +2520,9 @@ mod tests {
     #[tokio::test]
     async fn cleanup_fallback_outcome_writes_fallback_row_and_copies_raw() {
         let mut h = HarnessBuilder::new()
-            .cleanup(Arc::new(FakeCleanup::returning(CleanupOutcome::Fallback {
-                text: "ignored".into(),
-                error: "claude exited 1".into(),
-            })))
+            .cleanup(Arc::new(FakeCleanup::returning(Err(AppError::Cleanup(
+                "claude exited 1".into(),
+            )))))
             .build()
             .await;
         h.send(Command::StartRecording(Mode::Clipboard)).await;
@@ -2227,7 +2536,10 @@ mod tests {
         // Clipboard gets the RAW text on fallback (§ 5.3).
         assert_eq!(session.clean_text.as_deref(), Some("hello world"));
         assert_eq!(h.clipboard_last().as_deref(), Some("hello world"));
-        assert_eq!(session.error_message.as_deref(), Some("claude exited 1"));
+        assert_eq!(
+            session.error_message.as_deref(),
+            Some("cleanup: claude exited 1")
+        );
         // Fallback sound played.
         assert!(h.sounds().contains(&FeedbackSoundEvent::CleanupFallback));
     }
@@ -2261,9 +2573,9 @@ mod tests {
             .any(|r| r.session.status == SessionStatus::TranscribeFailed));
         // An error was surfaced.
         let events = h.drain_events();
-        assert!(events.iter().any(
-            |e| matches!(e, UiEvent::Error { level, .. } if *level == ErrorLevel::Error)
-        ));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, UiEvent::Error { level, .. } if *level == ErrorLevel::Error)));
     }
 
     // =====================================================================
@@ -2321,7 +2633,10 @@ mod tests {
         h.send(Command::StopRecording).await;
 
         assert_eq!(h.phase(), Phase::Idle);
-        let sid = h.state().last_session_id.expect("fallback bumps last_session_id");
+        let sid = h
+            .state()
+            .last_session_id
+            .expect("fallback bumps last_session_id");
         let session = h.store.get_session(sid).await.unwrap().unwrap();
         // Normal Cleaning cancel = cleanup_fallback, clean_text = raw,
         // clipboard = raw, last_session_id updated (§ 5.3 / FR-G9.2).
@@ -2386,9 +2701,7 @@ mod tests {
     #[tokio::test]
     async fn correct_last_typed_submit_writes_correction_and_updates_clipboard() {
         let mut h = HarnessBuilder::new()
-            .cleanup(Arc::new(FakeCleanup::returning(CleanupOutcome::Ok {
-                text: "Revised text.".into(),
-            })))
+            .cleanup(Arc::new(FakeCleanup::returning(Ok("Revised text.".into()))))
             .build()
             .await;
         let sid = seed_ok_session(&h.store).await;
@@ -2413,39 +2726,38 @@ mod tests {
         // last_session_id still points at the BASE session (FR-G7.9).
         assert_eq!(h.state().last_session_id, Some(sid));
         // CorrectionCommitted event emitted.
-        assert!(h
-            .drain_events()
-            .iter()
-            .any(|e| matches!(e, UiEvent::CorrectionCommitted { session_id, .. } if *session_id == sid)));
+        assert!(h.drain_events().iter().any(
+            |e| matches!(e, UiEvent::CorrectionCommitted { session_id, .. } if *session_id == sid)
+        ));
     }
 
     #[tokio::test]
     async fn multi_step_correction_uses_latest_revision_as_prior_clean() {
         // First correction yields "Rev one."; second targets that latest revision.
         let cleanup = Arc::new(ScriptedCleanup::new(vec![
-            CleanupOutcome::Ok { text: "Rev one.".into() },
-            CleanupOutcome::Ok { text: "Rev two.".into() },
+            Ok("Rev one.".into()),
+            Ok("Rev two.".into()),
         ]));
-        let mut h = HarnessBuilder::new()
-            .cleanup(cleanup.clone())
-            .build()
-            .await;
+        let mut h = HarnessBuilder::new().cleanup(cleanup.clone()).build().await;
         let sid = seed_ok_session(&h.store).await;
         h.actor.state.last_session_id = Some(sid);
 
         // Step 1.
         h.send(Command::CorrectLast).await;
-        h.send(Command::SubmitCorrection { instructions: "first".into() }).await;
+        h.send(Command::SubmitCorrection {
+            instructions: "first".into(),
+        })
+        .await;
         assert_eq!(h.clipboard_last().as_deref(), Some("Rev one."));
 
         // Step 2: re-open; prior_clean must be the latest revision "Rev one."
         h.send(Command::CorrectLast).await;
         // The correction context's prior_clean is the latest revision (FR-G7.2.a).
-        assert_eq!(
-            h.actor.correction.as_ref().unwrap().prior_clean,
-            "Rev one."
-        );
-        h.send(Command::SubmitCorrection { instructions: "second".into() }).await;
+        assert_eq!(h.actor.correction.as_ref().unwrap().prior_clean, "Rev one.");
+        h.send(Command::SubmitCorrection {
+            instructions: "second".into(),
+        })
+        .await;
         assert_eq!(h.clipboard_last().as_deref(), Some("Rev two."));
 
         // The chain has two revisions, ascending.
@@ -2455,24 +2767,30 @@ mod tests {
         assert_eq!(detail.corrections[1].revised_clean_text, "Rev two.");
         // The cleanup backend saw "Rev one." as prior_clean on the 2nd call.
         let priors = cleanup.priors.lock().unwrap();
-        assert_eq!(priors[1].as_deref(), Some("Rev one."));
+        assert!(priors[1]
+            .as_deref()
+            .unwrap()
+            .contains("<previous-output>\nRev one.\n</previous-output>"));
     }
 
     #[tokio::test]
     async fn correction_cleanup_failure_writes_attempt_only_and_stays_open() {
         let mut h = HarnessBuilder::new()
-            .cleanup(Arc::new(FakeCleanup::returning(CleanupOutcome::Failed {
-                error: "claude timeout".into(),
-            })))
+            .cleanup(Arc::new(FakeCleanup::returning(Err(AppError::Cleanup(
+                "claude timeout".into(),
+            )))))
             .build()
             .await;
         let sid = seed_ok_session(&h.store).await;
         h.actor.state.last_session_id = Some(sid);
 
         h.send(Command::CorrectLast).await;
-        h.send(Command::SubmitCorrection { instructions: "nope".into() }).await;
+        h.send(Command::SubmitCorrection {
+            instructions: "nope".into(),
+        })
+        .await;
 
-        // Correction CleanupOutcome::Failed → correction_attempts.status =
+        // Correction cleanup error → correction_attempts.status =
         // cleanup_failed, NO corrections row, clipboard unchanged, window stays
         // open (AwaitingInstructions), last_session_id unchanged (§ 5.3/FR-G7.6).
         assert_eq!(h.phase(), Phase::CorrectingAwaitingInstructions);
@@ -2496,8 +2814,20 @@ mod tests {
         h.send(Command::Cancel).await;
         assert_eq!(h.phase(), Phase::Idle);
         // No attempt row, no correction row (FR-G7.8 pre-attempt).
-        assert!(h.store.list_correction_attempts(sid).await.unwrap().is_empty());
-        assert!(h.store.session_detail(sid).await.unwrap().unwrap().corrections.is_empty());
+        assert!(h
+            .store
+            .list_correction_attempts(sid)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(h
+            .store
+            .session_detail(sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .corrections
+            .is_empty());
     }
 
     #[tokio::test]
@@ -2512,7 +2842,10 @@ mod tests {
 
         h.send(Command::CorrectLast).await;
         h.queue(Command::Cancel);
-        h.send(Command::SubmitCorrection { instructions: "x".into() }).await;
+        h.send(Command::SubmitCorrection {
+            instructions: "x".into(),
+        })
+        .await;
 
         // Correction Cleaning cancel = cancelled correction_attempt, base session
         // never mutated, no corrections row (§ 5.3 / FR-G7.8).
@@ -2520,7 +2853,14 @@ mod tests {
         let attempts = h.store.list_correction_attempts(sid).await.unwrap();
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].status, AttemptStatus::Cancelled);
-        assert!(h.store.session_detail(sid).await.unwrap().unwrap().corrections.is_empty());
+        assert!(h
+            .store
+            .session_detail(sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .corrections
+            .is_empty());
         // Base session row unchanged.
         let after = h.store.get_session(sid).await.unwrap().unwrap();
         assert_eq!(after, base);
@@ -2535,9 +2875,9 @@ mod tests {
         let instr_transcriber = Arc::new(FakeTranscriber::returning("spoken fix"));
         let mut h = HarnessBuilder::new()
             .transcription(instr_transcriber.clone())
-            .cleanup(Arc::new(FakeCleanup::returning(CleanupOutcome::Ok {
-                text: "Dictated revision.".into(),
-            })))
+            .cleanup(Arc::new(FakeCleanup::returning(Ok(
+                "Dictated revision.".into()
+            ))))
             .build()
             .await;
         // Seed a session that persisted a vocabulary prompt.
@@ -2550,24 +2890,34 @@ mod tests {
         // pill label = Refining.
         assert_eq!(h.state().phase.indicator_label(), Some("Refining"));
 
-        h.actor
-            .supply_audio(CapturedAudio::from_wav(vec![9, 9], 800));
+        h.supply(800);
         h.send(Command::StopDictateInstructions).await;
 
         // Back to AwaitingInstructions with the transcript pre-filled.
         assert_eq!(h.phase(), Phase::CorrectingAwaitingInstructions);
-        assert_eq!(h.actor.correction.as_ref().unwrap().instructions, "spoken fix");
+        assert_eq!(
+            h.actor.correction.as_ref().unwrap().instructions,
+            "spoken fix"
+        );
         // FR-G7.5: a DictationTranscribed event surfaced the transcribed text so
         // the correction window can prefill it for review/edit before Apply.
-        assert!(h.drain_events().iter().any(
-            |e| matches!(e, UiEvent::DictationTranscribed { text } if text == "spoken fix")
-        ));
+        assert!(h
+            .drain_events()
+            .iter()
+            .any(|e| matches!(e, UiEvent::DictationTranscribed { text } if text == "spoken fix")));
         // The instruction transcription reused the original vocab prompt.
-        let seen = instr_transcriber.last_vocabulary_prompt.lock().unwrap().clone();
+        let seen = instr_transcriber
+            .last_vocabulary_prompt
+            .lock()
+            .unwrap()
+            .clone();
         assert!(seen.unwrap().contains("Shama"));
 
         // Submit the dictated instruction → dictated correction.
-        h.send(Command::SubmitCorrection { instructions: "spoken fix".into() }).await;
+        h.send(Command::SubmitCorrection {
+            instructions: "spoken fix".into(),
+        })
+        .await;
         let detail = h.store.session_detail(sid).await.unwrap().unwrap();
         assert_eq!(detail.corrections.len(), 1);
         assert_eq!(
@@ -2595,22 +2945,39 @@ mod tests {
 
     /// A transcriber that succeeds after a real (small) delay, so a pre-queued
     /// command is serviced by `await_stage` while the stage is in flight.
-    struct SlowOkTranscriber;
-    #[async_trait::async_trait]
-    impl TranscriptionBackend for SlowOkTranscriber {
-        async fn transcribe(
-            &self,
-            _audio: AudioBytes,
-            _ctx: &TranscriptionContext<'_>,
-            cancel: CancellationToken,
-        ) -> Result<RawTranscript> {
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
-                    Ok(RawTranscript("slow but fine".into()))
-                }
-                _ = cancel.cancelled() => Err(AppError::Cancelled),
+    #[tokio::test]
+    async fn quit_during_auto_stopped_recording_finalizes_and_ends_the_actor() {
+        let mut builder = HarnessBuilder::new()
+            .transcription(Arc::new(BlockingTranscriber))
+            .audio_capture(Arc::new(FakeCapture::delivering(
+                CaptureFormat {
+                    sample_rate: 16_000,
+                    channels: 1,
+                },
+                vec![0.1; 16_000],
+            )));
+        builder.snapshot.max_duration_ms = 500;
+        let h = builder.build().await;
+        let tx = h.handles.command_tx.clone();
+        let mut state = h.handles.state_rx.clone();
+        let run = tokio::spawn(h.actor.run());
+        tx.send(Command::StartRecording(Mode::Clipboard))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while state.borrow_and_update().phase != Phase::Transcribing {
+                state.changed().await.unwrap();
             }
-        }
+        })
+        .await
+        .expect("duration cap must start transcription");
+        tx.send(Command::QuitConfirmed).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), run)
+            .await
+            .expect("a quit received during automatic stop must end the actor")
+            .unwrap();
+        let rows = h.store.list_history(None, 10, 0).await.unwrap();
+        assert_eq!(rows[0].session.status, SessionStatus::Cancelled);
     }
 
     #[tokio::test]
@@ -2620,7 +2987,10 @@ mod tests {
         // cancelled row is written, and (2) terminate the actor's run loop —
         // not leave it running with the quit silently consumed.
         let fake = Arc::new(FakeCapture::delivering(
-            CaptureFormat { sample_rate: 16_000, channels: 1 },
+            CaptureFormat {
+                sample_rate: 16_000,
+                channels: 1,
+            },
             vec![0.1; 8_000],
         ));
         let h = HarnessBuilder::new()
@@ -2633,7 +3003,9 @@ mod tests {
 
         // Drive the real run loop: record → stop (pipeline blocks in the
         // transcriber) → QuitConfirmed mid-stage.
-        cmd_tx.try_send(Command::StartRecording(Mode::Clipboard)).unwrap();
+        cmd_tx
+            .try_send(Command::StartRecording(Mode::Clipboard))
+            .unwrap();
         cmd_tx.try_send(Command::StopRecording).unwrap();
         cmd_tx.try_send(Command::QuitConfirmed).unwrap();
         let run = tokio::spawn(h.actor.run());
@@ -2650,32 +3022,6 @@ mod tests {
         let rows = store.list_history(None, 10, 0).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].session.status, SessionStatus::Cancelled);
-    }
-
-    #[tokio::test]
-    async fn unconfirmed_quit_mid_stage_does_not_cancel_the_job() {
-        // FR-G9.3/9.4: a bare `Quit` (the *request*) while a stage is running
-        // must not abort the user's work — the L4 surface owns the
-        // confirmation and only `QuitConfirmed` cancels.
-        let mut h = HarnessBuilder::new()
-            .transcription(Arc::new(SlowOkTranscriber))
-            .build()
-            .await;
-        h.send(Command::StartRecording(Mode::Clipboard)).await;
-        h.supply(1500);
-        // Pre-queue the unconfirmed Quit so `await_stage` services it while
-        // the transcriber is in flight.
-        h.queue(Command::Quit);
-        h.send(Command::StopRecording).await;
-
-        // The pipeline ran to a successful completion (not Cancelled) and the
-        // actor is not flagged to stop.
-        assert_eq!(h.phase(), Phase::Idle);
-        assert!(!h.actor.quit_pending);
-        let sid = h.state().last_session_id.expect("session committed");
-        let session = h.store.get_session(sid).await.unwrap().unwrap();
-        assert_eq!(session.status, SessionStatus::Ok);
-        assert_eq!(session.raw_text.as_deref(), Some("slow but fine"));
     }
 
     #[tokio::test]
@@ -2697,15 +3043,14 @@ mod tests {
         h.send(Command::CorrectLast).await;
         h.send(Command::StartDictateInstructions).await;
         assert_eq!(h.phase(), Phase::CorrectingRecordingInstr);
-        assert!(h.actor.recording_session.is_some());
-        assert!(h.actor.recording_started.is_some());
+        assert!(h.actor.capture.is_some());
+        assert!(h.actor.capture.is_some());
 
         h.send(Command::Cancel).await;
         assert_eq!(h.phase(), Phase::CorrectingAwaitingInstructions);
         // Mic released, drain tick disarmed, ring buffer cleared.
-        assert!(h.actor.recording_session.is_none());
-        assert!(h.actor.recording_started.is_none());
-        assert!(h.actor.recording_samples.is_empty());
+        assert!(h.actor.capture.is_none());
+        assert!(h.actor.capture.is_none());
     }
 
     #[tokio::test]
@@ -2722,7 +3067,7 @@ mod tests {
         h.send(Command::CorrectLast).await;
         h.send(Command::StartDictateInstructions).await;
         assert_eq!(h.phase(), Phase::CorrectingRecordingInstr);
-        h.actor.supply_audio(CapturedAudio::from_wav(vec![1, 2], 800));
+        h.supply(800);
         // Pre-queue the Cancel so `await_stage` trips the blocking transcriber
         // while in CorrectingTranscribingInstr.
         h.queue(Command::Cancel);
@@ -2733,7 +3078,13 @@ mod tests {
         // The CorrectionContext is retained (durable lifecycle).
         assert!(h.actor.correction.is_some());
         // Its open attempt was reset so a retry stamps fresh.
-        assert!(h.actor.correction.as_ref().unwrap().attempt_started_at.is_none());
+        assert!(h
+            .actor
+            .correction
+            .as_ref()
+            .unwrap()
+            .attempt_started_at
+            .is_none());
         // A cancelled correction_attempts row was written.
         let attempts = h.store.list_correction_attempts(sid).await.unwrap();
         assert_eq!(attempts.len(), 1);
@@ -2754,13 +3105,19 @@ mod tests {
         h.send(Command::CorrectLast).await;
         h.send(Command::StartDictateInstructions).await;
         assert_eq!(h.phase(), Phase::CorrectingRecordingInstr);
-        h.actor.supply_audio(CapturedAudio::from_wav(vec![1, 2], 800));
+        h.supply(800);
         h.send(Command::StopDictateInstructions).await;
 
         // Window stays open (NOT Idle) with the CorrectionContext retained.
         assert_eq!(h.phase(), Phase::CorrectingAwaitingInstructions);
         assert!(h.actor.correction.is_some());
-        assert!(h.actor.correction.as_ref().unwrap().attempt_started_at.is_none());
+        assert!(h
+            .actor
+            .correction
+            .as_ref()
+            .unwrap()
+            .attempt_started_at
+            .is_none());
         // A transcribe_failed correction_attempts row was written.
         let attempts = h.store.list_correction_attempts(sid).await.unwrap();
         assert_eq!(attempts.len(), 1);
@@ -2804,9 +3161,9 @@ mod tests {
     async fn correction_degrades_without_snapshot_but_still_runs() {
         // Seed an ok session WITHOUT a config snapshot (legacy row, FR-G7.5.b).
         let mut h = HarnessBuilder::new()
-            .cleanup(Arc::new(FakeCleanup::returning(CleanupOutcome::Ok {
-                text: "Degraded revision.".into(),
-            })))
+            .cleanup(Arc::new(FakeCleanup::returning(Ok(
+                "Degraded revision.".into()
+            ))))
             .build()
             .await;
         let sid = seed_ok_session_no_snapshot(&h.store).await;
@@ -2820,10 +3177,16 @@ mod tests {
             .iter()
             .any(|e| matches!(e, UiEvent::Error { level, message } if *level == ErrorLevel::Warn && message.contains("context"))));
 
-        h.send(Command::SubmitCorrection { instructions: "fix".into() }).await;
+        h.send(Command::SubmitCorrection {
+            instructions: "fix".into(),
+        })
+        .await;
         let detail = h.store.session_detail(sid).await.unwrap().unwrap();
         assert_eq!(detail.corrections.len(), 1);
-        assert_eq!(detail.corrections[0].revised_clean_text, "Degraded revision.");
+        assert_eq!(
+            detail.corrections[0].revised_clean_text,
+            "Degraded revision."
+        );
     }
 
     // =====================================================================
@@ -2884,7 +3247,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         h.send(Command::ServeTranscribe(ServeTranscribe {
             audio: vec![1, 2, 3, 4],
-            audio_format: crate::audio::AudioFormat::wav(),
+            audio_format: crate::audio::UploadFormat::wav(),
             project_path: None,
             context: None,
             reply: tx,
@@ -2895,9 +3258,14 @@ mod tests {
         assert_eq!(resp.clean_text, "Hello, world.");
         assert_eq!(resp.raw_text, "hello world");
         assert_eq!(resp.status, ServeStatus::Ok);
-        assert!(resp.session_id > 0);
+        assert!(resp.session_id.unwrap() > 0);
         // Persisted with mode = serve.
-        let session = h.store.get_session(resp.session_id).await.unwrap().unwrap();
+        let session = h
+            .store
+            .get_session(resp.session_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(session.mode, SessionMode::Serve);
     }
 
@@ -2909,7 +3277,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         h.send(Command::ServeTranscribe(ServeTranscribe {
             audio: vec![1, 2, 3, 4],
-            audio_format: crate::audio::AudioFormat::wav(),
+            audio_format: crate::audio::UploadFormat::wav(),
             project_path: None,
             context: None,
             reply: tx,
@@ -2933,14 +3301,19 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         h.send(Command::ServeTranscribe(ServeTranscribe {
             audio: vec![1, 2, 3, 4],
-            audio_format: crate::audio::AudioFormat::wav(),
+            audio_format: crate::audio::UploadFormat::wav(),
             project_path: None,
             context: Some("# Doc\n\nEarlier paragraph.".to_string()),
             reply: tx,
         }))
         .await;
         let resp = rx.await.unwrap().unwrap();
-        let session = h.store.get_session(resp.session_id).await.unwrap().unwrap();
+        let session = h
+            .store
+            .get_session(resp.session_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         let pi: crate::domain::prompt::PersistedPromptInputs =
             serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -2959,17 +3332,25 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         h.send(Command::ServeTranscribe(ServeTranscribe {
             audio: vec![1, 2, 3, 4],
-            audio_format: crate::audio::AudioFormat::wav(),
+            audio_format: crate::audio::UploadFormat::wav(),
             project_path: None,
             context: None,
             reply: tx,
         }))
         .await;
         let resp = rx.await.unwrap().unwrap();
-        let session = h.store.get_session(resp.session_id).await.unwrap().unwrap();
+        let session = h
+            .store
+            .get_session(resp.session_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         let pi: crate::domain::prompt::PersistedPromptInputs =
             serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap();
-        assert_eq!(pi.cleanup_system_prompt, crate::prompts::CLEANUP_SYSTEM_PROMPT);
+        assert_eq!(
+            pi.cleanup_system_prompt,
+            crate::prompts::CLEANUP_SYSTEM_PROMPT
+        );
         assert!(!pi.cleanup_prompt.contains("<prior-output>"));
     }
 
@@ -2980,7 +3361,8 @@ mod tests {
     #[tokio::test]
     async fn set_active_project_persists_and_emits_event() {
         let mut h = HarnessBuilder::new().build().await;
-        h.send(Command::SetActiveProject(Some("proj-x".into()))).await;
+        h.send(Command::SetActiveProject(Some("proj-x".into())))
+            .await;
         assert_eq!(h.state().active_project_id.as_deref(), Some("proj-x"));
         assert_eq!(
             h.store.last_active_project_id().await.unwrap().as_deref(),
@@ -3010,11 +3392,11 @@ mod tests {
 
     // ---- a scripted cleanup that returns a sequence of outcomes ----
     struct ScriptedCleanup {
-        outcomes: Mutex<std::collections::VecDeque<CleanupOutcome>>,
+        outcomes: Mutex<std::collections::VecDeque<Result<String>>>,
         priors: Mutex<Vec<Option<String>>>,
     }
     impl ScriptedCleanup {
-        fn new(outcomes: Vec<CleanupOutcome>) -> Self {
+        fn new(outcomes: Vec<Result<String>>) -> Self {
             ScriptedCleanup {
                 outcomes: Mutex::new(outcomes.into_iter().collect()),
                 priors: Mutex::new(Vec::new()),
@@ -3025,22 +3407,21 @@ mod tests {
     impl CleanupBackend for ScriptedCleanup {
         async fn clean(
             &self,
-            input: CleanupInput<'_>,
+            input: &PreparedCleanup,
             cancel: CancellationToken,
-        ) -> Result<CleanupOutcome> {
+        ) -> Result<String> {
             self.priors
                 .lock()
                 .unwrap()
-                .push(input.prior_clean.map(|s| s.to_string()));
+                .push(Some(input.user_prompt.clone()));
             if cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
             }
-            Ok(self
-                .outcomes
+            self.outcomes
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(CleanupOutcome::Ok { text: "fallback".into() }))
+                .unwrap_or(Ok("fallback".into()))
         }
     }
 
@@ -3048,7 +3429,11 @@ mod tests {
 
     use crate::history::queries::NewSession;
 
-    fn base_new_session(status: SessionStatus, raw: Option<&str>, clean: Option<&str>) -> NewSession {
+    fn base_new_session(
+        status: SessionStatus,
+        raw: Option<&str>,
+        clean: Option<&str>,
+    ) -> NewSession {
         NewSession {
             created_at: 1000,
             project_id: None,
@@ -3078,7 +3463,11 @@ mod tests {
     }
 
     async fn seed_ok_session_with_vocab(store: &HistoryStore) -> i64 {
-        let mut s = base_new_session(SessionStatus::Ok, Some("original raw"), Some("Original clean."));
+        let mut s = base_new_session(
+            SessionStatus::Ok,
+            Some("original raw"),
+            Some("Original clean."),
+        );
         // Persist prompt inputs carrying a vocabulary transcription prompt.
         let pi = crate::domain::prompt::PersistedPromptInputs {
             transcription_prompt: Some(
@@ -3094,7 +3483,11 @@ mod tests {
     }
 
     async fn seed_ok_session_no_snapshot(store: &HistoryStore) -> i64 {
-        let mut s = base_new_session(SessionStatus::Ok, Some("original raw"), Some("Original clean."));
+        let mut s = base_new_session(
+            SessionStatus::Ok,
+            Some("original raw"),
+            Some("Original clean."),
+        );
         s.config_snapshot_json = None; // legacy row (FR-G7.5.b degrade)
         s.prompt_inputs_json = None;
         store.insert_session(s).await.unwrap()
@@ -3108,6 +3501,9 @@ mod tests {
     ) -> i64 {
         // transcribe_failed/cancelled won't bump last_session_id via the store,
         // so insert directly and return the rowid.
-        store.insert_session(base_new_session(status, raw, clean)).await.unwrap()
+        store
+            .insert_session(base_new_session(status, raw, clean))
+            .await
+            .unwrap()
     }
 }

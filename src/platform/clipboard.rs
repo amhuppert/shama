@@ -1,4 +1,4 @@
-//! macOS clipboard backend (spec § 8 `ClipboardBackend`) via [`arboard`].
+//! System clipboard backend (spec § 8 `ClipboardBackend`) via [`arboard`].
 //!
 //! `arboard::Clipboard` is `Send + Sync` on macOS but `set_text` takes
 //! `&mut self`, so the handle lives behind a `Mutex`. We lazily (re)construct
@@ -13,27 +13,27 @@ use arboard::Clipboard;
 use crate::error::{AppError, Result};
 use crate::platform::ClipboardBackend;
 
-/// macOS clipboard backend.
-pub struct MacosClipboardBackend {
+/// System clipboard backend.
+pub struct SystemClipboard {
     /// `None` until first use or after a failure forced us to drop the handle.
     inner: Mutex<Option<Clipboard>>,
 }
 
-impl MacosClipboardBackend {
+impl SystemClipboard {
     pub fn new() -> Self {
-        MacosClipboardBackend {
+        SystemClipboard {
             inner: Mutex::new(None),
         }
     }
 }
 
-impl Default for MacosClipboardBackend {
+impl Default for SystemClipboard {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ClipboardBackend for MacosClipboardBackend {
+impl ClipboardBackend for SystemClipboard {
     fn set_text(&self, s: &str) -> Result<()> {
         let mut guard = self
             .inner
@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn backend_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<MacosClipboardBackend>();
+        assert_send_sync::<SystemClipboard>();
     }
 
     // Note: a live set_text round-trip requires a window-server session and

@@ -164,7 +164,10 @@ mod tests {
 
     #[test]
     fn plist_has_locked_label_and_keepalive_policy() {
-        let xml = render_plist(BUNDLE_ID, Path::new("/Applications/Shama.app/Contents/MacOS/shama"));
+        let xml = render_plist(
+            BUNDLE_ID,
+            Path::new("/Applications/Shama.app/Contents/MacOS/shama"),
+        );
         assert!(xml.contains("<key>Label</key>"));
         assert!(xml.contains("<string>com.alexhuppert.shama</string>"));
         // KeepAlive = { Crashed = true; SuccessfulExit = false } (spec § 5.8).
@@ -185,7 +188,10 @@ mod tests {
         let succ = xml[ka..].find("<key>SuccessfulExit</key>").unwrap();
         // Crashed -> <true/>, SuccessfulExit -> <false/>.
         let after_crashed = &xml[ka + crashed..];
-        assert!(after_crashed.trim_start_matches("<key>Crashed</key>").trim_start().starts_with("<true/>"));
+        assert!(after_crashed
+            .trim_start_matches("<key>Crashed</key>")
+            .trim_start()
+            .starts_with("<true/>"));
         let after_succ = &xml[ka + succ..];
         assert!(after_succ
             .trim_start_matches("<key>SuccessfulExit</key>")
@@ -244,9 +250,7 @@ mod tests {
 
     #[test]
     fn disabled_false_is_installed_not_disabled() {
-        assert!(!plist_is_disabled(
-            "<key>Disabled</key>\n<false/>"
-        ));
+        assert!(!plist_is_disabled("<key>Disabled</key>\n<false/>"));
         assert!(plist_is_disabled("<key>Disabled</key><true/>"));
         assert!(!plist_is_disabled("<dict></dict>"));
     }

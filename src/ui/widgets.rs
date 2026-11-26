@@ -235,7 +235,7 @@ pub fn button(
         painter.rect_stroke(
             rect.expand(0.5),
             cr,
-            Stroke::new(1.0, glow::CYAN_STRONG),
+            Stroke::new(1.0_f32, glow::CYAN_STRONG),
             StrokeKind::Outside,
         );
     }
@@ -263,7 +263,7 @@ fn button_colors(variant: BtnVariant, hovered: bool, active: bool) -> (Color32, 
                 bg::RAISED
             };
             let border_c = if hovered { border::STRONG } else { border::DEFAULT };
-            (fill, Stroke::new(1.0, border_c), text::PRIMARY)
+            (fill, Stroke::new(1.0_f32, border_c), text::PRIMARY)
         }
         BtnVariant::Primary => {
             // Cyan fill; slight brighten on hover (filter brightness in CSS).
@@ -274,7 +274,7 @@ fn button_colors(variant: BtnVariant, hovered: bool, active: bool) -> (Color32, 
             let fill = if hovered { bg::RAISED } else { Color32::TRANSPARENT };
             let border_c = if hovered { border::SUBTLE } else { Color32::TRANSPARENT };
             let fg = if hovered { text::PRIMARY } else { text::SECONDARY };
-            (fill, Stroke::new(1.0, border_c), fg)
+            (fill, Stroke::new(1.0_f32, border_c), fg)
         }
         BtnVariant::Danger => {
             let fill = if hovered {
@@ -284,7 +284,7 @@ fn button_colors(variant: BtnVariant, hovered: bool, active: bool) -> (Color32, 
                 bg::RAISED
             };
             let border_c = if hovered { accent::RED_DIM } else { border::DEFAULT };
-            (fill, Stroke::new(1.0, border_c), accent::RED_TEXT)
+            (fill, Stroke::new(1.0_f32, border_c), accent::RED_TEXT)
         }
     }
 }
@@ -347,7 +347,7 @@ pub fn chip(ui: &mut Ui, label: &str, tint: ChipTint) -> Response {
     let painter = ui.painter();
     let cr = CornerRadius::same(radius::PILL);
     painter.rect_filled(rect, cr, fill);
-    painter.rect_stroke(rect, cr, Stroke::new(1.0, border_c), StrokeKind::Inside);
+    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, border_c), StrokeKind::Inside);
     painter.galley(rect.center() - galley.size() / 2.0, galley, fg);
     resp
 }
@@ -474,7 +474,7 @@ pub fn keycap(ui: &mut Ui, glyph: &str, size: KeycapSize, captured: bool) -> Res
     } else {
         border::DEFAULT
     };
-    painter.rect_stroke(rect, cr, Stroke::new(1.0, border_c), StrokeKind::Inside);
+    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, border_c), StrokeKind::Inside);
     // 2px bottom edge (border-bottom-width: 2px).
     let bottom = Rect::from_min_max(
         Pos2::new(rect.left(), rect.bottom() - 2.0),
@@ -639,7 +639,7 @@ pub fn level_meter(painter: &egui::Painter, rect: Rect, mode: MeterMode, time: f
 pub fn spinner(painter: &egui::Painter, center: Pos2, diameter: f32, time: f64, reduced_motion: bool) {
     let r = diameter / 2.0 - 1.0;
     // Track ring.
-    painter.circle_stroke(center, r, Stroke::new(2.0, border::STRONG));
+    painter.circle_stroke(center, r, Stroke::new(2.0_f32, border::STRONG));
     // Rotating cyan arc (~90°), approximated by short segments.
     let t = if reduced_motion { 0.0 } else { (time / 0.8) % 1.0 };
     let start = (t as f32) * std::f32::consts::TAU;
@@ -650,7 +650,7 @@ pub fn spinner(painter: &egui::Painter, center: Pos2, diameter: f32, time: f64, 
         let a1 = start + arc * ((s + 1) as f32 / steps as f32);
         let p0 = center + Vec2::angled(a0) * r;
         let p1 = center + Vec2::angled(a1) * r;
-        painter.line_segment([p0, p1], Stroke::new(2.0, accent::CYAN));
+        painter.line_segment([p0, p1], Stroke::new(2.0_f32, accent::CYAN));
     }
 }
 
@@ -679,7 +679,7 @@ pub fn hint(ui: &mut Ui, s: &str) -> Response {
 pub fn well<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(bg::BASE)
-        .stroke(Stroke::new(1.0, border::SUBTLE))
+        .stroke(Stroke::new(1.0_f32, border::SUBTLE))
         .corner_radius(CornerRadius::same(radius::MD))
         .inner_margin(egui::Margin::symmetric(11, 9))
         .show(ui, add)
@@ -701,7 +701,7 @@ pub fn text_field(ui: &mut Ui, value: &mut String, placeholder: &str) -> Respons
         ui.painter().rect_stroke(
             resp.rect,
             CornerRadius::same(radius::MD),
-            Stroke::new(1.0, accent::CYAN),
+            Stroke::new(1.0_f32, accent::CYAN),
             StrokeKind::Inside,
         );
     }
@@ -731,7 +731,7 @@ pub fn brighten(c: Color32, amount: f32) -> Color32 {
 pub fn window_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(bg::SURFACE)
-        .stroke(Stroke::new(1.0, border::DEFAULT))
+        .stroke(Stroke::new(1.0_f32, border::DEFAULT))
         .corner_radius(CornerRadius::same(radius::LG))
         .shadow(theme::shadow_window())
 }

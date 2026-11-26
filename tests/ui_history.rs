@@ -15,6 +15,14 @@ use shama::ui::history::{
 mod ui_harness;
 use ui_harness::{themed_harness, SNAPSHOT_PPP};
 
+fn snapshot_name(base: &str) -> String {
+    if cfg!(target_os = "linux") {
+        format!("{base}_linux")
+    } else {
+        base.to_owned()
+    }
+}
+
 /// A clipboard session row in a registered project.
 fn row(
     id: i64,
@@ -66,8 +74,16 @@ fn mixed_rows() -> Vec<HistoryRowVm> {
 /// The filter popover's project list (registered projects only + a removed one).
 fn filter_projects() -> Vec<FilterProject> {
     vec![
-        FilterProject { id: "ai-resources".into(), name: "AI Resources".into(), removed: false },
-        FilterProject { id: "voice-to-text".into(), name: "voice-to-text".into(), removed: true },
+        FilterProject {
+            id: "ai-resources".into(),
+            name: "AI Resources".into(),
+            removed: false,
+        },
+        FilterProject {
+            id: "voice-to-text".into(),
+            name: "voice-to-text".into(),
+            removed: true,
+        },
     ]
 }
 
@@ -79,7 +95,7 @@ fn history_projects_mixed_snapshot() {
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
         show_history(ui, &rows, &mut state, &projects, "forever");
     });
-    harness.snapshot("history_projects_mixed");
+    harness.snapshot(snapshot_name("history_projects_mixed"));
 }
 
 #[test]
@@ -88,8 +104,20 @@ fn history_expanded_row_snapshot() {
     // the two-height virtualization must place the rows *after* the expanded
     // one below its real height — no overlap, no clipped tail.
     let mut rows = vec![
-        row(6, Some("ai-resources"), Some("AI Resources"), false, "First collapsed row."),
-        row(5, Some("ai-resources"), Some("AI Resources"), false, "The expanded session."),
+        row(
+            6,
+            Some("ai-resources"),
+            Some("AI Resources"),
+            false,
+            "First collapsed row.",
+        ),
+        row(
+            5,
+            Some("ai-resources"),
+            Some("AI Resources"),
+            false,
+            "The expanded session.",
+        ),
         row(4, None, None, false, "Row directly below the expanded one."),
         row(3, None, None, false, "Another collapsed row."),
         row(2, None, None, false, "Yet another collapsed row."),
@@ -117,7 +145,7 @@ fn history_expanded_row_snapshot() {
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
         show_history(ui, &rows, &mut state, &projects, "forever");
     });
-    harness.snapshot("history_expanded_row");
+    harness.snapshot(snapshot_name("history_expanded_row"));
 }
 
 #[test]
@@ -131,7 +159,7 @@ fn history_filter_popover_open_snapshot() {
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
         show_history(ui, &rows, &mut state, &projects, "forever");
     });
-    harness.snapshot("history_filter_popover_open");
+    harness.snapshot(snapshot_name("history_filter_popover_open"));
 }
 
 #[test]
@@ -147,5 +175,5 @@ fn history_filtered_to_project_snapshot() {
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
         show_history(ui, &rows, &mut state, &projects, "forever");
     });
-    harness.snapshot("history_filtered_to_project");
+    harness.snapshot(snapshot_name("history_filtered_to_project"));
 }

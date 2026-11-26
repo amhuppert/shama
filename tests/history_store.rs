@@ -237,15 +237,16 @@ async fn case3_version_mismatch_wipes_files_and_notifies_but_keeps_siblings() {
         c.execute("INSERT INTO app_meta (key, value) VALUES ('k', 'v')", [])
             .unwrap();
     }
-    // Capture the original db file's inode so we can prove it was deleted (a new
-    // file, not a rename-aside) after the wipe.
-    let original_meta = std::fs::metadata(&p.db).unwrap();
+    // Keep the original db file open so Unix cannot recycle its inode before we
+    // inspect the replacement. Some filesystems immediately reuse the inode of
+    // a closed, unlinked file, making a metadata-only comparison unreliable.
+    #[cfg(unix)]
+    let original_db = std::fs::File::open(&p.db).unwrap();
     #[cfg(unix)]
     let original_inode = {
         use std::os::unix::fs::MetadataExt;
-        original_meta.ino()
+        original_db.metadata().unwrap().ino()
     };
-    let _ = original_meta;
 
     let notifier = Arc::new(RecordingNotifier::default());
     let (store, outcome) =
@@ -267,6 +268,11 @@ async fn case3_version_mismatch_wipes_files_and_notifies_but_keeps_siblings() {
     {
         use std::os::unix::fs::MetadataExt;
         let new_inode = std::fs::metadata(&p.db).unwrap().ino();
+        assert_eq!(
+            original_db.metadata().unwrap().nlink(),
+            0,
+            "the original db must be unlinked"
+        );
         assert_ne!(
             new_inode, original_inode,
             "db must be deleted+recreated, not reused/renamed"
@@ -278,7 +284,10 @@ async fn case3_version_mismatch_wipes_files_and_notifies_but_keeps_siblings() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.contains(".bak") || n.contains("history.sqlite.old"))
         .collect();
-    assert!(stray.is_empty(), "no renamed-aside db expected, found {stray:?}");
+    assert!(
+        stray.is_empty(),
+        "no renamed-aside db expected, found {stray:?}"
+    );
 
     // New empty DB at the new version: tables exist but the seeded rows are gone.
     assert_eq!(store.schema_version().await.unwrap(), Some(SCHEMA_VERSION));
@@ -360,7 +369,10 @@ async fn case4_wipe_failure_takes_startup_error_path_without_partial_delete() {
 
     // No partial deletion: the original (wrong-version) db still exists and is
     // still stamped at the old version (nothing was recreated).
-    assert!(db.exists(), "db must NOT be partially deleted on wipe failure");
+    assert!(
+        db.exists(),
+        "db must NOT be partially deleted on wipe failure"
+    );
     let c = rusqlite::Connection::open(&db).unwrap();
     let v: String = c
         .query_row(
@@ -387,7 +399,10 @@ async fn latest_revision_query_returns_newest_then_falls_back_to_clean_text() {
     .unwrap();
 
     // Session with no revisions → latest is its own clean_text.
-    let no_rev = store.insert_session(ok_session(1, "only-clean")).await.unwrap();
+    let no_rev = store
+        .insert_session(ok_session(1, "only-clean"))
+        .await
+        .unwrap();
     assert_eq!(
         store.latest_clean_text(no_rev).await.unwrap(),
         Some(Some("only-clean".into()))
@@ -433,7 +448,10 @@ async fn latest_revision_query_returns_newest_then_falls_back_to_clean_text() {
     let rows = store.list_history(None, 100, 0).await.unwrap();
     let by_id = |id: i64| rows.iter().find(|r| r.session.id == id).unwrap();
     assert_eq!(by_id(sid).latest_clean_text.as_deref(), Some("rev-new"));
-    assert_eq!(by_id(no_rev).latest_clean_text.as_deref(), Some("only-clean"));
+    assert_eq!(
+        by_id(no_rev).latest_clean_text.as_deref(),
+        Some("only-clean")
+    );
 }
 
 // ---- DB errors must propagate, not read as "session not found" ------------

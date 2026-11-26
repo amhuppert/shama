@@ -5,10 +5,30 @@ This file pins the module map, shared type/trait signatures, build-layer order, 
 wiring so independently-implemented modules compile together. **Spec is behavior truth;
 design handoff is visual truth.** See `MEMORY` notes for naming reconciliation.
 
-## Naming (locked)
-- crate/binary `shama`; bundle id / LaunchAgent label `com.alexhuppert.shama`
-- App Support `~/Library/Application Support/Shama/`; Logs `~/Library/Logs/Shama/`
-- Keychain service `shama`, account `openai`; SQLite `…/Shama/history.sqlite`
+## Supported desktop targets
+
+- macOS uses the native hotkey, overlay, clipboard, LaunchAgent, notification,
+  sound, and Keychain integrations defined by the behavior specification.
+- Linux support is experimental and **X11-only**. It uses X11 global shortcuts,
+  ALSA audio, GTK/AppIndicator tray integration, freedesktop notifications, the
+  Secret Service credential API, and XDG paths.
+- Native Wayland, the Wayland global-shortcuts portal, and Wayland-native window
+  behavior are explicitly out of scope. XWayland is not a supported substitute.
+- The minimum supported Rust toolchain is **1.92**. Debian/Ubuntu Linux builds
+  require `build-essential`, `pkg-config`, `libasound2-dev`, `libgtk-3-dev`, and
+  `libdbus-1-dev`; running the X11 UI also requires `libxkbcommon-x11-0`, and the tray
+  requires an AppIndicator 3 runtime such as
+  `libayatana-appindicator3-1` (or `libappindicator3-1`) and a desktop tray host.
+
+## Naming and paths (locked)
+
+| Concern | macOS | Linux/X11 |
+|---|---|---|
+| app identity | crate/binary `shama`; bundle id / LaunchAgent label `com.alexhuppert.shama` | crate/binary `shama`; XDG directory `shama` |
+| config | `~/Library/Application Support/Shama/` | `$XDG_CONFIG_HOME/shama/` (default `~/.config/shama/`) |
+| logs | `~/Library/Logs/Shama/` | `$XDG_STATE_HOME/shama/logs/` (default `~/.local/state/shama/logs/`) |
+| credential | Keychain service `shama`, account `openai` | Secret Service item for service `shama`, account `openai` |
+| SQLite | `~/Library/Application Support/Shama/history.sqlite` | `$XDG_DATA_HOME/shama/history.sqlite` (default `~/.local/share/shama/history.sqlite`) |
 
 ## Module map (single binary crate; colocate tests in each file with `#[cfg(test)]`)
 ```
@@ -59,7 +79,9 @@ src/
     macos/           macOS impls (cfg(target_os="macos"))
       hotkey.rs overlay.rs clipboard.rs launch_agent.rs notification.rs sound.rs
       single_instance.rs (UDS)
-    fallback.rs      cross-platform/no-op impls for non-macOS + tests
+    linux/           Linux/X11 impls (cfg(target_os="linux"))
+      hotkey.rs clipboard.rs notification.rs
+    fallback.rs      no-op building blocks for unsupported targets + tests
   server/
     mod.rs           axum router (in-process), /health /transcribe OPTIONS, CORS, 409 gate
   ui/
@@ -78,7 +100,8 @@ src/
 L0 contracts: error, config/paths, domain/*, platform/mod traits, history/schema.sql, ui/theme
 L1 pure logic (parallelizable, no cross-deps beyond L0):
    prompts/*, audio/normalize+encode, projects/voice_json+registry+resolve, history/models
-L2 stores/backends: history/store+queries, backends/openai+claude_cli, audio/capture, platform/macos
+L2 stores/backends: history/store+queries, backends/openai+claude_cli, audio/capture,
+   platform/macos, platform/linux
 L3 actor: actor/* (depends L0–L2 via trait objects)
 L4 surfaces: server/*, ui/* widgets+viewports, platform single_instance
 L5 main.rs wiring + integration tests + manual checklist
@@ -176,8 +199,11 @@ All return `Result<…>` using `crate::error`. Provide `NoopX` fallbacks + a `Ma
 ## DI wiring (main.rs)
 Construct `Arc<dyn TranscriptionBackend>`, `Arc<dyn CleanupBackend>`, platform backends, and
 `HistoryStore` once; pass into `StateActor::new(...)`. Tests substitute fakes. NO global singletons.
-Backends/platform selected by `cfg(target_os)`; non-macOS uses fallback impls so the crate builds
-and the pure-logic tests run everywhere.
+Backends/platform are selected by `cfg(target_os)`: macOS uses `platform/macos`,
+Linux uses the X11-oriented `platform/linux` set, and unsupported targets use
+fallback building blocks so pure-logic tests can still compile. Linux deliberately
+uses a no-op launch-agent backend; the Setup projection must omit launch-at-login
+controls instead of presenting an action that cannot succeed.
 
 ## Testing (spec §16)
 - actor unit tests: Command-in → (AppState, Vec<UiEvent>)-out with fakes (§16.1)

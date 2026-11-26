@@ -101,30 +101,78 @@ fn accelerator_to_chord(accel: &Accelerator) -> Result<Chord> {
 fn code_to_macos_keycode(code: &str) -> Option<u16> {
     Some(match code {
         // Letters (kVK_ANSI_*) — note the non-alphabetical ordering.
-        "KeyA" => 0x00, "KeyS" => 0x01, "KeyD" => 0x02, "KeyF" => 0x03,
-        "KeyH" => 0x04, "KeyG" => 0x05, "KeyZ" => 0x06, "KeyX" => 0x07,
-        "KeyC" => 0x08, "KeyV" => 0x09, "KeyB" => 0x0B, "KeyQ" => 0x0C,
-        "KeyW" => 0x0D, "KeyE" => 0x0E, "KeyR" => 0x0F, "KeyY" => 0x10,
-        "KeyT" => 0x11, "KeyO" => 0x1F, "KeyU" => 0x20, "KeyI" => 0x22,
-        "KeyP" => 0x23, "KeyL" => 0x25, "KeyJ" => 0x26, "KeyK" => 0x28,
-        "KeyN" => 0x2D, "KeyM" => 0x2E,
+        "KeyA" => 0x00,
+        "KeyS" => 0x01,
+        "KeyD" => 0x02,
+        "KeyF" => 0x03,
+        "KeyH" => 0x04,
+        "KeyG" => 0x05,
+        "KeyZ" => 0x06,
+        "KeyX" => 0x07,
+        "KeyC" => 0x08,
+        "KeyV" => 0x09,
+        "KeyB" => 0x0B,
+        "KeyQ" => 0x0C,
+        "KeyW" => 0x0D,
+        "KeyE" => 0x0E,
+        "KeyR" => 0x0F,
+        "KeyY" => 0x10,
+        "KeyT" => 0x11,
+        "KeyO" => 0x1F,
+        "KeyU" => 0x20,
+        "KeyI" => 0x22,
+        "KeyP" => 0x23,
+        "KeyL" => 0x25,
+        "KeyJ" => 0x26,
+        "KeyK" => 0x28,
+        "KeyN" => 0x2D,
+        "KeyM" => 0x2E,
         // Digit row.
-        "Digit1" => 0x12, "Digit2" => 0x13, "Digit3" => 0x14, "Digit4" => 0x15,
-        "Digit6" => 0x16, "Digit5" => 0x17, "Digit9" => 0x19, "Digit7" => 0x1A,
-        "Digit8" => 0x1C, "Digit0" => 0x1D,
+        "Digit1" => 0x12,
+        "Digit2" => 0x13,
+        "Digit3" => 0x14,
+        "Digit4" => 0x15,
+        "Digit6" => 0x16,
+        "Digit5" => 0x17,
+        "Digit9" => 0x19,
+        "Digit7" => 0x1A,
+        "Digit8" => 0x1C,
+        "Digit0" => 0x1D,
         // Punctuation.
-        "Equal" => 0x18, "Minus" => 0x1B, "BracketRight" => 0x1E,
-        "BracketLeft" => 0x21, "Quote" => 0x27, "Semicolon" => 0x29,
-        "Backslash" => 0x2A, "Comma" => 0x2B, "Slash" => 0x2C, "Period" => 0x2F,
+        "Equal" => 0x18,
+        "Minus" => 0x1B,
+        "BracketRight" => 0x1E,
+        "BracketLeft" => 0x21,
+        "Quote" => 0x27,
+        "Semicolon" => 0x29,
+        "Backslash" => 0x2A,
+        "Comma" => 0x2B,
+        "Slash" => 0x2C,
+        "Period" => 0x2F,
         "Backquote" => 0x32,
         // Named keys.
-        "Return" | "Enter" => 0x24, "Tab" => 0x30, "Space" => 0x31,
-        "Backspace" => 0x33, "Escape" => 0x35,
-        "ArrowLeft" => 0x7B, "ArrowRight" => 0x7C, "ArrowDown" => 0x7D, "ArrowUp" => 0x7E,
+        "Return" | "Enter" => 0x24,
+        "Tab" => 0x30,
+        "Space" => 0x31,
+        "Backspace" => 0x33,
+        "Escape" => 0x35,
+        "ArrowLeft" => 0x7B,
+        "ArrowRight" => 0x7C,
+        "ArrowDown" => 0x7D,
+        "ArrowUp" => 0x7E,
         // Function keys.
-        "F1" => 0x7A, "F2" => 0x78, "F3" => 0x63, "F4" => 0x76, "F5" => 0x60,
-        "F6" => 0x61, "F7" => 0x62, "F8" => 0x64, "F9" => 0x65, "F10" => 0x6D,
-        "F11" => 0x67, "F12" => 0x6F,
+        "F1" => 0x7A,
+        "F2" => 0x78,
+        "F3" => 0x63,
+        "F4" => 0x76,
+        "F5" => 0x60,
+        "F6" => 0x61,
+        "F7" => 0x62,
+        "F8" => 0x64,
+        "F9" => 0x65,
+        "F10" => 0x6D,
+        "F11" => 0x67,
+        "F12" => 0x6F,
         _ => return None,
     })
 }
@@ -156,10 +204,19 @@ impl MacosHotkeyBackend {
 impl HotkeyBackend for MacosHotkeyBackend {
     fn register(&mut self, id: HotkeyId, accel: Accelerator) -> Result<()> {
         let chord = accelerator_to_chord(&accel)?;
-        self.chords
+        let mut chords = self
+            .chords
             .lock()
-            .map_err(|_| AppError::Platform("hotkey chord map poisoned".into()))?
-            .insert(id, chord);
+            .map_err(|_| AppError::Platform("hotkey chord map poisoned".into()))?;
+        if chords
+            .iter()
+            .any(|(registered_id, registered)| *registered_id != id && *registered == chord)
+        {
+            return Err(AppError::Platform(format!(
+                "hotkey chord is already assigned to another Shama action: {accel:?}"
+            )));
+        }
+        chords.insert(id, chord);
         Ok(())
     }
 
@@ -204,6 +261,9 @@ impl HotkeyBackend for MacosHotkeyBackend {
             // SAFETY: AppKit passes a valid, retained `NSEvent` for the duration
             // of the handler call.
             let event: &NSEvent = unsafe { event.as_ref() };
+            if event.isARepeat() {
+                return;
+            }
             let keycode = event.keyCode(); // c_ushort == u16 on Apple targets
             let flags = event.modifierFlags();
             let ctrl = flags.contains(NSEventModifierFlags::Control);

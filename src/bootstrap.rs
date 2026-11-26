@@ -20,8 +20,8 @@ use crate::actor::SnapshotResolver;
 use crate::config::paths::{KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE};
 use crate::config::AppConfig;
 use crate::domain::ids::ProjectId;
-use crate::error::{AppError, Result};
 use crate::domain::snapshot::RecordingConfigSnapshot;
+use crate::error::{AppError, Result};
 use crate::projects::{
     parse_registry, resolve_snapshot, LayerInput, OsFileReader, ResolveInputs, ValidProject,
     VoiceJson,
@@ -91,30 +91,16 @@ pub trait KeychainReader: Send + Sync {
     fn read(&self, service: &str, account: &str) -> Option<String>;
 }
 
-/// Register the platform-native credential store as the process-wide default
-/// (spec § 4.0.2). `keyring` 4.0 separates the store registry (`keyring`) from
-/// the `Entry` API (`keyring_core`); the default store must be set **once**
-/// before any [`keyring_core::Entry`] is built. Idempotent + best-effort: a
-/// failure here downgrades to "no Keychain available" (the dev-env fallback or
-/// the Setup blocker handles it), it never crashes the launch.
-pub fn init_keychain_store() {
-    // `not_keyutils = true`: prefer the real platform store (macOS Keychain),
-    // not the in-kernel keyutils store on Linux dev boxes (spec § 4.0.2).
-    if let Err(e) = keyring::use_native_store(true) {
-        tracing::warn!(error = %e, "native credential store unavailable; Keychain reads will miss");
-    }
-}
-
-/// Production Keychain reader backed by `keyring_core` against the default store
-/// registered by [`init_keychain_store`]. A read error (no entry, locked
-/// keychain, no store) collapses to `None` so the Setup gate treats it as
-/// "missing" rather than crashing the launch.
+/// Production credential reader backed by `keyring`'s platform-selected store:
+/// macOS Keychain or Secret Service on Linux. A read error (no entry, locked
+/// store, or unavailable session service) collapses to `None` so the Setup gate
+/// treats it as "missing" rather than crashing the launch.
 #[derive(Default)]
 pub struct OsKeychainReader;
 
 impl KeychainReader for OsKeychainReader {
     fn read(&self, service: &str, account: &str) -> Option<String> {
-        match keyring_core::Entry::new(service, account) {
+        match keyring::Entry::new(service, account) {
             Ok(entry) => entry.get_password().ok(),
             Err(e) => {
                 tracing::debug!(error = %e, "keychain entry construction failed");
@@ -132,16 +118,16 @@ pub trait KeychainWriter: Send + Sync {
     fn write(&self, service: &str, account: &str, secret: &str) -> Result<()>;
 }
 
-/// Production Keychain writer backed by `keyring_core` against the default store
-/// registered by [`init_keychain_store`]. Used by the Setup "OpenAI API key" row
-/// to persist a freshly-entered key (§4.0.2: the key is written to the Keychain,
-/// never to disk in plaintext).
+/// Production credential writer backed by `keyring`'s platform-selected store.
+/// Used by the Setup "OpenAI API key" row to persist a freshly-entered key
+/// (§4.0.2: the key is written to Keychain/Secret Service, never to disk in
+/// plaintext).
 #[derive(Default)]
 pub struct OsKeychainWriter;
 
 impl KeychainWriter for OsKeychainWriter {
     fn write(&self, service: &str, account: &str, secret: &str) -> Result<()> {
-        let entry = keyring_core::Entry::new(service, account)
+        let entry = keyring::Entry::new(service, account)
             .map_err(|e| AppError::Platform(format!("keychain entry construction failed: {e}")))?;
         entry
             .set_password(secret)
@@ -260,10 +246,7 @@ fn is_executable_file(p: &Path) -> bool {
 /// `cached` is the current `app_meta.claude_path` value (passed in, not read
 /// here, so the function stays pure). The first hit wins; `from_cache` marks
 /// whether the caller needs to persist the (new) value.
-pub fn resolve_claude_path(
-    probe: &dyn ExecProbe,
-    cached: Option<&str>,
-) -> ResolvedClaude {
+pub fn resolve_claude_path(probe: &dyn ExecProbe, cached: Option<&str>) -> ResolvedClaude {
     // 1) Cached absolute path, still valid.
     if let Some(c) = cached.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(c);
@@ -468,11 +451,7 @@ impl RegistrySnapshotResolver {
         // that directory (or treat the path itself as the voice.json file).
         if let Some(p) = serve_project_path {
             let base = PathBuf::from(p);
-            let vj = if base
-                .file_name()
-                .map(|f| f == "voice.json")
-                .unwrap_or(false)
-            {
+            let vj = if base.file_name().map(|f| f == "voice.json").unwrap_or(false) {
                 base
             } else {
                 base.join("voice.json")
@@ -664,7 +643,10 @@ mod tests {
         // §4.0.2: missing key is a hard blocker; after the Setup field writes a
         // key to the Keychain, a recheck (re-resolve + evaluate) un-gates.
         let kc = MutableKeychain::default();
-        let claude = ResolvedClaude { path: Some(PathBuf::from("/usr/bin/claude")), from_cache: false };
+        let claude = ResolvedClaude {
+            path: Some(PathBuf::from("/usr/bin/claude")),
+            from_cache: false,
+        };
         let cfg = AppConfig::default();
 
         // Absent → Missing → Blocked (requires the Setup gate).
@@ -675,7 +657,8 @@ mod tests {
         assert!(report.requires_setup_gate());
 
         // Write the key (the Setup action) + re-resolve → Keychain → Ok.
-        kc.write(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, "sk-live-123").unwrap();
+        kc.write(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, "sk-live-123")
+            .unwrap();
         let after = resolve_api_key(&kc, None, false);
         assert_eq!(after.source, ApiKeySource::Keychain);
         let report = evaluate_dependencies(&after, &claude, &cfg);
@@ -745,7 +728,10 @@ mod tests {
             .with_path("/nowhere")
             .with_exec("/opt/homebrew/bin/claude");
         let r = resolve_claude_path(&probe, None);
-        assert_eq!(r.path.as_deref(), Some(Path::new("/opt/homebrew/bin/claude")));
+        assert_eq!(
+            r.path.as_deref(),
+            Some(Path::new("/opt/homebrew/bin/claude"))
+        );
     }
 
     #[test]
@@ -833,8 +819,7 @@ mod tests {
             AppConfig::default(),
             projects,
         );
-        let (snap, _diag) =
-            resolver.resolve(None, Some(proj_dir.to_str().unwrap()));
+        let (snap, _diag) = resolver.resolve(None, Some(proj_dir.to_str().unwrap()));
         // The serve path's voice.json was resolved and recorded on the snapshot.
         assert_eq!(snap.claude_model.as_deref(), Some("claude-sonnet-4-5"));
         assert!(snap

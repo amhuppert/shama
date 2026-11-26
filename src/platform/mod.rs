@@ -23,8 +23,16 @@ use crate::error::{AppError, Result};
 // `target_os = "macos"`; the `fallback` module supplies Noop-backed impls so the
 // crate builds (and the pure-logic test-suite runs) everywhere else.
 pub mod fallback;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+// The single-instance implementation is Unix-domain-socket based and is shared
+// by macOS and Linux. Keep its source next to the original macOS backends while
+// exposing it from the platform-neutral namespace.
+#[cfg(unix)]
+#[path = "macos/single_instance.rs"]
+pub mod single_instance;
 
 // ===========================================================================
 // Value types
@@ -356,9 +364,7 @@ pub enum MainThreadCommand {
         reply: oneshot::Sender<Result<()>>,
     },
     /// Rebuild the tray menu / badge to reflect current state (FR-G8).
-    RefreshTray {
-        reply: oneshot::Sender<Result<()>>,
-    },
+    RefreshTray { reply: oneshot::Sender<Result<()>> },
 }
 
 /// Send half of the main-thread proxy, cloned into every main-thread-pinned
@@ -606,10 +612,7 @@ mod tests {
             Accelerator::default_for(HotkeyId::RecordClipboard),
             Accelerator::new(Modifiers::CTRL_ALT, "Space")
         );
-        assert_eq!(
-            Accelerator::default_for(HotkeyId::RecordShell).code,
-            "KeyS"
-        );
+        assert_eq!(Accelerator::default_for(HotkeyId::RecordShell).code, "KeyS");
         assert_eq!(Accelerator::default_for(HotkeyId::CorrectLast).code, "KeyR");
         assert_eq!(Accelerator::default_for(HotkeyId::OpenHistory).code, "KeyV");
         // All defaults use Ctrl+Alt, never the colliding TS F9/Cmd chords.
@@ -642,7 +645,12 @@ mod tests {
     #[test]
     fn parse_chord_handles_modifiers_digits_and_aliases() {
         // Cmd/Shift + a digit.
-        let mods = Modifiers { ctrl: false, alt: false, shift: true, meta: true };
+        let mods = Modifiers {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            meta: true,
+        };
         assert_eq!(
             Accelerator::parse_chord("Shift+Cmd+5"),
             Some(Accelerator::new(mods, "Digit5"))

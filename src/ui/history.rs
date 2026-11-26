@@ -20,16 +20,21 @@ use egui::{ScrollArea, Ui};
 
 use crate::history::models::{SessionMode, SessionStatus};
 
+use super::icons::{self, Glyph};
 use super::theme::{accent, text};
 use super::widgets::{self, font, BtnSize, BtnVariant, ChipTint};
-use super::icons::{self, Glyph};
 
 /// Window dimensions (handoff §17: "History 620 × 560px").
 pub const WIDTH: f32 = 620.0;
 pub const HEIGHT: f32 = 560.0;
 
-/// Storage path shown in the footer (handoff §10 / NAMING).
+/// Storage path shown in the footer (handoff §10 / platform conventions).
+#[cfg(target_os = "macos")]
 pub const STORAGE_PATH: &str = "~/Library/Application Support/Shama/history.sqlite";
+#[cfg(target_os = "linux")]
+pub const STORAGE_PATH: &str = "$XDG_DATA_HOME/shama/history.sqlite";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const STORAGE_PATH: &str = "history.sqlite";
 
 /// A revision in the expanded detail chain (original + each correction).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -74,7 +79,10 @@ pub struct HistoryRowVm {
 impl HistoryRowVm {
     /// Whether the row carries copyable text (ok / cleanup_fallback).
     pub fn has_text(&self) -> bool {
-        matches!(self.status, SessionStatus::Ok | SessionStatus::CleanupFallback)
+        matches!(
+            self.status,
+            SessionStatus::Ok | SessionStatus::CleanupFallback
+        )
     }
 
     /// Whether this is a command-style row (shell/serve) → mono preview.
@@ -124,7 +132,6 @@ pub enum ProjectFilter {
     /// A specific project id.
     Project(String),
 }
-
 
 impl ProjectFilter {
     /// Whether a row passes this filter.
@@ -248,7 +255,11 @@ fn hetero_visible_rows(
     let mut last = 0;
     for i in 0..n {
         let o = hetero_row_offset(i, expanded_idx, collapsed_h, expanded_h, spacing);
-        let h = if i == expanded_idx { expanded_h } else { collapsed_h };
+        let h = if i == expanded_idx {
+            expanded_h
+        } else {
+            collapsed_h
+        };
         if o + h >= top && o <= bottom {
             if first == n {
                 first = i;
@@ -296,9 +307,12 @@ pub fn show_history(
         let visible = filter_rows(rows, &state.filter, &state.query);
         let count = visible.len();
         ui.label(
-            egui::RichText::new(format!("{count} session{}", if count == 1 { "" } else { "s" }))
-                .font(widgets::mono(font::HINT))
-                .color(text::TERTIARY),
+            egui::RichText::new(format!(
+                "{count} session{}",
+                if count == 1 { "" } else { "s" }
+            ))
+            .font(widgets::mono(font::HINT))
+            .color(text::TERTIARY),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::ghost_icon_button(ui, Glyph::X).clicked() {
@@ -314,7 +328,11 @@ pub fn show_history(
         // Search field (grows).
         ui.scope(|ui| {
             ui.set_width(ui.available_width() - 160.0);
-            widgets::text_field(ui, &mut state.query, "Search transcripts, instructions, revisions…");
+            widgets::text_field(
+                ui,
+                &mut state.query,
+                "Search transcripts, instructions, revisions…",
+            );
         });
         // Project filter button + popover.
         let filter_label = state.filter.label(name_of);
@@ -334,12 +352,20 @@ pub fn show_history(
                             state.filter = ProjectFilter::All;
                             close = true;
                         }
-                        if filter_radio(ui, "(no project)", state.filter == ProjectFilter::NoProject) {
+                        if filter_radio(
+                            ui,
+                            "(no project)",
+                            state.filter == ProjectFilter::NoProject,
+                        ) {
                             state.filter = ProjectFilter::NoProject;
                             close = true;
                         }
                         for p in filter_projects {
-                            let label = if p.removed { format!("{} · removed", p.name) } else { p.name.clone() };
+                            let label = if p.removed {
+                                format!("{} · removed", p.name)
+                            } else {
+                                p.name.clone()
+                            };
                             let selected = state.filter == ProjectFilter::Project(p.id.clone());
                             if filter_radio(ui, &label, selected) {
                                 state.filter = ProjectFilter::Project(p.id.clone());
@@ -429,8 +455,8 @@ pub fn show_history(
                     viewport.max.y,
                 );
                 let top = ui.max_rect().top();
-                let y_min =
-                    top + hetero_row_offset(first, eidx, COLLAPSED_ROW_HEIGHT, expanded_h, spacing_y);
+                let y_min = top
+                    + hetero_row_offset(first, eidx, COLLAPSED_ROW_HEIGHT, expanded_h, spacing_y);
                 let y_max = top
                     + if last < n {
                         hetero_row_offset(last, eidx, COLLAPSED_ROW_HEIGHT, expanded_h, spacing_y)
@@ -468,7 +494,15 @@ pub fn show_history(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::button(ui, "Clear history", BtnVariant::Danger, BtnSize::Small, true).clicked() {
+            if widgets::button(
+                ui,
+                "Clear history",
+                BtnVariant::Danger,
+                BtnSize::Small,
+                true,
+            )
+            .clicked()
+            {
                 action = Some(HistoryAction::Clear);
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -494,20 +528,25 @@ fn filter_radio(ui: &mut Ui, label: &str, selected: bool) -> bool {
         ui.spacing_mut().item_spacing.x = 9.0;
         let (rr, _) = ui.allocate_exact_size(egui::Vec2::splat(15.0), egui::Sense::hover());
         let painter = ui.painter();
-        let col = if selected { accent::CYAN } else { super::theme::border::STRONG };
-        painter.circle_stroke(rr.center(), 7.0, egui::Stroke::new(1.5, col));
+        let col = if selected {
+            accent::CYAN
+        } else {
+            super::theme::border::STRONG
+        };
+        painter.circle_stroke(rr.center(), 7.0, egui::Stroke::new(1.5_f32, col));
         if selected {
             painter.circle_filled(rr.center(), 3.5, accent::CYAN);
         }
         ui.label(
             egui::RichText::new(label)
                 .font(widgets::mono(font::BODY_MONO))
-                .color(if selected { text::PRIMARY } else { text::SECONDARY }),
+                .color(if selected {
+                    text::PRIMARY
+                } else {
+                    text::SECONDARY
+                }),
         );
-        ui.allocate_response(
-            egui::vec2(ui.available_width(), 0.0),
-            egui::Sense::hover(),
-        );
+        ui.allocate_response(egui::vec2(ui.available_width(), 0.0), egui::Sense::hover());
     });
     let r = resp.response.interact(egui::Sense::click());
     r.clicked()
@@ -532,16 +571,23 @@ fn history_row(ui: &mut Ui, row: &HistoryRowVm, expanded: bool) -> Option<Histor
     // toggles; the rect is captured below for subsequent frames.
     let row_id = ui.make_persistent_id(("hist-row", row.session_id));
     let prev_rect: Option<egui::Rect> = ui.data(|d| d.get_temp(row_id));
-    let row_resp =
-        prev_rect.map(|r| ui.interact(r, row_id, egui::Sense::click()));
+    let row_resp = prev_rect.map(|r| ui.interact(r, row_id, egui::Sense::click()));
 
     let frame = egui::Frame::new()
         // Expanded rows carry the explicit base fill + default border; collapsed
         // rows are transparent until hovered (filled via the reserved slot below).
-        .fill(if expanded { super::theme::bg::BASE } else { egui::Color32::TRANSPARENT })
+        .fill(if expanded {
+            super::theme::bg::BASE
+        } else {
+            egui::Color32::TRANSPARENT
+        })
         .stroke(egui::Stroke::new(
-            1.0,
-            if expanded { super::theme::border::DEFAULT } else { egui::Color32::TRANSPARENT },
+            1.0_f32,
+            if expanded {
+                super::theme::border::DEFAULT
+            } else {
+                egui::Color32::TRANSPARENT
+            },
         ))
         .corner_radius(egui::CornerRadius::same(super::theme::radius::MD))
         .inner_margin(egui::Margin::symmetric(12, 11));
@@ -561,7 +607,11 @@ fn history_row(ui: &mut Ui, row: &HistoryRowVm, expanded: bool) -> Option<Histor
             mode_badge(ui, row);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Expand / collapse caret.
-                let caret = if expanded { Glyph::ChevronDown } else { Glyph::ChevronRight };
+                let caret = if expanded {
+                    Glyph::ChevronDown
+                } else {
+                    Glyph::ChevronRight
+                };
                 if icon_button(ui, caret) {
                     action = Some(HistoryAction::ToggleExpand(row.session_id));
                 }
@@ -575,7 +625,11 @@ fn history_row(ui: &mut Ui, row: &HistoryRowVm, expanded: bool) -> Option<Histor
                 }
                 // Status word.
                 let (word, col) = status_word(row.status);
-                ui.label(egui::RichText::new(word.to_uppercase()).font(widgets::mono(font::CHIP)).color(col));
+                ui.label(
+                    egui::RichText::new(word.to_uppercase())
+                        .font(widgets::mono(font::CHIP))
+                        .color(col),
+                );
             });
         });
 
@@ -604,7 +658,7 @@ fn history_row(ui: &mut Ui, row: &HistoryRowVm, expanded: bool) -> Option<Histor
                     row_rect,
                     egui::CornerRadius::same(super::theme::radius::MD),
                     super::theme::bg::BASE,
-                    egui::Stroke::new(1.0, super::theme::border::SUBTLE),
+                    egui::Stroke::new(1.0_f32, super::theme::border::SUBTLE),
                     egui::StrokeKind::Inside,
                 )),
             );
@@ -695,28 +749,48 @@ fn expanded_detail(ui: &mut Ui, row: &HistoryRowVm) -> Option<HistoryAction> {
         });
         ui.add_space(4.0);
         widgets::well(ui, |ui| {
-            ui.label(egui::RichText::new(raw).font(widgets::mono(font::BODY_MONO)).color(text::SECONDARY));
+            ui.label(
+                egui::RichText::new(raw)
+                    .font(widgets::mono(font::BODY_MONO))
+                    .color(text::SECONDARY),
+            );
         });
         ui.add_space(10.0);
     }
 
     // Diagnostic / failure reason well.
     if let Some(err) = &row.error_message {
-        let label = if row.status == SessionStatus::CleanupFallback { "Diagnostic" } else { "Failure reason" };
+        let label = if row.status == SessionStatus::CleanupFallback {
+            "Diagnostic"
+        } else {
+            "Failure reason"
+        };
         widgets::section_label(ui, label);
         ui.add_space(4.0);
         let is_err = row.status != SessionStatus::CleanupFallback;
         egui::Frame::new()
             .fill(super::theme::bg::BASE)
             .stroke(egui::Stroke::new(
-                1.0,
-                if is_err { egui::Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 64) } else { super::theme::border::SUBTLE },
+                1.0_f32,
+                if is_err {
+                    egui::Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 64)
+                } else {
+                    super::theme::border::SUBTLE
+                },
             ))
             .corner_radius(egui::CornerRadius::same(super::theme::radius::MD))
             .inner_margin(egui::Margin::symmetric(11, 9))
             .show(ui, |ui| {
-                let col = if is_err { accent::RED_TEXT } else { text::SECONDARY };
-                ui.label(egui::RichText::new(err).font(widgets::mono(font::BODY_MONO)).color(col));
+                let col = if is_err {
+                    accent::RED_TEXT
+                } else {
+                    text::SECONDARY
+                };
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(widgets::mono(font::BODY_MONO))
+                        .color(col),
+                );
             });
         ui.add_space(10.0);
     }
@@ -725,7 +799,12 @@ fn expanded_detail(ui: &mut Ui, row: &HistoryRowVm) -> Option<HistoryAction> {
     ui.horizontal(|ui| {
         widgets::hint(
             ui,
-            &format!("session #{} · {} · {}", row.session_id, row.duration_label, row.mode.as_str()),
+            &format!(
+                "session #{} · {} · {}",
+                row.session_id,
+                row.duration_label,
+                row.mode.as_str()
+            ),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::button(ui, "Delete", BtnVariant::Danger, BtnSize::Small, true).clicked() {
@@ -747,9 +826,17 @@ fn revision_block(ui: &mut Ui, rev: &RevisionVm, is_latest: bool) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
-                ui.label(egui::RichText::new(rev.source).font(widgets::mono(font::CHIP)).color(text::TERTIARY));
+                ui.label(
+                    egui::RichText::new(rev.source)
+                        .font(widgets::mono(font::CHIP))
+                        .color(text::TERTIARY),
+                );
                 widgets::hint(ui, "·");
-                ui.label(egui::RichText::new(&rev.timestamp).font(widgets::mono(font::CHIP)).color(text::TERTIARY));
+                ui.label(
+                    egui::RichText::new(&rev.timestamp)
+                        .font(widgets::mono(font::CHIP))
+                        .color(text::TERTIARY),
+                );
                 if is_latest {
                     widgets::chip(ui, "latest", ChipTint::Cyan);
                 }
@@ -763,17 +850,25 @@ fn revision_block(ui: &mut Ui, rev: &RevisionVm, is_latest: bool) {
                 );
             }
             widgets::well(ui, |ui| {
-                ui.label(egui::RichText::new(&rev.text).font(widgets::body(font::PROSE)).color(text::PRIMARY));
+                ui.label(
+                    egui::RichText::new(&rev.text)
+                        .font(widgets::body(font::PROSE))
+                        .color(text::PRIMARY),
+                );
             });
         });
     });
     // Paint the left border after layout so we know the block rect.
     let rect = ui.min_rect();
-    let col = if is_latest { accent::CYAN } else { super::theme::border::DEFAULT };
+    let col = if is_latest {
+        accent::CYAN
+    } else {
+        super::theme::border::DEFAULT
+    };
     ui.painter().vline(
         rect.left(),
         rect.top()..=rect.bottom(),
-        egui::Stroke::new(2.0, col),
+        egui::Stroke::new(2.0_f32, col),
     );
     ui.add_space(8.0);
 }
@@ -812,7 +907,11 @@ fn mode_badge(ui: &mut Ui, row: &HistoryRowVm) {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
                 icons::paint(ui.painter(), Glyph::Terminal, ir, accent::VIOLET);
-                ui.label(egui::RichText::new("shell").font(widgets::mono(font::CHIP)).color(accent::VIOLET));
+                ui.label(
+                    egui::RichText::new("shell")
+                        .font(widgets::mono(font::CHIP))
+                        .color(accent::VIOLET),
+                );
             });
         }
         SessionMode::Serve => {
@@ -820,7 +919,11 @@ fn mode_badge(ui: &mut Ui, row: &HistoryRowVm) {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
                 icons::paint(ui.painter(), Glyph::ArrowUp, ir, text::TERTIARY);
-                ui.label(egui::RichText::new("serve").font(widgets::mono(font::CHIP)).color(text::TERTIARY));
+                ui.label(
+                    egui::RichText::new("serve")
+                        .font(widgets::mono(font::CHIP))
+                        .color(text::TERTIARY),
+                );
             });
         }
         SessionMode::Clipboard => {}
@@ -831,9 +934,17 @@ fn mode_badge(ui: &mut Ui, row: &HistoryRowVm) {
 fn icon_button(ui: &mut Ui, glyph: Glyph) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(super::theme::radius::MD), super::theme::bg::RAISED);
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(super::theme::radius::MD),
+            super::theme::bg::RAISED,
+        );
     }
-    let col = if resp.hovered() { text::PRIMARY } else { text::SECONDARY };
+    let col = if resp.hovered() {
+        text::PRIMARY
+    } else {
+        text::SECONDARY
+    };
     let g = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(17.0));
     icons::paint(ui.painter(), glyph, g, col);
     resp.clicked()
@@ -843,7 +954,23 @@ fn icon_button(ui: &mut Ui, glyph: Glyph) -> bool {
 mod tests {
     use super::*;
 
-    fn row(id: i64, status: SessionStatus, project: Option<&str>, mode: SessionMode) -> HistoryRowVm {
+    #[test]
+    fn storage_path_matches_platform_convention() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            STORAGE_PATH,
+            "~/Library/Application Support/Shama/history.sqlite"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(STORAGE_PATH, "$XDG_DATA_HOME/shama/history.sqlite");
+    }
+
+    fn row(
+        id: i64,
+        status: SessionStatus,
+        project: Option<&str>,
+        mode: SessionMode,
+    ) -> HistoryRowVm {
         HistoryRowVm {
             session_id: id,
             timestamp: "May 30, 2:48 PM".into(),
@@ -901,15 +1028,30 @@ mod tests {
         // Colors are distinct.
         assert_eq!(status_word(SessionStatus::Ok).1, accent::GREEN);
         assert_eq!(status_word(SessionStatus::CleanupFallback).1, accent::AMBER);
-        assert_eq!(status_word(SessionStatus::TranscribeFailed).1, accent::RED_TEXT);
+        assert_eq!(
+            status_word(SessionStatus::TranscribeFailed).1,
+            accent::RED_TEXT
+        );
         assert_eq!(status_word(SessionStatus::Cancelled).1, text::TERTIARY);
     }
 
     #[test]
     fn has_text_only_for_ok_and_fallback() {
         assert!(row(1, SessionStatus::Ok, None, SessionMode::Clipboard).has_text());
-        assert!(row(1, SessionStatus::CleanupFallback, None, SessionMode::Clipboard).has_text());
-        assert!(!row(1, SessionStatus::TranscribeFailed, None, SessionMode::Clipboard).has_text());
+        assert!(row(
+            1,
+            SessionStatus::CleanupFallback,
+            None,
+            SessionMode::Clipboard
+        )
+        .has_text());
+        assert!(!row(
+            1,
+            SessionStatus::TranscribeFailed,
+            None,
+            SessionMode::Clipboard
+        )
+        .has_text());
         assert!(!row(1, SessionStatus::Cancelled, None, SessionMode::Clipboard).has_text());
     }
 
@@ -923,9 +1065,19 @@ mod tests {
     #[test]
     fn project_filter_matches() {
         let rows = vec![
-            row(1, SessionStatus::Ok, Some("ai-resources"), SessionMode::Clipboard),
+            row(
+                1,
+                SessionStatus::Ok,
+                Some("ai-resources"),
+                SessionMode::Clipboard,
+            ),
             row(2, SessionStatus::Ok, None, SessionMode::Clipboard),
-            row(3, SessionStatus::Ok, Some("voice-to-text"), SessionMode::Clipboard),
+            row(
+                3,
+                SessionStatus::Ok,
+                Some("voice-to-text"),
+                SessionMode::Clipboard,
+            ),
         ];
         assert_eq!(filter_rows(&rows, &ProjectFilter::All, "").len(), 3);
         assert_eq!(filter_rows(&rows, &ProjectFilter::NoProject, "").len(), 1);
@@ -944,28 +1096,59 @@ mod tests {
             text: "Refactor the registry sync to poll by mtime.".into(),
         }];
         // Matches in raw transcript.
-        assert_eq!(filter_rows(std::slice::from_ref(&r), &ProjectFilter::All, "uh").len(), 1);
+        assert_eq!(
+            filter_rows(std::slice::from_ref(&r), &ProjectFilter::All, "uh").len(),
+            1
+        );
         // Matches in revision instruction.
-        assert_eq!(filter_rows(std::slice::from_ref(&r), &ProjectFilter::All, "one sentence").len(), 1);
+        assert_eq!(
+            filter_rows(
+                std::slice::from_ref(&r),
+                &ProjectFilter::All,
+                "one sentence"
+            )
+            .len(),
+            1
+        );
         // Matches in revision text.
-        assert_eq!(filter_rows(std::slice::from_ref(&r), &ProjectFilter::All, "mtime").len(), 1);
+        assert_eq!(
+            filter_rows(std::slice::from_ref(&r), &ProjectFilter::All, "mtime").len(),
+            1
+        );
         // No match.
-        assert_eq!(filter_rows(std::slice::from_ref(&r), &ProjectFilter::All, "kubernetes").len(), 0);
+        assert_eq!(
+            filter_rows(std::slice::from_ref(&r), &ProjectFilter::All, "kubernetes").len(),
+            0
+        );
     }
 
     #[test]
     fn filter_label_resolves_project_name() {
-        let names = |id: &str| if id == "ai-resources" { Some("AI Resources".to_string()) } else { None };
+        let names = |id: &str| {
+            if id == "ai-resources" {
+                Some("AI Resources".to_string())
+            } else {
+                None
+            }
+        };
         assert_eq!(ProjectFilter::All.label(names), "All projects");
         assert_eq!(ProjectFilter::NoProject.label(names), "(no project)");
-        assert_eq!(ProjectFilter::Project("ai-resources".into()).label(names), "AI Resources");
+        assert_eq!(
+            ProjectFilter::Project("ai-resources".into()).label(names),
+            "AI Resources"
+        );
         // Unknown id falls back to the raw id.
         assert_eq!(ProjectFilter::Project("xyz".into()).label(names), "xyz");
     }
 
     #[test]
     fn haystack_skips_missing_fields() {
-        let mut r = row(1, SessionStatus::TranscribeFailed, None, SessionMode::Clipboard);
+        let mut r = row(
+            1,
+            SessionStatus::TranscribeFailed,
+            None,
+            SessionMode::Clipboard,
+        );
         r.raw_text = None;
         r.clean_text = None;
         r.latest_text = None;

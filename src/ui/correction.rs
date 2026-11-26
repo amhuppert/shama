@@ -243,7 +243,7 @@ pub fn show_correction(
             ui.painter().rect_stroke(
                 resp.rect,
                 egui::CornerRadius::same(radius::MD),
-                egui::Stroke::new(1.0, accent::CYAN),
+                egui::Stroke::new(1.0_f32, accent::CYAN),
                 egui::StrokeKind::Inside,
             );
         }
@@ -332,7 +332,7 @@ fn fail_strip(ui: &mut Ui, message: &str) {
     egui::Frame::new()
         .fill(egui::Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 20)) // ~0.08
         .stroke(egui::Stroke::new(
-            1.0,
+            1.0_f32,
             egui::Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 64),
         ))
         .corner_radius(egui::CornerRadius::same(super::theme::radius::MD))
@@ -371,7 +371,7 @@ fn applying_button(ui: &mut Ui, time: f64, reduced_motion: bool) {
     // Inverse spinner on the left.
     let spin_center = egui::Pos2::new(rect.left() + pad.x + 6.5, rect.center().y);
     // Draw a dark track + inverse arc.
-    painter.circle_stroke(spin_center, 6.0, egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(6, 9, 15, 77)));
+    painter.circle_stroke(spin_center, 6.0, egui::Stroke::new(2.0_f32, egui::Color32::from_rgba_unmultiplied(6, 9, 15, 77)));
     let t = if reduced_motion { 0.0 } else { (time / 0.8) % 1.0 };
     let start = (t as f32) * std::f32::consts::TAU;
     for s in 0..8 {
@@ -379,7 +379,7 @@ fn applying_button(ui: &mut Ui, time: f64, reduced_motion: bool) {
         let a1 = start + std::f32::consts::FRAC_PI_2 * ((s + 1) as f32 / 8.0);
         painter.line_segment(
             [spin_center + egui::Vec2::angled(a0) * 6.0, spin_center + egui::Vec2::angled(a1) * 6.0],
-            egui::Stroke::new(2.0, text::INVERSE),
+            egui::Stroke::new(2.0_f32, text::INVERSE),
         );
     }
     painter.galley(

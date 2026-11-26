@@ -15,6 +15,19 @@ use shama::ui::history::{
 mod ui_harness;
 use ui_harness::{themed_harness, SNAPSHOT_PPP};
 
+#[cfg(target_os = "linux")]
+const STORAGE_PATH: &str = "$XDG_DATA_HOME/shama/history.sqlite";
+#[cfg(not(target_os = "linux"))]
+const STORAGE_PATH: &str = "~/Library/Application Support/Shama/history.sqlite";
+
+fn snapshot_name(base: &str) -> String {
+    if cfg!(target_os = "linux") {
+        format!("{base}_linux")
+    } else {
+        base.to_owned()
+    }
+}
+
 /// A clipboard session row in a registered project.
 fn row(
     id: i64,
@@ -85,16 +98,9 @@ fn history_projects_mixed_snapshot() {
     let mut state = HistoryUiState::default();
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
-        show_history(
-            ui,
-            &rows,
-            &mut state,
-            &projects,
-            "forever",
-            "~/Library/Application Support/Shama/history.sqlite",
-        );
+        show_history(ui, &rows, &mut state, &projects, "forever", STORAGE_PATH);
     });
-    harness.snapshot("history_projects_mixed");
+    harness.snapshot(snapshot_name("history_projects_mixed"));
 }
 
 #[test]
@@ -142,16 +148,9 @@ fn history_expanded_row_snapshot() {
     };
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
-        show_history(
-            ui,
-            &rows,
-            &mut state,
-            &projects,
-            "forever",
-            "~/Library/Application Support/Shama/history.sqlite",
-        );
+        show_history(ui, &rows, &mut state, &projects, "forever", STORAGE_PATH);
     });
-    harness.snapshot("history_expanded_row");
+    harness.snapshot(snapshot_name("history_expanded_row"));
 }
 
 #[test]
@@ -163,16 +162,9 @@ fn history_filter_popover_open_snapshot() {
     };
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
-        show_history(
-            ui,
-            &rows,
-            &mut state,
-            &projects,
-            "forever",
-            "~/Library/Application Support/Shama/history.sqlite",
-        );
+        show_history(ui, &rows, &mut state, &projects, "forever", STORAGE_PATH);
     });
-    harness.snapshot("history_filter_popover_open");
+    harness.snapshot(snapshot_name("history_filter_popover_open"));
 }
 
 #[test]
@@ -187,14 +179,7 @@ fn history_filtered_to_project_snapshot() {
     };
     let projects = filter_projects();
     let mut harness = themed_harness(egui::vec2(WIDTH, HEIGHT), SNAPSHOT_PPP, move |ui| {
-        show_history(
-            ui,
-            &rows,
-            &mut state,
-            &projects,
-            "forever",
-            "~/Library/Application Support/Shama/history.sqlite",
-        );
+        show_history(ui, &rows, &mut state, &projects, "forever", STORAGE_PATH);
     });
-    harness.snapshot("history_filtered_to_project");
+    harness.snapshot(snapshot_name("history_filtered_to_project"));
 }

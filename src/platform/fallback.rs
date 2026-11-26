@@ -20,7 +20,7 @@ impl HotkeyBackend for UnsupportedHotkeys {
         HotkeyAccess::Unavailable
     }
 }
-struct UnsupportedLaunch;
+pub(super) struct UnsupportedLaunch;
 impl LaunchAgentBackend for UnsupportedLaunch {
     fn install(&self) -> Result<()> {
         Err(AppError::Platform(

@@ -91,7 +91,7 @@ impl AppPaths {
         // $XDG_RUNTIME_DIR/shama (FR-G1.5).
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir())
+            .unwrap_or_else(std::env::temp_dir)
             .join(XDG_DIR_NAME);
         AppPaths {
             config_dir: config,

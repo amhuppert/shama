@@ -237,15 +237,16 @@ async fn case3_version_mismatch_wipes_files_and_notifies_but_keeps_siblings() {
         c.execute("INSERT INTO app_meta (key, value) VALUES ('k', 'v')", [])
             .unwrap();
     }
-    // Capture the original db file's inode so we can prove it was deleted (a new
-    // file, not a rename-aside) after the wipe.
-    let original_meta = std::fs::metadata(&p.db).unwrap();
+    // Keep the original db file open so Unix cannot recycle its inode before we
+    // inspect the replacement. Some filesystems immediately reuse the inode of
+    // a closed, unlinked file, making a metadata-only comparison unreliable.
+    #[cfg(unix)]
+    let original_db = std::fs::File::open(&p.db).unwrap();
     #[cfg(unix)]
     let original_inode = {
         use std::os::unix::fs::MetadataExt;
-        original_meta.ino()
+        original_db.metadata().unwrap().ino()
     };
-    let _ = original_meta;
 
     let notifier = Arc::new(RecordingNotifier::default());
     let (store, outcome) =
@@ -267,6 +268,11 @@ async fn case3_version_mismatch_wipes_files_and_notifies_but_keeps_siblings() {
     {
         use std::os::unix::fs::MetadataExt;
         let new_inode = std::fs::metadata(&p.db).unwrap().ino();
+        assert_eq!(
+            original_db.metadata().unwrap().nlink(),
+            0,
+            "the original db must be unlinked"
+        );
         assert_ne!(
             new_inode, original_inode,
             "db must be deleted+recreated, not reused/renamed"

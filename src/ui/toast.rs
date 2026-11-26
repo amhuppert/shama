@@ -163,7 +163,7 @@ pub fn show_toast(ui: &mut Ui, model: &ToastModel) {
         ui.add_space(pad);
         egui::Frame::new()
             .fill(bg::SURFACE)
-            .stroke(Stroke::new(1.0, border_c))
+            .stroke(Stroke::new(1.0_f32, border_c))
             // Fully-rounded pill (`.cliptoast { border-radius: 9999px }`, handoff
             // §08), NOT the 10px card radius — the toast is a lozenge that hugs
             // its text, distinct from the rounded-rect indicator card.

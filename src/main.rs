@@ -63,9 +63,8 @@ use shama::Result;
 type ShutdownFlag = Arc<AtomicBool>;
 
 fn main() -> Result<()> {
-    // --- 1. Tracing + credential store ---
+    // --- 1. Tracing ---
     init_tracing();
-    bootstrap::init_keychain_store();
 
     let paths = AppPaths::resolve();
     // Create App Support / data / logs dirs before anything opens a file inside
@@ -104,6 +103,7 @@ fn main() -> Result<()> {
     // Construct everything that needs the runtime (store open, server bind,
     // task spawns) inside `block_on`, then hand the handles to eframe.
     let services = runtime.block_on(build_services(&paths, config.clone()))?;
+    tracing::debug!("runtime services built; starting desktop UI");
 
     // Run the eframe UI on the **main thread** (required by AppKit). The Tokio
     // runtime keeps running on its worker threads; the UI drains the main-thread
@@ -133,6 +133,32 @@ struct InstanceGuard(shama::platform::single_instance::SingleInstanceGuard);
 #[cfg(not(unix))]
 struct InstanceGuard;
 
+impl InstanceGuard {
+    /// Drain the single-instance socket without blocking. A true result means a
+    /// second launch asked this resident process to bring its controls forward.
+    #[cfg(unix)]
+    fn take_focus_request(&self) -> bool {
+        let mut requested = false;
+        while self.0.try_recv().is_some() {
+            requested = true;
+        }
+        requested
+    }
+
+    #[cfg(unix)]
+    fn set_focus_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        self.0.set_focus_waker(waker);
+    }
+
+    #[cfg(not(unix))]
+    fn set_focus_waker(&self, _waker: impl Fn() + Send + Sync + 'static) {}
+
+    #[cfg(not(unix))]
+    fn take_focus_request(&self) -> bool {
+        false
+    }
+}
+
 #[cfg(unix)]
 fn acquire_single_instance(socket: &std::path::Path, paths: &AppPaths) -> SingleInstanceResult {
     use shama::platform::single_instance::{SingleInstance, SingleInstanceOutcome};
@@ -142,13 +168,15 @@ fn acquire_single_instance(socket: &std::path::Path, paths: &AppPaths) -> Single
             SingleInstanceResult::Owner(InstanceGuard(guard))
         }
         Ok(SingleInstanceOutcome::AlreadyRunning) => {
-            if cfg!(target_os = "macos") {
-                eprintln!(
-                    "{}",
-                    bootstrap::already_running_dev_message(&paths.launch_agent_plist())
-                );
-            } else {
-                eprintln!("Shama is already running; the existing instance was notified.");
+            #[cfg(target_os = "macos")]
+            eprintln!(
+                "{}",
+                bootstrap::already_running_dev_message(&paths.launch_agent_plist())
+            );
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = paths;
+                eprintln!("Shama is already running; asked the existing window to open.");
             }
             SingleInstanceResult::AlreadyRunning
         }
@@ -196,8 +224,10 @@ struct Services {
     /// Live registry projects (shared with the FR-G4.3 poll) so the tray radio
     /// list + History/Correction project chips resolve names without a round-trip.
     projects: shama::projects::ProjectCatalog,
-    /// Hotkey ids that failed initial registration (FR-G2.8) → Rebind red state.
-    hotkey_conflicts: Vec<HotkeyId>,
+    /// Actionable registration errors retained for the Setup dependency row.
+    /// Keeping the backend's original message is important on Linux, where a
+    /// Wayland/no-DISPLAY failure cannot be solved by choosing another chord.
+    hotkey_failures: Vec<(HotkeyId, String)>,
     /// The resolved hotkey bindings applied at startup (from `hotkeys_json`), so
     /// the Setup → Rebind view shows real chords and a `ChordCaptured` rebind can
     /// re-serialize the full versioned envelope (FR-G2.1).
@@ -339,6 +369,10 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
     let actor_handle = tokio::spawn(actor.run());
     let actor_done = spawn_actor_supervisor(actor_handle, shutdown.clone());
 
+    // OS termination requests use the same durable actor shutdown path as the
+    // tray Quit action. This keeps SIGINT/SIGTERM from racing SQLite persistence.
+    spawn_signal_shutdown(command_tx.clone(), shutdown.clone());
+
     // --- Load + apply persisted hotkey bindings (FR-G2.1) and forward → Command.
     // The versioned `app_meta.hotkeys_json` envelope is the source of truth; a
     // missing/unknown version → restore defaults + notify (the parse layer flags
@@ -356,11 +390,14 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
         let _ = store.set_hotkeys(&parsed_hotkeys.bindings).await;
     }
     let hotkey_bindings = parsed_hotkeys.bindings.clone();
-    let mut hotkey_conflicts = apply_hotkeys(&mut platform.hotkey, &hotkey_bindings);
+    let mut hotkey_failures = apply_hotkeys(&mut platform.hotkey, &hotkey_bindings);
     // Bindings that failed to parse from the envelope also show as Rebind entries.
     for id in &parsed_hotkeys.parse_failures {
-        if !hotkey_conflicts.contains(id) {
-            hotkey_conflicts.push(*id);
+        if !hotkey_failures.iter().any(|(failed_id, _)| failed_id == id) {
+            hotkey_failures.push((
+                *id,
+                "saved shortcut could not be parsed; record a new chord".into(),
+            ));
         }
     }
     spawn_hotkey_forwarder(
@@ -368,9 +405,6 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
         command_tx.clone(),
         shutdown.clone(),
     );
-    // A second subscription the eframe loop drains to open the History window on
-    // the ⌃⌥V chord (FR-G6.2). Read-only: the chord still reaches the actor via
-    // the forwarder above; here the UI only learns it should open a window.
 
     // --- HTTP serve server (FR-G10), if enabled. ---
     let bind_diagnostic = spawn_server(
@@ -419,7 +453,7 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
         notification,
         config,
         projects,
-        hotkey_conflicts,
+        hotkey_failures,
         hotkey_bindings,
         #[cfg(target_os = "macos")]
         sounds_dir: paths.sounds_dir(),
@@ -451,7 +485,12 @@ fn build_platform_backends(
     {
         shama::platform::macos::build_backends(proxy, paths, config)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (proxy, paths, config);
+        shama::platform::linux::build_backends()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (proxy, paths, config);
         shama::platform::fallback::build_backends()
@@ -548,6 +587,50 @@ fn spawn_actor_supervisor(
     })
 }
 
+/// Forward process termination signals through the actor's normal quit path.
+#[cfg(unix)]
+fn spawn_signal_shutdown(command_tx: mpsc::Sender<Command>, shutdown: ShutdownFlag) {
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut interrupt = match signal(SignalKind::interrupt()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                tracing::warn!(%error, "failed to install SIGINT handler");
+                return;
+            }
+        };
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                tracing::warn!(%error, "failed to install SIGTERM handler");
+                return;
+            }
+        };
+
+        tokio::select! {
+            _ = interrupt.recv() => tracing::info!("received SIGINT; shutting down"),
+            _ = terminate.recv() => tracing::info!("received SIGTERM; shutting down"),
+        }
+
+        if command_tx.send(Command::QuitConfirmed).await.is_err() {
+            // The actor has already gone away; make sure the UI still exits.
+            shutdown.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_signal_shutdown(command_tx: mpsc::Sender<Command>, shutdown: ShutdownFlag) {
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok()
+            && command_tx.send(Command::QuitConfirmed).await.is_err()
+        {
+            shutdown.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
 // ===========================================================================
 // Hotkeys (FR-G2.1) → Command forwarding.
 // ===========================================================================
@@ -555,14 +638,14 @@ fn spawn_actor_supervisor(
 /// Register the resolved accelerators from the persisted `hotkeys_json` envelope
 /// (FR-G2.1). A `None` binding is a cleared/unbound hotkey (tray-only); a
 /// registration failure is non-fatal (FR-G2.8): it is logged and the chord is
-/// inactive until the user rebinds in Setup. Returns the ids that failed to
-/// register (merged with the envelope's own parse failures by the caller) so the
-/// Setup → Rebind view can show the conflict (red) state.
+/// inactive until the user rebinds in Setup. Returns each failed id together
+/// with the backend's actionable message; the caller derives the red Rebind
+/// state from the ids and retains the messages for the dependency view.
 fn apply_hotkeys(
     hotkey: &mut Box<dyn HotkeyBackend>,
     bindings: &[(HotkeyId, Option<Accelerator>)],
-) -> Vec<HotkeyId> {
-    let mut conflicts = Vec::new();
+) -> Vec<(HotkeyId, String)> {
+    let mut failures = Vec::new();
     for (id, accel) in bindings {
         let Some(accel) = accel else {
             continue; // cleared/unbound (FR-G2.1) — reachable via tray only.
@@ -571,20 +654,14 @@ fn apply_hotkeys(
             Ok(()) => tracing::info!(?id, chord = %accel.code, "hotkey registered"),
             Err(e) => {
                 tracing::warn!(?id, error = %e, "hotkey registration failed (rebind in Setup)");
-                conflicts.push(*id);
+                failures.push((*id, e.to_string()));
             }
         }
     }
-    conflicts
+    failures
 }
 
-/// Forward [`HotkeyEvent`]s to the actor as [`Command`]s. FR-G2.1 chords are
-/// press-to-toggle, so the record/shell chords must resolve to start-vs-stop
-/// from the **current phase** (read from the `watch` channel): pressing the
-/// record chord while `Recording` sends `StopRecording`; pressing it while in
-/// `CorrectingRecordingInstr`/`CorrectingAwaitingInstructions` drives the
-/// dictation sub-recording (FR-G7.5). Other phases let the actor apply its own
-/// ignore semantics (§ 5.3). Runs until the channel closes or shutdown.
+/// Forward hotkey intents to the actor, which resolves them against its current phase.
 fn spawn_hotkey_forwarder(
     mut events: broadcast::Receiver<shama::platform::HotkeyEvent>,
     command_tx: mpsc::Sender<Command>,
@@ -745,6 +822,7 @@ const TOAST_WINDOW_TITLE: &str = "Shama Toast";
 /// of the indicator/toast overlay (handoff §07/§08: the pill + toast sit just
 /// below the notch — the prototype anchors both at `top: 34px`, i.e. ~8px under
 /// the 26px simulated notch).
+#[cfg(target_os = "macos")]
 const OVERLAY_TOP_GAP: f64 = 8.0;
 
 /// Top-left position (egui/winit points) at which to **create** an overlay of
@@ -799,9 +877,12 @@ fn run_eframe(
     mut services: Services,
     guard: InstanceGuard,
 ) -> Result<()> {
+    tracing::debug!("entering eframe native event loop");
     // Taken out before `services` moves into the eframe closure: the exit path
     // below awaits it so the actor finishes its durable persistence first.
     let actor_done = services.actor_done.take();
+    let instance_guard = Arc::new(std::sync::Mutex::new(guard));
+    let instance_guard_for_creator = instance_guard.clone();
     let viewport = egui::ViewportBuilder::default()
         // The root window is the Setup/Fix-deps surface; it is small and only
         // shown when needed (the app is tray-first). NB: eframe 0.34 ignores
@@ -822,14 +903,32 @@ fn run_eframe(
         // behind the "copied to clipboard" toast). `clear_color` already returns
         // a fully-transparent value in anticipation of this.
         .with_transparent(true)
-        .with_inner_size([520.0, 600.0]);
+        .with_inner_size([ui::setup::WIDTH, 600.0]);
 
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport,
         // The app is a resident tray app; it must not quit when the last window
         // closes (FR-G1.3). egui keeps running for the indicator viewport + tray.
         ..Default::default()
     };
+
+    // This X11 session's GLX implementation can block indefinitely while
+    // enumerating framebuffer configurations. Linux uses wgpu's EGL/OpenGL ES
+    // backend instead, which also preserves the transparent surfaces used by
+    // the indicator and toast. macOS keeps the established Glow renderer.
+    #[cfg(target_os = "linux")]
+    {
+        native_options.renderer = eframe::Renderer::Wgpu;
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) =
+            &mut native_options.wgpu_options.wgpu_setup
+        {
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        native_options.renderer = eframe::Renderer::Glow;
+    }
 
     let shutdown_for_creator = services.shutdown.clone();
     // Enter the Tokio runtime for the lifetime of the (blocking) eframe loop so
@@ -840,11 +939,15 @@ fn run_eframe(
         "Shama",
         native_options,
         Box::new(move |cc| {
+            tracing::debug!("eframe app creator invoked");
             ui::theme::install_theme(&cc.egui_ctx);
             // FR-G1.3: pure menu-bar app — no Dock icon (macOS, main thread).
             #[cfg(target_os = "macos")]
             set_accessory_activation_policy();
-            Ok(Box::new(ShamaApp::new(cc, services)) as Box<dyn eframe::App>)
+            Ok(
+                Box::new(ShamaApp::new(cc, services, instance_guard_for_creator))
+                    as Box<dyn eframe::App>,
+            )
         }),
     );
     drop(_enter);
@@ -866,11 +969,43 @@ fn run_eframe(
             tracing::warn!("actor did not wind down within 5s of exit; proceeding");
         }
     }
-    drop(guard);
+    drop(instance_guard);
     // Drop the runtime last so in-flight flushes complete (FR-G1.4).
     drop(runtime);
 
     result.map_err(|e| shama::AppError::Other(format!("eframe exited: {e}")))
+}
+
+/// AppIndicator only becomes a usable control surface when the desktop session
+/// owns the StatusNotifier watcher name. GNOME without an AppIndicator extension
+/// commonly initializes GTK and constructs an indicator successfully while
+/// displaying nothing, so a build-only check is not sufficient.
+#[cfg(target_os = "linux")]
+fn linux_status_notifier_host_available() -> bool {
+    let connection = match dbus::blocking::Connection::new_session() {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::warn!(%error, "cannot connect to the session bus; Linux tray unavailable");
+            return false;
+        }
+    };
+    let proxy = connection.with_proxy(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        Duration::from_millis(500),
+    );
+    let result: std::result::Result<(bool,), dbus::Error> = proxy.method_call(
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        ("org.kde.StatusNotifierWatcher",),
+    );
+    match result {
+        Ok((available,)) => available,
+        Err(error) => {
+            tracing::warn!(%error, "cannot query the StatusNotifier watcher; Linux tray unavailable");
+            false
+        }
+    }
 }
 
 /// Human-readable retention label for the History footer (handoff §10), derived
@@ -1032,8 +1167,9 @@ struct ShamaApp {
     hotkey_access: shama::platform::HotkeyAccess,
     unsaved_result: Option<String>,
     services: Services,
-    /// The overlay handle for the indicator viewport (FR-G3.1); set when the
-    /// actor's `ShowIndicator` lands and cleared on `DismissIndicator`.
+    /// Keeps the Unix-domain single-instance owner alive and lets each UI tick
+    /// consume focus requests delivered by later launches.
+    instance_guard: Arc<std::sync::Mutex<InstanceGuard>>,
     /// Whether the root Setup window is currently shown (first-run gate, tray
     /// "Setup", or `Command::OpenSetup`).
     setup_open: bool,
@@ -1087,8 +1223,8 @@ struct ShamaApp {
     /// Cached last session id the correction window loaded, so a re-open or a
     /// committed revision reloads the target.
     correction_loaded_for: Option<i64>,
-    /// Hotkey ids that failed to register (conflicts → Rebind red, FR-G2.8).
-    hotkey_conflicts: Vec<HotkeyId>,
+    /// Original registration errors, keyed by hotkey, for actionable Setup UI.
+    hotkey_failures: Vec<(HotkeyId, String)>,
     /// Live hotkey bindings (mutated by a Rebind `ChordCaptured`), used to render
     /// the Rebind rows and re-serialize the full `hotkeys_json` envelope (FR-G2.1).
     hotkey_bindings: Vec<(HotkeyId, Option<Accelerator>)>,
@@ -1096,14 +1232,23 @@ struct ShamaApp {
     /// so the Correction window shows the red fail strip + "Retry" (handoff §11);
     /// cleared on the next submit/dictate or when the flow ends.
     correction_failed: bool,
-    /// The live macOS tray (NSStatusItem + muda menu). `None` until the first
-    /// tick builds it on the main thread; `None` forever on non-macOS / failure.
-    #[cfg(target_os = "macos")]
+    /// The live desktop tray (NSStatusItem on macOS, AppIndicator on Linux).
+    /// `None` until the first UI tick builds it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     tray: Option<TrayState>,
     /// The tray model last rendered, so the menu/icon are only rebuilt on change.
-    /// Only read by the macOS `sync_tray`; on other targets it is write-only.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// Only read by the desktop `sync_tray`; on other targets it is write-only.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     last_tray_model: Option<ui::tray::TrayModel>,
+    /// GTK must be initialized and pumped alongside winit for Linux AppIndicator
+    /// menu events. If initialization/build fails, keep Setup visible so the
+    /// resident process can never become unreachable.
+    #[cfg(target_os = "linux")]
+    linux_gtk_ready: bool,
+    #[cfg(target_os = "linux")]
+    linux_tray_host_ready: bool,
+    #[cfg(target_os = "linux")]
+    linux_tray_failed: bool,
     /// Tracks the root (Setup) window's OS visibility so we only send a `Visible`
     /// viewport command on an actual show/hide edge. Seeded "visible" to counter
     /// eframe's first-frame force-show (see [`RootWindowVisibility`]).
@@ -1118,9 +1263,8 @@ struct ShamaApp {
     sound_player: shama::platform::macos::MacosSoundPlayer,
 }
 
-/// The live macOS tray handles (non-`Send`; only ever touched on the main
-/// thread). Holds the `tray-icon` `NSStatusItem` and the current `muda` menu.
-#[cfg(target_os = "macos")]
+/// Live desktop tray handles (non-`Send`; only touched on the UI thread).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct TrayState {
     tray: tray_icon::TrayIcon,
     /// Kept alive so the menu the `NSStatusItem` points at is not dropped.
@@ -1128,12 +1272,45 @@ struct TrayState {
 }
 
 impl ShamaApp {
-    fn new(cc: &eframe::CreationContext<'_>, services: Services) -> Self {
+    fn tray_available(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_gtk_ready && self.linux_tray_host_ready && !self.linux_tray_failed
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            cfg!(target_os = "macos")
+        }
+    }
+
+    fn can_hide_root(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.hotkey_access != shama::platform::HotkeyAccess::Ready
+            || [HotkeyId::RecordClipboard, HotkeyId::RecordShell]
+                .iter()
+                .any(|id| {
+                    self.hotkey_failures.iter().any(|(failed, _)| failed == id)
+                        || !self
+                            .hotkey_bindings
+                            .iter()
+                            .any(|(bound, accel)| bound == id && accel.is_some())
+                })
+        {
+            return false;
+        }
+        self.tray_available()
+    }
+
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        services: Services,
+        instance_guard: Arc<std::sync::Mutex<InstanceGuard>>,
+    ) -> Self {
         // Install OS-level hotkey delivery now that we are on the main thread
         // with NSApplication up and the run loop about to pump (the macOS
         // NSEvent global monitor requires this; FR-G2). Idempotent; a no-op on
         // backends whose `register` is self-sufficient. The live backend lives in
-        // the `PLATFORM_FOR_UI` one-shot handoff.
+        // the platform handles owned by Services.
         let hotkey_access = services
             .platform
             .hotkey
@@ -1142,8 +1319,54 @@ impl ShamaApp {
             .unwrap_or(shama::platform::HotkeyAccess::Unavailable);
         let _ = services.command_tx.try_send(Command::HotkeyReadiness {
             available: hotkey_access == shama::platform::HotkeyAccess::Ready,
-            conflicts: !services.hotkey_conflicts.is_empty(),
+            conflicts: !services.hotkey_failures.is_empty(),
         });
+
+        // tray-icon's Linux backend is GTK/AppIndicator based. Eframe owns the
+        // outer winit loop, so initialize GTK here and pump its non-blocking
+        // iterations from `logic` below on this same UI thread.
+        #[cfg(target_os = "linux")]
+        let linux_gtk_ready = match gtk::init() {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(%error, "GTK initialization failed; Linux tray unavailable");
+                false
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let linux_tray_host_ready = linux_gtk_ready && linux_status_notifier_host_available();
+        // Eframe creates the root X11 window hidden to avoid a white startup
+        // flash. Some X11 servers do not deliver a first redraw for an unmapped
+        // window, so reveal it once here to bootstrap painting; `logic` hides it
+        // again on the first frame when a usable tray host is present.
+        #[cfg(target_os = "linux")]
+        if let Some(window) = cc.winit_window() {
+            window.set_visible(true);
+            window.request_redraw();
+        }
+        #[cfg(target_os = "linux")]
+        if linux_gtk_ready && !linux_tray_host_ready {
+            tracing::warn!(
+                "no StatusNotifier tray host detected; keeping the Shama window visible"
+            );
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            cc.egui_ctx.request_repaint();
+        }
+
+        #[cfg(target_os = "linux")]
+        tracing::debug!(
+            linux_gtk_ready,
+            linux_tray_host_ready,
+            "Linux UI shell initialized"
+        );
+
+        // A second process can enqueue a FocusRequest while this root viewport
+        // is hidden. Wake eframe immediately so `logic` can reveal and focus it.
+        let ctx_for_instance = cc.egui_ctx.clone();
+        if let Ok(guard) = instance_guard.lock() {
+            guard.set_focus_waker(move || ctx_for_instance.request_repaint());
+        }
 
         // Wire the repaint pump: whenever the actor publishes state or an event,
         // wake the egui event loop so the UI reflects it (§ 5.6). The root
@@ -1154,6 +1377,18 @@ impl ShamaApp {
         let state_rx = services.state_rx.clone();
         let event_rx = services.event_tx.subscribe();
         tokio::spawn(ui::repaint::run_pump(state_rx, event_rx, ctx));
+
+        // The shutdown flag is intentionally an atomic shared with non-UI
+        // tasks. Wake an otherwise-hidden/idle viewport when it flips so signal
+        // shutdown and actor termination can actually run the close command.
+        let shutdown = services.shutdown.clone();
+        let ctx_for_shutdown = cc.egui_ctx.clone();
+        tokio::spawn(async move {
+            while !shutdown.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            ctx_for_shutdown.request_repaint();
+        });
 
         // Route muda menu activations through our own channel and wake the event
         // loop on each. muda's `set_event_handler(Some(_))` disables the global
@@ -1166,11 +1401,24 @@ impl ShamaApp {
             let _ = tray_menu_tx.send(event);
         }));
 
-        let setup_open = services.deps.requires_setup_gate();
+        // Registration failures (including an unsupported Wayland/no-DISPLAY
+        // session) must be visible immediately instead of leaving an apparently
+        // healthy but uncontrollable resident process.
+        let setup_open =
+            services.deps.requires_setup_gate() || !services.hotkey_failures.is_empty();
+        #[cfg(target_os = "linux")]
+        // Without AppIndicator, the root window is the only control surface;
+        // open Setup on launch so configuration and the Done action are not
+        // hidden behind a tray menu that does not exist.
+        let setup_open = setup_open || !linux_gtk_ready || !linux_tray_host_ready;
         let last_phase = services.state_rx.borrow().phase.clone();
         let event_rx = services.event_tx.subscribe();
-        let hotkey_conflicts = services.hotkey_conflicts.clone();
+        let hotkey_failures = services.hotkey_failures.clone();
         let hotkey_bindings = services.hotkey_bindings.clone();
+        let mut setup_ui = ui::setup::SetupUiState::default();
+        if !hotkey_failures.is_empty() && !services.deps.requires_setup_gate() {
+            setup_ui.view = ui::setup::SetupView::Hotkeys;
+        }
         let (ui_intent_tx, ui_intent_rx) = ui::repaint::WakeSender::channel(cc.egui_ctx.clone());
 
         // Preload the recording start/stop cues now — we are on the main thread
@@ -1186,6 +1434,7 @@ impl ShamaApp {
             hotkey_access,
             unsaved_result: None,
             services,
+            instance_guard,
             setup_open,
             history_open: false,
             history_focus_pending: Arc::new(AtomicBool::new(false)),
@@ -1199,22 +1448,28 @@ impl ShamaApp {
             correction_ui: Arc::new(std::sync::Mutex::new(
                 ui::correction::CorrectionState::default(),
             )),
-            setup_ui: ui::setup::SetupUiState::default(),
+            setup_ui,
             ui_intent_tx,
             ui_intent_rx,
             tray_menu_rx,
             shared: Arc::new(SharedUiData::default()),
             correction_loaded_for: None,
-            hotkey_conflicts,
             hotkey_bindings,
             correction_failed: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             tray: None,
             last_tray_model: None,
+            #[cfg(target_os = "linux")]
+            linux_gtk_ready,
+            #[cfg(target_os = "linux")]
+            linux_tray_host_ready,
+            #[cfg(target_os = "linux")]
+            linux_tray_failed: false,
             // Seeded "visible" because eframe force-shows the root window after the
             // first frame regardless of `with_visible`; the first `logic` reconcile
             // then hides it unless the Setup surface is wanted (tray-first launch).
             root_visibility: RootWindowVisibility::new(),
+            hotkey_failures,
             indicator_overlay: OverlayPlacement::default(),
             toast_overlay: OverlayPlacement::default(),
             #[cfg(target_os = "macos")]
@@ -1951,9 +2206,14 @@ impl ShamaApp {
 
     /// Build the tray once and rebuild its menu/icon whenever the projected
     /// [`ui::tray::TrayModel`] changes (health / active project / busy / can-correct
-    /// / project list). macOS only; a build failure logs and disables the tray.
-    #[cfg(target_os = "macos")]
+    /// / project list). A build failure logs and disables the tray.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn sync_tray(&mut self) {
+        #[cfg(target_os = "linux")]
+        if !self.tray_available() {
+            return;
+        }
+
         let state = self.services.state_rx.borrow().clone();
         let projects: Vec<(shama::domain::ids::ProjectId, String, bool)> = self
             .services
@@ -1980,7 +2240,10 @@ impl ShamaApp {
                 // Update the live NSStatusItem in place (FR-G8 rebuild on change).
                 existing.tray.set_menu(Some(Box::new(menu.clone())));
                 if let Some(icon) = icon {
+                    #[cfg(target_os = "macos")]
                     let _ = existing.tray.set_icon_with_as_template(Some(icon), true);
+                    #[cfg(target_os = "linux")]
+                    let _ = existing.tray.set_icon(Some(icon));
                 }
                 // Keep the new menu alive (the NSStatusItem points at it).
                 existing._menu = menu;
@@ -1989,8 +2252,11 @@ impl ShamaApp {
                 let mut builder = tray_icon::TrayIconBuilder::new()
                     .with_menu(Box::new(menu.clone()))
                     .with_menu_on_left_click(true)
-                    .with_tooltip("Shama")
-                    .with_icon_as_template(true);
+                    .with_tooltip("Shama");
+                #[cfg(target_os = "macos")]
+                {
+                    builder = builder.with_icon_as_template(true);
+                }
                 if let Some(icon) = icon {
                     builder = builder.with_icon(icon);
                 }
@@ -1998,6 +2264,10 @@ impl ShamaApp {
                     Ok(tray) => self.tray = Some(TrayState { tray, _menu: menu }),
                     Err(e) => {
                         tracing::error!(error = %e, "tray-icon build failed; menu-bar disabled");
+                        #[cfg(target_os = "linux")]
+                        {
+                            self.linux_tray_failed = true;
+                        }
                     }
                 }
             }
@@ -2119,10 +2389,40 @@ impl eframe::App for ShamaApp {
         // Window/load intents from the deferred History/Correction closures.
         self.drain_ui_intents();
 
+        // GTK/AppIndicator has its own event queue; service it without blocking
+        // before reading menu activations forwarded through muda.
+        #[cfg(target_os = "linux")]
+        if self.linux_gtk_ready {
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            }
+            if self.tray_available() {
+                // GTK's AppIndicator queue is external to winit. Keep a light
+                // polling cadence so a tray click is consumed even while every
+                // egui viewport is otherwise idle or hidden.
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+
         // Tray: build/refresh + pump menu activations + UI-side hotkey opens.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.sync_tray();
         self.pump_tray_menu();
+
+        let focus_requested = self
+            .instance_guard
+            .lock()
+            .map(|guard| guard.take_focus_request())
+            .unwrap_or(false);
+        if focus_requested {
+            tracing::info!("second launch requested focus");
+            self.setup_open = true;
+            // Do not rely solely on the visibility edge below: the window may
+            // already be visible but minimized or obscured.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
 
         // Shutdown requested (SIGINT/SIGTERM/Quit/actor-exit) → close cleanly.
         if self.services.shutdown.load(Ordering::SeqCst) {
@@ -2130,21 +2430,17 @@ impl eframe::App for ShamaApp {
             return;
         }
 
-        // Tray-first (FR-G1.3): the root window's × (or ⌘W) must NOT quit the app
-        // — it just dismisses the Setup surface back to the menu bar. eframe treats
-        // a root-viewport close request as app-exit unless we send `CancelClose`
-        // this same frame, so intercept it here and hide instead. The real quit
-        // path is the shutdown flag above (tray "Quit" / signals / actor exit),
-        // which sends `Close` and never reaches this point. (Deferred History /
-        // Correction windows handle their own close inside their closures; only a
-        // ROOT close would otherwise terminate the process.)
+        // With a usable tray, closing the root only hides it. Without one, the
+        // root is the sole control surface, so its close button performs the same
+        // graceful (and busy-aware) quit flow as the tray menu.
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if cfg!(target_os = "macos") {
+            if self.can_hide_root() {
                 self.setup_open = false;
             } else {
                 self.request_quit();
-            } // the visibility reconcile below hides it
+                ctx.request_repaint();
+            }
         }
 
         let phase = self.services.state_rx.borrow().phase.clone();
@@ -2161,7 +2457,7 @@ impl eframe::App for ShamaApp {
         let health = self.services.state_rx.borrow().health;
         let want_root_visible = want_root_window_visible(self.setup_open, health)
             || self.unsaved_result.is_some()
-            || !cfg!(target_os = "macos");
+            || !self.can_hide_root();
         if let Some(target) = self.root_visibility.reconcile(want_root_visible) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(target));
             if target {
@@ -2224,12 +2520,11 @@ impl eframe::App for ShamaApp {
         } else if show_setup {
             self.show_setup_window(ui, &state);
         } else {
-            // Minimal idle surface; the app lives in the menu bar (FR-G1.3).
+            // Minimal idle surface. Linux keeps this window as the control
+            // surface when the desktop has no compatible tray host.
             ui.heading("Shama");
-            if cfg!(target_os = "macos") {
-                ui.label("Running in the menu bar. Use the global hotkeys to record.");
-            } else {
-                ui.label("Global hotkeys are unavailable. Use these recording controls.");
+            if !self.tray_available() {
+                ui.label("The system tray is unavailable. Closing this window quits Shama.");
             }
             ui.horizontal(|ui| {
                 if ui.button("Record / stop").clicked() {
@@ -2292,9 +2587,17 @@ impl eframe::App for ShamaApp {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // FR-G1.4 clean shutdown: tell the actor to quit (cancel in-flight,
         // flush SQLite), then flip the flag so background tasks stop.
+        let _ = self.services.command_tx.try_send(Command::QuitConfirmed);
+        self.services.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn on_exit(&mut self) {
+        // The wgpu-only App trait omits Glow's context parameter.
         let _ = self.services.command_tx.try_send(Command::QuitConfirmed);
         self.services.shutdown.store(true, Ordering::SeqCst);
     }
@@ -2326,33 +2629,24 @@ impl ShamaApp {
                 HotkeyAccess::Unavailable => "Unavailable",
             }
             .into();
-            row.description = match self.hotkey_access {
-                HotkeyAccess::Ready => "Global hotkey monitor installed",
-                HotkeyAccess::PermissionRequired => "Enable Input Monitoring, then relaunch Shama",
-                HotkeyAccess::Unavailable => "Global hotkeys are not available on this platform",
+            #[cfg(target_os = "macos")]
+            {
+                row.description = match self.hotkey_access {
+                    HotkeyAccess::Ready => "Global hotkey monitor installed",
+                    HotkeyAccess::PermissionRequired => {
+                        "Enable Input Monitoring, then relaunch Shama"
+                    }
+                    HotkeyAccess::Unavailable => {
+                        "Global hotkeys are not available on this platform"
+                    }
+                }
+                .into();
             }
-            .into();
             if self.hotkey_access == HotkeyAccess::Unavailable {
                 row.action_label = None;
             }
         }
-        if !cfg!(target_os = "macos") {
-            if let Some(row) = deps
-                .iter_mut()
-                .find(|row| row.id == ui::setup::DepId::Microphone)
-            {
-                row.action_label = None;
-            }
-            if let Some(row) = deps
-                .iter_mut()
-                .find(|row| row.id == ui::setup::DepId::LaunchAtLogin)
-            {
-                row.state = ui::setup::DepState::Degraded;
-                row.status_word = "Unavailable".into();
-                row.action_label = None;
-            }
-        }
-        let hotkeys = ui::viewmodel::hotkey_rows(&self.hotkey_bindings, &self.hotkey_conflicts);
+        let hotkeys = ui::viewmodel::hotkey_rows(&self.hotkey_bindings, &self.hotkey_failures);
         self.setup_ui.storage_path = self.services.store.db_path().display().to_string();
         let first_run = self.services.deps.requires_setup_gate();
         let done_label = if first_run {
@@ -2419,36 +2713,61 @@ impl ShamaApp {
         }
     }
 
-    /// Bind a freshly-captured chord to `id` (FR-G2.1): unregister the old chord
-    /// and register the new one on the live backend, reflect OK/conflict status
-    /// back to the Rebind view, update the live binding map, and persist the full
-    /// versioned `hotkeys_json` envelope via the store.
+    /// Bind a freshly-captured chord to `id` (FR-G2.1). Backends replace a
+    /// binding transactionally: if the new OS registration fails, the existing
+    /// working shortcut remains registered and persisted.
     fn rebind_chord(&mut self, id: HotkeyId, accel: Accelerator) {
         let p = &self.services.platform;
+        let had_working_binding = self
+            .hotkey_bindings
+            .iter()
+            .find(|(binding_id, _)| *binding_id == id)
+            .and_then(|(_, binding)| binding.as_ref())
+            .is_some()
+            && !self
+                .hotkey_failures
+                .iter()
+                .any(|(failed_id, _)| *failed_id == id);
         let result = {
             let Ok(mut hk) = p.hotkey.lock() else {
                 return;
             };
-            hk.unregister(id);
             hk.register(id, accel.clone())
         };
         self.setup_ui.capturing = None;
         match result {
             Ok(()) => {
                 // OK: clear any conflict, store the new binding.
-                self.hotkey_conflicts.retain(|c| *c != id);
+                self.hotkey_failures
+                    .retain(|(failed_id, _)| *failed_id != id);
                 self.set_binding(id, Some(accel));
             }
             Err(e) => {
-                // Conflict (FR-G2.8): keep the new chord as the intended binding so
-                // it persists + shows in the row, but flag it red.
-                tracing::warn!(?id, error = %e, "rebind failed; chord conflicts");
-                if !self.hotkey_conflicts.contains(&id) {
-                    self.hotkey_conflicts.push(id);
+                // Preserve a prior working binding. If this action had no usable
+                // binding to fall back to, keep it flagged for attention.
+                tracing::warn!(?id, error = %e, "rebind failed; existing chord preserved");
+                if !had_working_binding {
+                    if let Some((_, message)) = self
+                        .hotkey_failures
+                        .iter_mut()
+                        .find(|(failed_id, _)| *failed_id == id)
+                    {
+                        *message = e.to_string();
+                    } else {
+                        self.hotkey_failures.push((id, e.to_string()));
+                    }
                 }
-                self.set_binding(id, Some(accel));
+                self.services.notification.notify(
+                    NoticeLevel::Warn,
+                    "Hotkey unchanged",
+                    &format!("Could not register the new chord: {e}"),
+                );
             }
         }
+        let _ = self.services.command_tx.try_send(Command::HotkeyReadiness {
+            available: self.hotkey_access == shama::platform::HotkeyAccess::Ready,
+            conflicts: !self.hotkey_failures.is_empty(),
+        });
     }
 
     /// Update the live binding for `id` and persist the full envelope (FR-G2.1).
@@ -2458,10 +2777,6 @@ impl ShamaApp {
         } else {
             self.hotkey_bindings.push((id, accel));
         }
-        let _ = self.services.command_tx.try_send(Command::HotkeyReadiness {
-            available: self.hotkey_access == shama::platform::HotkeyAccess::Ready,
-            conflicts: !self.hotkey_conflicts.is_empty(),
-        });
         self.last_tray_model = None;
         // Persist the whole versioned binding map (all four ids) off-thread.
         let store = self.services.store.clone();
@@ -2483,11 +2798,11 @@ impl ShamaApp {
             .keychain_writer
             .write(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, key)
         {
-            tracing::warn!(error = %e, "failed to write API key to Keychain");
+            tracing::warn!(error = %e, "failed to write API key to the credential store");
             self.services.notification.notify(
                 NoticeLevel::Error,
                 "Shama",
-                "Could not save the API key to the Keychain.",
+                "Could not save the API key to the system credential store.",
             );
             return;
         }
@@ -2601,6 +2916,93 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shama::domain::ids::Mode;
+
+    struct RecordingHotkeyBackend {
+        fail: Option<HotkeyId>,
+        registered: Arc<std::sync::Mutex<Vec<HotkeyId>>>,
+        tx: broadcast::Sender<shama::platform::HotkeyEvent>,
+    }
+
+    impl RecordingHotkeyBackend {
+        fn new(fail: Option<HotkeyId>, registered: Arc<std::sync::Mutex<Vec<HotkeyId>>>) -> Self {
+            let (tx, _rx) = broadcast::channel(8);
+            Self {
+                fail,
+                registered,
+                tx,
+            }
+        }
+    }
+
+    impl HotkeyBackend for RecordingHotkeyBackend {
+        fn register(&mut self, id: HotkeyId, _accel: Accelerator) -> Result<()> {
+            if self.fail == Some(id) {
+                return Err(shama::AppError::Platform("test conflict".into()));
+            }
+            self.registered.lock().unwrap().push(id);
+            Ok(())
+        }
+
+        fn unregister(&mut self, _id: HotkeyId) {}
+
+        fn events(&self) -> broadcast::Receiver<shama::platform::HotkeyEvent> {
+            self.tx.subscribe()
+        }
+    }
+
+    #[test]
+    fn apply_hotkeys_skips_unbound_and_returns_partial_failures() {
+        let registered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut backend: Box<dyn HotkeyBackend> = Box::new(RecordingHotkeyBackend::new(
+            Some(HotkeyId::CorrectLast),
+            Arc::clone(&registered),
+        ));
+        let bindings = vec![
+            (
+                HotkeyId::RecordClipboard,
+                Some(Accelerator::default_for(HotkeyId::RecordClipboard)),
+            ),
+            (HotkeyId::RecordShell, None),
+            (
+                HotkeyId::CorrectLast,
+                Some(Accelerator::default_for(HotkeyId::CorrectLast)),
+            ),
+            (
+                HotkeyId::OpenHistory,
+                Some(Accelerator::default_for(HotkeyId::OpenHistory)),
+            ),
+        ];
+
+        let failures = apply_hotkeys(&mut backend, &bindings);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, HotkeyId::CorrectLast);
+        assert!(failures[0].1.contains("test conflict"));
+        assert_eq!(
+            *registered.lock().unwrap(),
+            vec![HotkeyId::RecordClipboard, HotkeyId::OpenHistory]
+        );
+    }
+
+    #[tokio::test]
+    async fn hotkey_forwarder_delivers_domain_command_to_actor() {
+        let (event_tx, _) = broadcast::channel(8);
+        let (command_tx, mut command_rx) = mpsc::channel(8);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        spawn_hotkey_forwarder(event_tx.subscribe(), command_tx, Arc::clone(&shutdown));
+
+        event_tx
+            .send(shama::platform::HotkeyEvent {
+                id: HotkeyId::RecordClipboard,
+            })
+            .unwrap();
+        let command = tokio::time::timeout(Duration::from_secs(1), command_rx.recv())
+            .await
+            .expect("forwarder timed out")
+            .expect("forwarder channel closed");
+        assert!(matches!(command, Command::RecordToggle(Mode::Clipboard)));
+        shutdown.store(true, Ordering::SeqCst);
+    }
 
     #[test]
     fn schema_reset_notice_explains_custom_hotkey_reset() {

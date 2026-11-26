@@ -91,30 +91,16 @@ pub trait KeychainReader: Send + Sync {
     fn read(&self, service: &str, account: &str) -> Option<String>;
 }
 
-/// Register the platform-native credential store as the process-wide default
-/// (spec § 4.0.2). `keyring` 4.0 separates the store registry (`keyring`) from
-/// the `Entry` API (`keyring_core`); the default store must be set **once**
-/// before any [`keyring_core::Entry`] is built. Idempotent + best-effort: a
-/// failure here downgrades to "no Keychain available" (the dev-env fallback or
-/// the Setup blocker handles it), it never crashes the launch.
-pub fn init_keychain_store() {
-    // `not_keyutils = true`: prefer the real platform store (macOS Keychain),
-    // not the in-kernel keyutils store on Linux dev boxes (spec § 4.0.2).
-    if let Err(e) = keyring::use_native_store(true) {
-        tracing::warn!(error = %e, "native credential store unavailable; Keychain reads will miss");
-    }
-}
-
-/// Production Keychain reader backed by `keyring_core` against the default store
-/// registered by [`init_keychain_store`]. A read error (no entry, locked
-/// keychain, no store) collapses to `None` so the Setup gate treats it as
-/// "missing" rather than crashing the launch.
+/// Production credential reader backed by `keyring`'s platform-selected store:
+/// macOS Keychain or Secret Service on Linux. A read error (no entry, locked
+/// store, or unavailable session service) collapses to `None` so the Setup gate
+/// treats it as "missing" rather than crashing the launch.
 #[derive(Default)]
 pub struct OsKeychainReader;
 
 impl KeychainReader for OsKeychainReader {
     fn read(&self, service: &str, account: &str) -> Option<String> {
-        match keyring_core::Entry::new(service, account) {
+        match keyring::Entry::new(service, account) {
             Ok(entry) => entry.get_password().ok(),
             Err(e) => {
                 tracing::debug!(error = %e, "keychain entry construction failed");
@@ -132,16 +118,16 @@ pub trait KeychainWriter: Send + Sync {
     fn write(&self, service: &str, account: &str, secret: &str) -> Result<()>;
 }
 
-/// Production Keychain writer backed by `keyring_core` against the default store
-/// registered by [`init_keychain_store`]. Used by the Setup "OpenAI API key" row
-/// to persist a freshly-entered key (§4.0.2: the key is written to the Keychain,
-/// never to disk in plaintext).
+/// Production credential writer backed by `keyring`'s platform-selected store.
+/// Used by the Setup "OpenAI API key" row to persist a freshly-entered key
+/// (§4.0.2: the key is written to Keychain/Secret Service, never to disk in
+/// plaintext).
 #[derive(Default)]
 pub struct OsKeychainWriter;
 
 impl KeychainWriter for OsKeychainWriter {
     fn write(&self, service: &str, account: &str, secret: &str) -> Result<()> {
-        let entry = keyring_core::Entry::new(service, account)
+        let entry = keyring::Entry::new(service, account)
             .map_err(|e| AppError::Platform(format!("keychain entry construction failed: {e}")))?;
         entry
             .set_password(secret)

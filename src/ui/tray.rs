@@ -420,14 +420,14 @@ pub fn render_menubar_icon(size: u32, state: IconState) -> Vec<u8> {
 }
 
 // ===========================================================================
-// macOS live wiring (tray-icon + muda). Non-Send native handles, main-thread.
+// Desktop live wiring (tray-icon + muda). Non-Send native handles, UI thread.
 // ===========================================================================
 
-#[cfg(target_os = "macos")]
-pub use macos_impl::*;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use desktop_impl::*;
 
-#[cfg(target_os = "macos")]
-mod macos_impl {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod desktop_impl {
     use super::*;
     use muda::{Menu, MenuItem, PredefinedMenuItem};
 

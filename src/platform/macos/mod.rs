@@ -16,6 +16,10 @@ pub mod launch_agent;
 pub mod notification;
 pub mod sound;
 
+// Preserve the original macOS path for downstream callers while sharing the
+// Unix-domain-socket implementation with Linux.
+pub use crate::platform::single_instance;
+
 use std::sync::Arc;
 
 use crate::config::AppConfig;

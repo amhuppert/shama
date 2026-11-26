@@ -2,6 +2,31 @@
 
 The behavior contract is [voice-to-text-gui-spec.md](voice-to-text-gui-spec.md); the visual reference is `shama-handoff/`. Shama is one resident process for one local user, with one active pipeline. History is disposable on schema changes. Credentials, project configuration, and TOML preferences survive history resets; stored hotkey bindings reset with history.
 
+## Supported desktop targets
+
+- macOS uses the native hotkey, overlay, clipboard, LaunchAgent, notification,
+  sound, and Keychain integrations defined by the behavior specification.
+- Linux support is experimental and **X11-only**. It uses X11 global shortcuts,
+  ALSA audio, GTK/AppIndicator tray integration, freedesktop notifications, the
+  Secret Service credential API, and XDG paths.
+- Native Wayland, the Wayland global-shortcuts portal, and Wayland-native window
+  behavior are explicitly out of scope. XWayland is not a supported substitute.
+- The minimum supported Rust toolchain is **1.92**. Debian/Ubuntu Linux builds
+  require `build-essential`, `pkg-config`, `libasound2-dev`, `libgtk-3-dev`, and
+  `libdbus-1-dev`; running the X11 UI also requires `libxkbcommon-x11-0`, and the tray
+  requires an AppIndicator 3 runtime such as
+  `libayatana-appindicator3-1` (or `libappindicator3-1`) and a desktop tray host.
+
+## Naming and paths
+
+| Concern | macOS | Linux/X11 |
+|---|---|---|
+| app identity | crate/binary `shama`; bundle id / LaunchAgent label `com.alexhuppert.shama` | crate/binary `shama`; XDG directory `shama` |
+| config | `~/Library/Application Support/Shama/` | `$XDG_CONFIG_HOME/shama/` (default `~/.config/shama/`) |
+| logs | `~/Library/Logs/Shama/` | `$XDG_STATE_HOME/shama/logs/` (default `~/.local/state/shama/logs/`) |
+| credential | Keychain service `shama`, account `openai` | Secret Service item for service `shama`, account `openai` |
+| SQLite | `~/Library/Application Support/Shama/history.sqlite` | `$XDG_DATA_HOME/shama/history.sqlite` (default `~/.local/share/shama/history.sqlite`) |
+
 ## Ownership
 
 `main.rs` composes services and owns egui/native UI objects. `Services` holds the platform handles, database, project catalog, configuration, and actor channels. There is no global service registry.
@@ -38,7 +63,7 @@ Retention runs at startup and daily when idle, retaining the current correction 
 
 `platform/clipboard.rs` uses arboard on supported desktop platforms. `platform/single_instance.rs` is shared Unix code. macOS provides the NSEvent hotkey monitor, LaunchAgent, notifications, and sound. `arm()` reports permission/unavailability to Setup and actor health. Worker notification/sound requests enqueue best-effort main-thread commands; concrete delivery does not enqueue again.
 
-Ubuntu uses the real clipboard and Unix socket. Global hotkeys and launch-at-login explicitly report unavailable; the root window provides recording controls. No-op backends are test doubles or best-effort feedback only.
+Linux uses X11 global hotkeys, freedesktop notifications, and a GTK/AppIndicator tray. Setup reports shortcut registration errors and omits launch-at-login. The root window provides recording controls when the tray or a recording shortcut is unavailable. A second launch asks the resident process to bring Setup forward.
 
 The UI owns viewports. `OverlayPlacement` shares pill/toast placement and specialization. Other windows retain their different lifetime and focus policies. Current hotkey bindings supply displayed keycaps. Timestamps use local time; storage disclosures use the actual resolved database path.
 

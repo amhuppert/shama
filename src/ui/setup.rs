@@ -2,15 +2,15 @@
 //! `windows.css` `.setup-*`/`.dep-*`/`.rebind-*`/`.kc`). A 540px window with two
 //! views toggled from the footer: **Dependencies** (default) and **Hotkeys**.
 //!
-//! Dependencies view: an optional first-run hero, six dependency rows
-//! (Microphone, Input Monitoring, OpenAI key, claude CLI, Notifications, Launch
-//! at login) each with a status tile / name+desc / status word / action button,
-//! a plaintext-storage disclosure, and a footer (view toggle · "N items need
-//! attention"/"All set" · primary). Rebind view: four hotkey rows with capturing
-//! pulse + conflict red.
+//! Dependencies view: an optional first-run hero, platform-appropriate dependency
+//! rows (macOS includes Input Monitoring and Launch at login; Linux describes X11
+//! shortcuts and omits unsupported launch-at-login controls), a plaintext-storage
+//! disclosure, and a footer (view toggle · "N items need attention"/"All set" ·
+//! primary). Rebind view: four hotkey rows with capturing pulse + conflict red.
 //!
 //! The viewport emits [`SetupAction`]s the caller routes to platform backends
-//! (grant mic, enter key, locate claude, install LaunchAgent, rebind a hotkey);
+//! (grant mic, enter key, locate claude, optionally install a LaunchAgent, rebind
+//! a hotkey);
 //! it never calls a platform API directly (spec § 5.6 / § 8).
 
 use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -100,10 +100,15 @@ pub struct HotkeyRow {
     pub id: HotkeyId,
     /// Display name ("Record (clipboard)").
     pub name: String,
-    /// The bound chord glyphs (e.g. "⌃⌥Space").
+    /// The platform display chord (for example `"⌃⌥Space"` on macOS or
+    /// `"Ctrl+Alt+Space"` on Linux/X11).
     pub combo: String,
     /// Whether this binding failed to register (conflict → red).
     pub conflict: bool,
+    /// Original backend error shown when registration failed. This distinguishes
+    /// a chord collision from a systemic issue such as Wayland or a missing
+    /// X11 display, where recording another chord cannot fix the problem.
+    pub failure: Option<String>,
 }
 
 /// What the user did in the Setup window this frame.
@@ -111,7 +116,8 @@ pub struct HotkeyRow {
 pub enum SetupAction {
     /// Run a dependency's action button (mic grant / enter key / locate claude…).
     RunDepAction(DepId),
-    /// Submit an inline API-key entry → write to Keychain + re-check deps (§4.0.2).
+    /// Submit an inline API-key entry → write to the OS credential store and
+    /// re-check dependencies (§4.0.2).
     SubmitApiKey(String),
     /// Switch the visible view.
     SwitchView(SetupView),
@@ -136,8 +142,9 @@ pub enum SetupAction {
 /// unit-tested.
 ///
 /// macOS mapping: `⌘` (egui `mac_cmd`) → [`Modifiers::meta`]; `ctrl`/`alt`/`shift`
-/// map directly. (egui sets `command == ctrl` off-Mac, so `meta` is read from the
-/// true ⌘ flag, not `command`.)
+/// map directly. Linux/X11 uses the direct `ctrl`/`alt`/`shift` flags. (egui sets
+/// `command == ctrl` off-Mac, so `meta` is read from the true ⌘ flag, not
+/// `command`.)
 pub fn egui_chord_to_accelerator(key: egui::Key, mods: egui::Modifiers) -> Option<Accelerator> {
     let code = egui_key_to_code(key)?;
     let accel_mods = Modifiers {
@@ -251,6 +258,11 @@ pub fn count_blockers(deps: &[DepRow]) -> usize {
     deps.iter().filter(|d| d.state == DepState::Blocker).count()
 }
 
+/// Count shortcuts that are not currently registered.
+pub fn count_hotkey_conflicts(hotkeys: &[HotkeyRow]) -> usize {
+    hotkeys.iter().filter(|hotkey| hotkey.conflict).count()
+}
+
 /// Mutable UI state for the Setup window.
 #[derive(Clone, Debug)]
 pub struct SetupUiState {
@@ -361,7 +373,8 @@ pub fn show_setup(
                         }
                     }
                     // Inline OpenAI API-key entry field, shown under its row while
-                    // open (§4.0.2). Submit → write to Keychain + re-check deps.
+                    // open (§4.0.2). Submit → write to the platform credential
+                    // store and re-check dependencies.
                     if d.id == DepId::OpenAiKey && state.api_key_input.is_some() {
                         if let Some(a) = api_key_field(ui, state.api_key_input.as_mut().unwrap()) {
                             match a {
@@ -409,56 +422,72 @@ pub fn show_setup(
 
     // --- Footer ---
     ui.separator();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let toggle_label = if state.view == SetupView::Hotkeys {
-            "Dependencies"
-        } else {
-            "Hotkeys"
-        };
-        if widgets::button(ui, toggle_label, BtnVariant::Default, BtnSize::Small, true).clicked() {
-            let next = if state.view == SetupView::Hotkeys {
-                SetupView::Dependencies
+    ui.allocate_ui_with_layout(
+        Vec2::new(WIDTH, 32.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let toggle_label = if state.view == SetupView::Hotkeys {
+                "Dependencies"
             } else {
-                SetupView::Hotkeys
+                "Hotkeys"
             };
-            state.view = next;
-            action = Some(SetupAction::SwitchView(next));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::button(ui, done_label, BtnVariant::Primary, BtnSize::Default, true)
+            if widgets::button(ui, toggle_label, BtnVariant::Default, BtnSize::Small, true)
                 .clicked()
             {
-                action = Some(SetupAction::Close);
-            }
-            // Status summary (left of the primary).
-            if state.view == SetupView::Dependencies {
-                let blockers = count_blockers(deps);
-                if blockers > 0 {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{blockers} item{} need attention",
-                            if blockers == 1 { "" } else { "s" }
-                        ))
-                        .font(widgets::mono(font::HINT))
-                        .color(accent::RED_TEXT),
-                    );
+                let next = if state.view == SetupView::Hotkeys {
+                    SetupView::Dependencies
                 } else {
-                    ui.label(
-                        egui::RichText::new("All set")
-                            .font(widgets::mono(font::HINT))
-                            .color(accent::GREEN),
-                    );
-                }
+                    SetupView::Hotkeys
+                };
+                state.view = next;
+                action = Some(SetupAction::SwitchView(next));
             }
-        });
-    });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button(ui, done_label, BtnVariant::Primary, BtnSize::Default, true)
+                    .clicked()
+                {
+                    action = Some(SetupAction::Close);
+                }
+                // Status summary (left of the primary).
+                if state.view == SetupView::Dependencies {
+                    let blockers = count_blockers(deps);
+                    let hotkey_conflicts = count_hotkey_conflicts(hotkeys);
+                    if blockers > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{blockers} item{} need attention",
+                                if blockers == 1 { "" } else { "s" }
+                            ))
+                            .font(widgets::mono(font::HINT))
+                            .color(accent::RED_TEXT),
+                        );
+                    } else if hotkey_conflicts > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{hotkey_conflicts} hotkey binding{} need attention",
+                                if hotkey_conflicts == 1 { "" } else { "s" }
+                            ))
+                            .font(widgets::mono(font::HINT))
+                            .color(accent::RED_TEXT),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("All set")
+                                .font(widgets::mono(font::HINT))
+                                .color(accent::GREEN),
+                        );
+                    }
+                }
+            });
+        },
+    );
 
     action
 }
 
 /// The first-run welcome hero (waveform mark · "Welcome to Shama" · pitch with
-/// inline ⌃⌥Space keycaps).
+/// inline platform-appropriate default-shortcut keycaps).
 fn setup_hero(ui: &mut Ui) {
     egui::Frame::new()
         .inner_margin(egui::Margin { left: 22, right: 22, top: 22, bottom: 18 })
@@ -474,8 +503,9 @@ fn setup_hero(ui: &mut Ui) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(egui::RichText::new("Press").font(widgets::mono(font::HINT)).color(text::SECONDARY));
-                widgets::keycap(ui, "⌃", KeycapSize::Menu, false);
-                widgets::keycap(ui, "⌥", KeycapSize::Menu, false);
+                let (control, alt) = default_hotkey_modifier_labels();
+                widgets::keycap(ui, control, KeycapSize::Menu, false);
+                widgets::keycap(ui, alt, KeycapSize::Menu, false);
                 widgets::keycap(ui, "Space", KeycapSize::Menu, false);
                 ui.label(
                     egui::RichText::new(
@@ -487,6 +517,16 @@ fn setup_hero(ui: &mut Ui) {
             });
         });
     ui.separator();
+}
+
+#[cfg(target_os = "macos")]
+fn default_hotkey_modifier_labels() -> (&'static str, &'static str) {
+    ("⌃", "⌥")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_hotkey_modifier_labels() -> (&'static str, &'static str) {
+    ("Ctrl", "Alt")
 }
 
 /// A single dependency row (status tile · name+desc · status word · action).
@@ -505,7 +545,7 @@ fn dep_row(ui: &mut Ui, d: &DepRow) -> Option<SetupAction> {
     };
     egui::Frame::new()
         .fill(bg_fill)
-        .stroke(Stroke::new(1.0, border_c))
+        .stroke(Stroke::new(1.0_f32, border_c))
         .corner_radius(CornerRadius::same(radius::MD))
         .inner_margin(egui::Margin::symmetric(13, 12))
         .show(ui, |ui| {
@@ -571,7 +611,7 @@ fn dep_tile(ui: &mut Ui, d: &DepRow) {
     painter.rect_stroke(
         rect,
         CornerRadius::same(radius::MD),
-        Stroke::new(1.0, tile_border),
+        Stroke::new(1.0_f32, tile_border),
         StrokeKind::Inside,
     );
     let glyph = if d.state == DepState::Ok {
@@ -587,7 +627,7 @@ fn dep_tile(ui: &mut Ui, d: &DepRow) {
 fn disclosure(ui: &mut Ui, storage_path: &str) {
     egui::Frame::new()
         .fill(bg::BASE)
-        .stroke(Stroke::new(1.0, border::SUBTLE))
+        .stroke(Stroke::new(1.0_f32, border::SUBTLE))
         .corner_radius(CornerRadius::same(radius::MD))
         .inner_margin(egui::Margin::symmetric(13, 11))
         .show(ui, |ui| {
@@ -596,14 +636,23 @@ fn disclosure(ui: &mut Ui, storage_path: &str) {
                 let (lr, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
                 icons::paint(ui.painter(), Glyph::Lock, lr, text::TERTIARY);
                 ui.label(
-                    egui::RichText::new(
-                        format!("Your transcripts are saved to disk in plain text at {storage_path} so you can browse history later. Use Clear history or a shorter retention policy if that's not what you want. Only your API key is held in the system credential store."),
-                    )
-                    .font(widgets::mono(font::HINT))
-                    .color(text::TERTIARY),
+                    egui::RichText::new(disclosure_text(storage_path))
+                        .font(widgets::mono(font::HINT))
+                        .color(text::TERTIARY),
                 );
             });
         });
+}
+
+fn disclosure_text(storage_path: &str) -> String {
+    let store = if cfg!(target_os = "macos") {
+        "Keychain"
+    } else if cfg!(target_os = "linux") {
+        "Secret Service credential store"
+    } else {
+        "OS credential store"
+    };
+    format!("Your transcripts are saved to disk in plain text at {storage_path} so you can browse history later. Use Clear history or a shorter retention policy if that's not what you want. Only your API key is held in the {store}.")
 }
 
 /// A single Rebind row (name · status line · keycaps · Re-record button).
@@ -622,13 +671,18 @@ fn rebind_row(
     };
     egui::Frame::new()
         .fill(bg::BASE)
-        .stroke(Stroke::new(1.0, border_c))
+        .stroke(Stroke::new(1.0_f32, border_c))
         .corner_radius(CornerRadius::same(radius::MD))
         .inner_margin(egui::Margin::symmetric(13, 11))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 11.0;
                 ui.vertical(|ui| {
+                    // Reserve enough horizontal room for the keycaps and the
+                    // Re-record button. Long backend errors wrap within this
+                    // column instead of pushing the actionable controls off the
+                    // right edge of the 540-point Setup window.
+                    ui.set_width(275.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(
                         egui::RichText::new(&h.name)
@@ -637,8 +691,12 @@ fn rebind_row(
                     );
                     let (status, col) = if capturing {
                         ("Press a new chord…", accent::CYAN)
+                    } else if let Some(failure) = h.failure.as_deref() {
+                        (failure, accent::RED_TEXT)
                     } else if h.conflict {
-                        ("Failed: chord already in use", accent::RED_TEXT)
+                        ("Failed: unavailable or in use", accent::RED_TEXT)
+                    } else if h.combo == "Unbound" {
+                        ("No shortcut assigned", text::SECONDARY)
                     } else {
                         ("OK · registered", accent::GREEN)
                     };
@@ -701,7 +759,8 @@ fn read_captured_chord(ui: &Ui) -> Option<Accelerator> {
 
 /// What happened in the inline API-key entry field this frame.
 enum ApiKeyFieldEvent {
-    /// Submit the (non-empty) key → write to Keychain + re-check deps (§4.0.2).
+    /// Submit the non-empty key to the OS credential store and re-check
+    /// dependencies (§4.0.2).
     Submit(String),
     /// Dismiss the field without saving.
     Cancel,
@@ -709,12 +768,12 @@ enum ApiKeyFieldEvent {
 
 /// The inline OpenAI API-key secret entry field (§4.0.2). A masked single-line
 /// field + Save/Cancel; Enter or Save submits a non-empty key. The key is never
-/// shown in plaintext and is written to the Keychain by the caller.
+/// shown in plaintext and is written to the OS credential store by the caller.
 fn api_key_field(ui: &mut Ui, buf: &mut String) -> Option<ApiKeyFieldEvent> {
     let mut event = None;
     egui::Frame::new()
         .fill(bg::BASE)
-        .stroke(Stroke::new(1.0, border::SUBTLE))
+        .stroke(Stroke::new(1.0_f32, border::SUBTLE))
         .corner_radius(CornerRadius::same(radius::MD))
         .inner_margin(egui::Margin::symmetric(13, 11))
         .show(ui, |ui| {
@@ -732,7 +791,7 @@ fn api_key_field(ui: &mut Ui, buf: &mut String) -> Option<ApiKeyFieldEvent> {
                     ui.painter().rect_stroke(
                         resp.rect,
                         CornerRadius::same(radius::MD),
-                        Stroke::new(1.0, accent::CYAN),
+                        Stroke::new(1.0_f32, accent::CYAN),
                         StrokeKind::Inside,
                     );
                 }
@@ -771,14 +830,14 @@ fn capturing_keycap(ui: &mut Ui, time: f64, reduced_motion: bool) {
     painter.rect_stroke(
         rect,
         CornerRadius::same(6),
-        Stroke::new(1.0, cyan),
+        Stroke::new(1.0_f32, cyan),
         StrokeKind::Inside,
     );
     // glow ring.
     painter.rect_stroke(
         rect.expand(2.0),
         CornerRadius::same(6),
-        Stroke::new(2.0, widgets::fade(accent::CYAN, opacity * 0.3)),
+        Stroke::new(2.0_f32, widgets::fade(accent::CYAN, opacity * 0.3)),
         StrokeKind::Outside,
     );
     let g = ui
@@ -806,11 +865,11 @@ fn back_button(ui: &mut Ui) -> bool {
     let s = 5.0;
     painter.line_segment(
         [c + egui::vec2(s, -s), c + egui::vec2(-s, 0.0)],
-        Stroke::new(1.5, col),
+        Stroke::new(1.5_f32, col),
     );
     painter.line_segment(
         [c + egui::vec2(-s, 0.0), c + egui::vec2(s, s)],
-        Stroke::new(1.5, col),
+        Stroke::new(1.5_f32, col),
     );
     resp.clicked()
 }
@@ -818,6 +877,25 @@ fn back_button(ui: &mut Ui) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_copy_names_shortcut_and_storage_conventions() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(default_hotkey_modifier_labels(), ("⌃", "⌥"));
+            assert!(disclosure_text("/custom/history.sqlite").contains("/custom/history.sqlite"));
+            assert!(disclosure_text("/custom/history.sqlite").contains("Keychain"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(default_hotkey_modifier_labels(), ("Ctrl", "Alt"));
+            assert!(disclosure_text("/custom/history.sqlite").contains("/custom/history.sqlite"));
+            assert!(disclosure_text("/custom/history.sqlite").contains("Secret Service"));
+            assert!(
+                !disclosure_text("/custom/history.sqlite").contains("Library/Application Support")
+            );
+        }
+    }
 
     fn dep(id: DepId, state: DepState) -> DepRow {
         DepRow {
@@ -842,6 +920,23 @@ mod tests {
         // All-ok ⇒ 0.
         let ok = vec![dep(DepId::Microphone, DepState::Ok)];
         assert_eq!(count_blockers(&ok), 0);
+    }
+
+    #[test]
+    fn count_hotkey_conflicts_counts_only_failed_rows() {
+        let row = |id, conflict| HotkeyRow {
+            id,
+            name: "shortcut".into(),
+            combo: "Ctrl+Alt+X".into(),
+            conflict,
+            failure: conflict.then(|| "registration failed".into()),
+        };
+        let hotkeys = vec![
+            row(HotkeyId::RecordClipboard, false),
+            row(HotkeyId::RecordShell, true),
+            row(HotkeyId::CorrectLast, true),
+        ];
+        assert_eq!(count_hotkey_conflicts(&hotkeys), 2);
     }
 
     #[test]

@@ -268,10 +268,9 @@ pub fn correction_target(
 
 /// Project the live [`DependencyReport`] into the Setup window's dependency rows
 /// (handoff §12). Only the dependencies the launch probe actually resolves are
-/// modeled with live state; OS-permission rows (Microphone / Input Monitoring /
-/// Notifications) are shown as informational `Ok` rows because v1 does not
-/// probe TCC status (TODO: live TCC probe), and Launch-at-login reflects the
-/// passed `launch_installed` flag.
+/// modeled with live state. OS permission/session rows are informational because
+/// v1 does not probe macOS TCC or Linux audio-session state. Launch-at-login is
+/// exposed only on macOS, where the LaunchAgent backend is implemented.
 pub fn dependency_rows(deps: &DependencyReport, launch_installed: bool) -> Vec<DepRow> {
     let api_state = if matches!(deps.api_key_source, ApiKeySource::Missing) {
         DepState::Blocker
@@ -279,7 +278,7 @@ pub fn dependency_rows(deps: &DependencyReport, launch_installed: bool) -> Vec<D
         DepState::Ok
     };
     let api_desc = match deps.api_key_source {
-        ApiKeySource::Keychain => "Stored in the macOS Keychain".to_string(),
+        ApiKeySource::Keychain => credential_store_description().to_string(),
         ApiKeySource::DevEnv => "Read from OPENAI_API_KEY (dev)".to_string(),
         ApiKeySource::Missing => "Add a key to enable transcription".to_string(),
     };
@@ -289,24 +288,9 @@ pub fn dependency_rows(deps: &DependencyReport, launch_installed: bool) -> Vec<D
         DepState::Degraded
     };
 
-    vec![
-        // OS-permission rows: informational until a live TCC probe lands.
-        DepRow {
-            id: DepId::Microphone,
-            state: DepState::Ok,
-            name: "Microphone access".into(),
-            description: "Required to capture audio".into(),
-            status_word: "Check System Settings".into(),
-            action_label: Some("Open System Settings".into()),
-        },
-        DepRow {
-            id: DepId::InputMonitoring,
-            state: DepState::Ok,
-            name: "Input monitoring".into(),
-            description: "Required for the global hotkeys".into(),
-            status_word: "Check System Settings".into(),
-            action_label: Some("Open System Settings".into()),
-        },
+    let mut rows = vec![
+        microphone_dependency_row(),
+        global_hotkey_dependency_row(),
         DepRow {
             id: DepId::OpenAiKey,
             state: api_state,
@@ -346,42 +330,149 @@ pub fn dependency_rows(deps: &DependencyReport, launch_installed: bool) -> Vec<D
             status_word: "Optional".into(),
             action_label: None,
         },
-        DepRow {
-            id: DepId::LaunchAtLogin,
-            state: DepState::Ok,
-            name: "Launch at login".into(),
-            description: "Start Shama automatically".into(),
-            status_word: if launch_installed {
-                "Enabled".into()
-            } else {
-                "Disabled".into()
-            },
-            action_label: Some(if launch_installed {
-                "Disable".into()
-            } else {
-                "Enable".into()
-            }),
-        },
-    ]
+    ];
+    if let Some(launch_row) = launch_at_login_row(launch_installed) {
+        rows.push(launch_row);
+    }
+    rows
 }
 
-/// Build the four Rebind rows from the current accelerator bindings + the set of
-/// hotkey ids that failed to register (conflicts → red, handoff §12). `combo` is
-/// rendered from the [`Accelerator`] via [`accelerator_glyphs`].
+#[cfg(target_os = "macos")]
+fn credential_store_description() -> &'static str {
+    "Stored in the macOS Keychain"
+}
+
+#[cfg(target_os = "linux")]
+fn credential_store_description() -> &'static str {
+    "Stored in the Secret Service credential store"
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn credential_store_description() -> &'static str {
+    "Stored in the OS credential store"
+}
+
+#[cfg(target_os = "macos")]
+fn microphone_dependency_row() -> DepRow {
+    DepRow {
+        id: DepId::Microphone,
+        state: DepState::Ok,
+        name: "Microphone access".into(),
+        description: "Required to capture audio".into(),
+        status_word: "Check System Settings".into(),
+        action_label: Some("Open System Settings".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn microphone_dependency_row() -> DepRow {
+    DepRow {
+        id: DepId::Microphone,
+        state: DepState::Ok,
+        name: "Microphone access".into(),
+        description: "Required to capture audio with ALSA".into(),
+        status_word: "Checked when recording".into(),
+        action_label: None,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn microphone_dependency_row() -> DepRow {
+    DepRow {
+        id: DepId::Microphone,
+        state: DepState::Ok,
+        name: "Microphone access".into(),
+        description: "Required to capture audio".into(),
+        status_word: "Checked when recording".into(),
+        action_label: None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn global_hotkey_dependency_row() -> DepRow {
+    DepRow {
+        id: DepId::InputMonitoring,
+        state: DepState::Ok,
+        name: "Input monitoring".into(),
+        description: "Required for the global hotkeys".into(),
+        status_word: "Check System Settings".into(),
+        action_label: Some("Open System Settings".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn global_hotkey_dependency_row() -> DepRow {
+    DepRow {
+        id: DepId::InputMonitoring,
+        state: DepState::Ok,
+        name: "X11 global shortcuts".into(),
+        description: "System-wide hotkeys require X11; Wayland is unsupported".into(),
+        status_word: "X11 only".into(),
+        action_label: None,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn global_hotkey_dependency_row() -> DepRow {
+    DepRow {
+        id: DepId::InputMonitoring,
+        state: DepState::Ok,
+        name: "Global shortcuts".into(),
+        description: "Required for system-wide hotkeys".into(),
+        status_word: "Platform dependent".into(),
+        action_label: None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launch_at_login_row(launch_installed: bool) -> Option<DepRow> {
+    Some(DepRow {
+        id: DepId::LaunchAtLogin,
+        state: DepState::Ok,
+        name: "Launch at login".into(),
+        description: "Start Shama automatically".into(),
+        status_word: if launch_installed {
+            "Enabled".into()
+        } else {
+            "Disabled".into()
+        },
+        action_label: Some(if launch_installed {
+            "Disable".into()
+        } else {
+            "Enable".into()
+        }),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn launch_at_login_row(_launch_installed: bool) -> Option<DepRow> {
+    None
+}
+
+/// Build the four Rebind rows from the current accelerator bindings + their
+/// registration errors (failures → red, handoff §12). `combo` is rendered from
+/// the [`Accelerator`] via [`accelerator_glyphs`].
 pub fn hotkey_rows(
     bindings: &[(HotkeyId, Option<Accelerator>)],
-    conflicts: &[HotkeyId],
+    failures: &[(HotkeyId, String)],
 ) -> Vec<HotkeyRow> {
     bindings
         .iter()
-        .map(|(id, accel)| HotkeyRow {
-            id: *id,
-            name: hotkey_name(*id).to_string(),
-            combo: accel
-                .as_ref()
-                .map(accelerator_glyphs)
-                .unwrap_or_else(|| "Unbound".into()),
-            conflict: conflicts.contains(id),
+        .map(|(id, accel)| {
+            let failure = failures
+                .iter()
+                .find(|(failed_id, _)| failed_id == id)
+                .map(|(_, message)| message.clone());
+            HotkeyRow {
+                id: *id,
+                name: hotkey_name(*id).to_string(),
+                combo: accel
+                    .as_ref()
+                    .map(accelerator_glyphs)
+                    .unwrap_or_else(|| "Unbound".into()),
+                conflict: failure.is_some(),
+                failure,
+            }
         })
         .collect()
 }
@@ -404,25 +495,48 @@ pub fn binding_label(bindings: &[(HotkeyId, Option<Accelerator>)], id: HotkeyId)
         .map(accelerator_glyphs)
 }
 
-/// Render an [`Accelerator`] as the menu-style glyph string (e.g. `"⌃⌥Space"`).
-/// Mirrors the keycap tokens the design uses; the trailing key strips the
+/// Render an [`Accelerator`] for platform keycaps: compact modifier glyphs on
+/// macOS (for example `"⌃⌥Space"`) and explicit X11 key names on Linux (for
+/// example `"Ctrl+Alt+Space"`). The trailing key strips the
 /// `KeyboardEvent.code` `Key`/`Digit` prefixes for letters/digits.
 pub fn accelerator_glyphs(accel: &Accelerator) -> String {
-    let mut s = String::new();
-    if accel.mods.ctrl {
-        s.push('⌃');
+    #[cfg(target_os = "macos")]
+    {
+        let mut s = String::new();
+        if accel.mods.ctrl {
+            s.push('⌃');
+        }
+        if accel.mods.alt {
+            s.push('⌥');
+        }
+        if accel.mods.shift {
+            s.push('⇧');
+        }
+        if accel.mods.meta {
+            s.push('⌘');
+        }
+        s.push_str(&key_token_label(&accel.code));
+        s
     }
-    if accel.mods.alt {
-        s.push('⌥');
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut keys = Vec::new();
+        if accel.mods.ctrl {
+            keys.push("Ctrl".to_string());
+        }
+        if accel.mods.alt {
+            keys.push("Alt".to_string());
+        }
+        if accel.mods.shift {
+            keys.push("Shift".to_string());
+        }
+        if accel.mods.meta {
+            keys.push("Super".to_string());
+        }
+        keys.push(key_token_label(&accel.code));
+        keys.join("+")
     }
-    if accel.mods.shift {
-        s.push('⇧');
-    }
-    if accel.mods.meta {
-        s.push('⌘');
-    }
-    s.push_str(&key_token_label(&accel.code));
-    s
 }
 
 /// Friendly label for a `KeyboardEvent.code` token used in a chord.
@@ -681,27 +795,90 @@ mod tests {
         let key = rows.iter().find(|r| r.id == DepId::OpenAiKey).unwrap();
         assert_eq!(key.state, DepState::Ok);
         assert!(key.action_label.is_none());
-        let launch = rows.iter().find(|r| r.id == DepId::LaunchAtLogin).unwrap();
-        assert_eq!(launch.status_word, "Enabled");
+        assert_eq!(key.description, credential_store_description());
+        #[cfg(target_os = "macos")]
+        {
+            let launch = rows.iter().find(|r| r.id == DepId::LaunchAtLogin).unwrap();
+            assert_eq!(launch.status_word, "Enabled");
+            assert_eq!(launch.action_label.as_deref(), Some("Disable"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(rows.iter().all(|r| r.id != DepId::LaunchAtLogin));
+    }
+
+    #[test]
+    fn dependency_rows_use_platform_permission_wording() {
+        let deps = DependencyReport {
+            api_key_source: ApiKeySource::Keychain,
+            claude_available: true,
+            config_parse_error: false,
+        };
+        let rows = dependency_rows(&deps, false);
+        let microphone = rows.iter().find(|r| r.id == DepId::Microphone).unwrap();
+        let hotkeys = rows
+            .iter()
+            .find(|r| r.id == DepId::InputMonitoring)
+            .unwrap();
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                microphone.action_label.as_deref(),
+                Some("Open System Settings")
+            );
+            assert_eq!(hotkeys.name, "Input monitoring");
+            assert_eq!(
+                hotkeys.action_label.as_deref(),
+                Some("Open System Settings")
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(microphone.action_label.is_none());
+            assert_eq!(hotkeys.name, "X11 global shortcuts");
+            assert!(hotkeys.description.contains("Wayland is unsupported"));
+            assert_eq!(hotkeys.status_word, "X11 only");
+            assert!(hotkeys.action_label.is_none());
+        }
     }
 
     #[test]
     fn accelerator_glyphs_render_modifiers_and_key() {
-        assert_eq!(
-            accelerator_glyphs(&Accelerator::new(Modifiers::CTRL_ALT, "Space")),
-            "⌃⌥Space"
-        );
-        assert_eq!(
-            accelerator_glyphs(&Accelerator::new(Modifiers::CTRL_ALT, "KeyR")),
-            "⌃⌥R"
-        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                accelerator_glyphs(&Accelerator::new(Modifiers::CTRL_ALT, "Space")),
+                "⌃⌥Space"
+            );
+            assert_eq!(
+                accelerator_glyphs(&Accelerator::new(Modifiers::CTRL_ALT, "KeyR")),
+                "⌃⌥R"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                accelerator_glyphs(&Accelerator::new(Modifiers::CTRL_ALT, "Space")),
+                "Ctrl+Alt+Space"
+            );
+            assert_eq!(
+                accelerator_glyphs(&Accelerator::new(Modifiers::CTRL_ALT, "KeyR")),
+                "Ctrl+Alt+R"
+            );
+        }
         let mods = Modifiers {
             ctrl: false,
             alt: false,
             shift: true,
             meta: true,
         };
+        #[cfg(target_os = "macos")]
         assert_eq!(accelerator_glyphs(&Accelerator::new(mods, "Digit5")), "⇧⌘5");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            accelerator_glyphs(&Accelerator::new(mods, "Digit5")),
+            "Shift+Super+5"
+        );
     }
 
     #[test]
@@ -723,11 +900,18 @@ mod tests {
                 Some(Accelerator::default_for(HotkeyId::OpenHistory)),
             ),
         ];
-        let rows = hotkey_rows(&bindings, &[HotkeyId::OpenHistory]);
+        let rows = hotkey_rows(
+            &bindings,
+            &[(HotkeyId::OpenHistory, "test conflict".into())],
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].name, "Record (clipboard)");
         assert!(!rows[0].conflict);
         assert!(rows[1].conflict);
+        assert_eq!(rows[1].failure.as_deref(), Some("test conflict"));
+        #[cfg(target_os = "macos")]
         assert_eq!(rows[1].combo, "⌃⌥V");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(rows[1].combo, "Ctrl+Alt+V");
     }
 }

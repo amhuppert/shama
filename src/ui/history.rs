@@ -472,7 +472,7 @@ fn filter_radio(ui: &mut Ui, label: &str, selected: bool) -> bool {
         } else {
             super::theme::border::STRONG
         };
-        painter.circle_stroke(rr.center(), 7.0, egui::Stroke::new(1.5, col));
+        painter.circle_stroke(rr.center(), 7.0, egui::Stroke::new(1.5_f32, col));
         if selected {
             painter.circle_filled(rr.center(), 3.5, accent::CYAN);
         }
@@ -521,7 +521,7 @@ fn history_row(ui: &mut Ui, row: &HistoryRowVm, expanded: bool) -> Option<Histor
             egui::Color32::TRANSPARENT
         })
         .stroke(egui::Stroke::new(
-            1.0,
+            1.0_f32,
             if expanded {
                 super::theme::border::DEFAULT
             } else {
@@ -597,7 +597,7 @@ fn history_row(ui: &mut Ui, row: &HistoryRowVm, expanded: bool) -> Option<Histor
                     row_rect,
                     egui::CornerRadius::same(super::theme::radius::MD),
                     super::theme::bg::BASE,
-                    egui::Stroke::new(1.0, super::theme::border::SUBTLE),
+                    egui::Stroke::new(1.0_f32, super::theme::border::SUBTLE),
                     egui::StrokeKind::Inside,
                 )),
             );
@@ -710,7 +710,7 @@ fn expanded_detail(ui: &mut Ui, row: &HistoryRowVm) -> Option<HistoryAction> {
         egui::Frame::new()
             .fill(super::theme::bg::BASE)
             .stroke(egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 if is_err {
                     egui::Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 64)
                 } else {
@@ -807,7 +807,7 @@ fn revision_block(ui: &mut Ui, rev: &RevisionVm, is_latest: bool) {
     ui.painter().vline(
         rect.left(),
         rect.top()..=rect.bottom(),
-        egui::Stroke::new(2.0, col),
+        egui::Stroke::new(2.0_f32, col),
     );
     ui.add_space(8.0);
 }

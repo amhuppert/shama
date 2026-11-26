@@ -204,10 +204,19 @@ impl MacosHotkeyBackend {
 impl HotkeyBackend for MacosHotkeyBackend {
     fn register(&mut self, id: HotkeyId, accel: Accelerator) -> Result<()> {
         let chord = accelerator_to_chord(&accel)?;
-        self.chords
+        let mut chords = self
+            .chords
             .lock()
-            .map_err(|_| AppError::Platform("hotkey chord map poisoned".into()))?
-            .insert(id, chord);
+            .map_err(|_| AppError::Platform("hotkey chord map poisoned".into()))?;
+        if chords
+            .iter()
+            .any(|(registered_id, registered)| *registered_id != id && *registered == chord)
+        {
+            return Err(AppError::Platform(format!(
+                "hotkey chord is already assigned to another Shama action: {accel:?}"
+            )));
+        }
+        chords.insert(id, chord);
         Ok(())
     }
 
@@ -255,6 +264,9 @@ impl HotkeyBackend for MacosHotkeyBackend {
             // SAFETY: AppKit passes a valid, retained `NSEvent` for the duration
             // of the handler call.
             let event: &NSEvent = unsafe { event.as_ref() };
+            if event.isARepeat() {
+                return;
+            }
             let keycode = event.keyCode(); // c_ushort == u16 on Apple targets
             let flags = event.modifierFlags();
             let ctrl = flags.contains(NSEventModifierFlags::Control);

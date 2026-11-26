@@ -142,7 +142,7 @@ pub fn show_pill(
     let frame = egui::Frame::new()
         .fill(bg::SURFACE)
         .stroke(Stroke::new(
-            1.0,
+            1.0_f32,
             if p.live {
                 // rgba(0,229,255,.35) live border.
                 Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 89)
@@ -246,7 +246,7 @@ pub fn show_pill(
         ui.painter().rect_stroke(
             inner.response.rect.expand(2.0),
             CornerRadius::same(radius::LG),
-            Stroke::new(2.0, glow::LIVE),
+            Stroke::new(2.0_f32, glow::LIVE),
             StrokeKind::Outside,
         );
     }
@@ -288,7 +288,10 @@ fn cancel_button(ui: &mut Ui, _time: f64) -> egui::Response {
         painter.circle_stroke(
             rect.center(),
             11.0,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 89)),
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(0xff, 0x3d, 0x5a, 89),
+            ),
         );
     }
     let col = if hovered {

@@ -26,12 +26,15 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
+
+type FocusWaker = Arc<dyn Fn() + Send + Sync>;
+type FocusWakerSlot = Arc<Mutex<Option<FocusWaker>>>;
 
 /// The single-instance focus message (FR-G1.5 wire format):
 /// `{"type":"focus_request","reason":"second_launch","pid":12345}`.
@@ -102,6 +105,10 @@ pub struct SingleInstanceGuard {
     /// which the loop observes via a disconnected channel.
     _stop: Arc<()>,
     rx: mpsc::Receiver<FocusRequest>,
+    /// Optional UI-loop wake callback, installed after eframe creates its
+    /// context. The accept thread invokes it after queueing a focus request so a
+    /// hidden resident window does not wait for an unrelated repaint.
+    focus_waker: FocusWakerSlot,
     /// Set by the accept thread when it exits (see [`Self::accept_loop_stopped`]).
     accept_done: Arc<AtomicBool>,
 }
@@ -116,6 +123,14 @@ impl SingleInstanceGuard {
     /// The actor pumps this on its tick and brings the Setup window forward.
     pub fn try_recv(&self) -> Option<FocusRequest> {
         self.rx.try_recv().ok()
+    }
+
+    /// Install a callback that wakes the application's event loop whenever a
+    /// second launch delivers a focus request.
+    pub fn set_focus_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.focus_waker.lock() {
+            *slot = Some(Arc::new(waker));
+        }
     }
 
     /// A flag the accept thread sets when it exits. Clone before dropping the
@@ -205,6 +220,8 @@ fn spawn_owner(listener: UnixListener, socket_path: PathBuf) -> SingleInstanceGu
     let stop_weak = Arc::downgrade(&stop);
     let accept_done = Arc::new(AtomicBool::new(false));
     let done = accept_done.clone();
+    let focus_waker = Arc::new(Mutex::new(None::<FocusWaker>));
+    let accept_focus_waker = focus_waker.clone();
 
     std::thread::Builder::new()
         .name("shama-single-instance".into())
@@ -229,6 +246,11 @@ fn spawn_owner(listener: UnixListener, socket_path: PathBuf) -> SingleInstanceGu
                             if tx.send(req).is_err() {
                                 break;
                             }
+                            let waker =
+                                accept_focus_waker.lock().ok().and_then(|slot| slot.clone());
+                            if let Some(waker) = waker {
+                                waker();
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -250,6 +272,7 @@ fn spawn_owner(listener: UnixListener, socket_path: PathBuf) -> SingleInstanceGu
         socket_path,
         _stop: stop,
         rx,
+        focus_waker,
         accept_done,
     }
 }

@@ -64,30 +64,23 @@ pub enum CorrectionAction {
     Cancel,
 }
 
-/// Viewport-owned editable state. The instruction text and the
-/// last-injected-dictation marker live here so dictated text is appended once
-/// and user edits are never lost on a failed attempt (handoff §11 promise).
+/// The editable instructions and their dictation hint survive a failed attempt.
 #[derive(Clone, Default, Debug)]
 pub struct CorrectionState {
     pub dictate_hotkey: Option<String>,
     /// The current instructions text (typed and/or dictated).
     pub text: String,
-    /// The last dictated transcript we injected, so re-renders don't re-append.
-    last_injected: Option<String>,
+    has_dictation: bool,
 }
 
 impl CorrectionState {
-    /// Inject a freshly-transcribed dictation into the field exactly once,
-    /// appending to any text the user already typed (mirrors `correction.jsx`'s
-    /// `useEffect` injection). Subsequent calls with the same text are no-ops.
+    /// Append one completed dictation to the current field, including typed edits.
+    /// The app calls this once for each transcription event.
     pub fn inject_dictation(&mut self, transcribed: &str) {
         if transcribed.is_empty() {
             return;
         }
-        if self.last_injected.as_deref() == Some(transcribed) {
-            return;
-        }
-        self.last_injected = Some(transcribed.to_string());
+        self.has_dictation = true;
         if self.text.trim().is_empty() {
             self.text = transcribed.to_string();
         } else {
@@ -101,7 +94,7 @@ impl CorrectionState {
     /// the hint is gated on `transcribedInstr && !dictating`). Hand-typed text
     /// must not claim it was transcribed.
     pub fn show_transcribed_hint(&self, flags: CorrectionFlags) -> bool {
-        self.last_injected.is_some() && !flags.dictating
+        self.has_dictation && !flags.dictating
     }
 }
 
@@ -501,14 +494,10 @@ mod tests {
     }
 
     #[test]
-    fn dictation_injects_once_and_appends() {
+    fn dictation_appends_in_recording_order() {
         let mut s = CorrectionState::default();
         s.inject_dictation("make it formal");
         assert_eq!(s.text, "make it formal");
-        // Same text again is a no-op (no duplication).
-        s.inject_dictation("make it formal");
-        assert_eq!(s.text, "make it formal");
-        // A *new* dictation appends to existing text.
         s.inject_dictation("and concise");
         assert_eq!(s.text, "make it formal and concise");
     }
@@ -517,7 +506,6 @@ mod tests {
     fn dictation_appends_to_typed_text() {
         let mut s = CorrectionState {
             text: "keep names".into(),
-            last_injected: None,
             ..Default::default()
         };
         s.inject_dictation("drop filler words");
@@ -528,7 +516,6 @@ mod tests {
     fn empty_dictation_is_ignored() {
         let mut s = CorrectionState {
             text: "x".into(),
-            last_injected: None,
             ..Default::default()
         };
         s.inject_dictation("");
@@ -536,21 +523,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_attempt_preserves_user_words() {
-        // The core promise: after a failure the viewport state retains the text.
-        // We model "failure" as the phase returning to AwaitingInstructions with
-        // the same CorrectionState — the text field is never cleared by the UI.
-        let mut s = CorrectionState {
-            text: "this is a name not a verb".into(),
-            last_injected: None,
-            ..Default::default()
-        };
-        let flags = CorrectionFlags::from_phase(&Phase::CorrectingAwaitingInstructions);
-        // can_submit stays true so the user can Retry with the same words.
-        assert!(flags.can_submit(&s.text));
-        // Re-injecting an old dictation does not wipe typed edits.
-        s.last_injected = Some("old".into());
-        s.inject_dictation("old");
-        assert_eq!(s.text, "this is a name not a verb");
+    fn redictation_after_an_edit_appends_to_the_edited_draft() {
+        let mut s = CorrectionState::default();
+        s.inject_dictation("shorter");
+        s.text = "make it".into();
+        s.inject_dictation("shorter");
+        assert_eq!(s.text, "make it shorter");
     }
 }

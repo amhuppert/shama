@@ -457,6 +457,52 @@ async fn latest_revision_query_returns_newest_then_falls_back_to_clean_text() {
 // ---- DB errors must propagate, not read as "session not found" ------------
 
 #[tokio::test]
+async fn unreadable_version_preserves_history() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let p = paths();
+    let page_offset = {
+        let db = rusqlite::Connection::open(&p.db).unwrap();
+        db.execute_batch(SCHEMA_SQL).unwrap();
+        db.execute(
+            "INSERT INTO app_meta (key, value) VALUES ('schema_version', ?1)",
+            [SCHEMA_VERSION.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions (created_at, status, transcription_model, mode)
+             VALUES (1, 'ok', 'test', 'clipboard')",
+            [],
+        )
+        .unwrap();
+        let page: u64 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'app_meta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let page_size: u64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        (page - 1) * page_size
+    };
+    // Damage only the app_meta table page. The session is still readable.
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).open(&p.db).unwrap();
+        file.seek(SeekFrom::Start(page_offset)).unwrap();
+        file.write_all(&[0]).unwrap();
+    }
+    let notifier = Arc::new(RecordingNotifier::default());
+    let result = HistoryStore::open_at(p.db.clone(), p.wal, p.shm, notifier.clone()).await;
+    assert!(result.is_err(), "a failed version read must stop startup");
+    assert_eq!(notifier.calls.load(Ordering::SeqCst), 0);
+    let db = rusqlite::Connection::open(&p.db).unwrap();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
 async fn corrupt_enum_column_is_an_error_not_session_not_found() {
     let p = paths();
     let (store, _) = HistoryStore::open_at(

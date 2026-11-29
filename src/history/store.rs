@@ -25,7 +25,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::Connection as SqliteConnection;
+use rusqlite::{Connection as SqliteConnection, OptionalExtension};
 use tokio_rusqlite::Connection;
 
 use crate::config::paths::AppPaths;
@@ -111,29 +111,30 @@ pub fn init_connection(conn: &SqliteConnection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Read `app_meta.schema_version` from a raw connection, returning `None` when
-/// the row (or `app_meta` table) is absent, and `Some(Err)` semantics are
-/// folded into `Ok(None)` for a non-integer value (treated as a mismatch so the
-/// wipe path runs rather than panicking — spec § 7 "any mismatch triggers wipe").
+/// A missing or malformed version triggers a reset. SQLite read failures must
+/// reach the caller so a failed probe cannot authorize deleting the database.
 fn read_schema_version(conn: &SqliteConnection) -> rusqlite::Result<Option<i64>> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_meta'",
-            [],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_meta')",
+        [],
+        |r| r.get(0),
+    )?;
     if !exists {
         return Ok(None);
     }
-    let raw: Option<String> = conn
+    let version = conn
         .query_row(
             "SELECT value FROM app_meta WHERE key = ?1",
             [KEY_SCHEMA_VERSION],
-            |r| r.get(0),
+            |r| {
+                Ok(r.get_ref(0)?
+                    .as_str()
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok()))
+            },
         )
-        .ok();
-    Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()))
+        .optional()?;
+    Ok(version.flatten())
 }
 
 /// Apply the embedded schema and stamp `app_meta.schema_version` in one go on a
@@ -358,12 +359,10 @@ impl HistoryStore {
         let key = key.to_string();
         self.conn
             .call(move |c| {
-                Ok(
-                    c.query_row("SELECT value FROM app_meta WHERE key = ?1", [key], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok(),
-                )
+                c.query_row("SELECT value FROM app_meta WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()
             })
             .await
             .map_err(map_tokio_sqlite)
@@ -482,6 +481,21 @@ mod tests {
         assert!(db.exists());
         assert_eq!(store.schema_version().await.unwrap(), Some(SCHEMA_VERSION));
         assert!(store.foreign_keys_enabled().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn metadata_read_reports_sql_errors() {
+        let (_d, db, wal, shm) = tmp_paths();
+        let (store, _) = HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
+            .await
+            .unwrap();
+        assert_eq!(store.get_meta("missing").await.unwrap(), None);
+        store
+            .conn()
+            .call(|c| c.execute("DROP TABLE app_meta", []))
+            .await
+            .unwrap();
+        assert!(store.get_meta("missing").await.is_err());
     }
 
     #[tokio::test]

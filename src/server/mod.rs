@@ -36,7 +36,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Multipart, State};
+use axum::extract::{multipart::MultipartRejection, Multipart, State};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -256,7 +256,14 @@ async fn handle_fallback() -> Response {
 /// moves the bounded audio buffer into a
 /// [`Command::ServeTranscribe`], and maps the pipeline result
 /// (or 409 conflict / 5xx failure) to the HTTP response.
-async fn handle_transcribe(State(st): State<ServerState>, mut multipart: Multipart) -> Response {
+async fn handle_transcribe(
+    State(st): State<ServerState>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Response {
+    let mut multipart = match multipart {
+        Ok(multipart) => multipart,
+        Err(e) => return error_response(e.status(), &e.body_text(), None),
+    };
     // --- Parse multipart: `audio` (required) + `projectPath` + `context`. ---
     let mut audio_bytes: Option<Vec<u8>> = None;
     let mut audio_format = UploadFormat::wav();
@@ -517,13 +524,12 @@ pub async fn bind(serve: &ServeSettings) -> BindOutcome {
     if !serve.enabled {
         return BindOutcome::Failed(BindDiagnostic::Disabled);
     }
-    let addr_str = format!("{}:{}", serve.bind_address, serve.bind_port);
-    let addr: SocketAddr = match addr_str.parse() {
+    let addr = match serve.tcp_bind_addr() {
         Ok(a) => a,
         Err(e) => {
             return BindOutcome::Failed(BindDiagnostic::Generic {
                 addr: default_socket_addr(serve),
-                error: format!("invalid bind address {addr_str:?}: {e}"),
+                error: format!("invalid bind address {:?}: {e}", serve.bind_address),
             })
         }
     };
@@ -971,6 +977,21 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert!(body.get("error").is_some());
         // No legacy `text`, and no session row written.
+        assert_eq!(srv.session_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn missing_multipart_boundary_returns_json_error() {
+        let srv = ServerBuilder::new().start().await;
+        let response = Server::client()
+            .post(format!("{}/transcribe", srv.base))
+            .header("content-type", "multipart/form-data")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(srv.session_count().await, 0);
     }
 
@@ -1476,6 +1497,28 @@ mod tests {
     }
 
     // ---- extra unit coverage for the pure mapping helpers ----
+
+    #[tokio::test]
+    async fn binds_configured_tcp_loopback_addresses() {
+        for host in ["::1", "localhost", "[::1]", "127.0.0.1"] {
+            let settings = ServeSettings {
+                bind_address: host.into(),
+                bind_port: 0,
+                ..Default::default()
+            };
+            match bind(&settings).await {
+                BindOutcome::Bound(listener) => {
+                    let addr = listener.local_addr().unwrap();
+                    assert!(addr.ip().is_loopback());
+                    if host.contains(':') {
+                        assert!(addr.is_ipv6());
+                    }
+                    assert!(loopback_warning(&settings).is_none());
+                }
+                BindOutcome::Failed(error) => panic!("bind({host}): {}", error.message()),
+            }
+        }
+    }
 
     #[test]
     fn legacy_health_shape_detection() {

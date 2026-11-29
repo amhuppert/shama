@@ -421,7 +421,7 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
         projects.clone(),
         store.clone(),
         command_tx.clone(),
-        Duration::from_millis(config.settings.registry.poll_interval_ms),
+        Duration::from_millis(config.settings.registry.poll_interval_ms.get()),
         shutdown.clone(),
     );
 
@@ -1070,6 +1070,23 @@ struct SharedUiData {
     correction_target: std::sync::Mutex<Option<ui::correction::CorrectionTarget>>,
 }
 
+/// Keep the editor in sync even when the actor finishes a correction and opens
+/// the next one between two paints. A deferred viewport retains its own draft.
+fn update_correction_draft(
+    draft: &mut Arc<std::sync::Mutex<ui::correction::CorrectionState>>,
+    event: &UiEvent,
+) {
+    match event {
+        UiEvent::CorrectionCommitted { .. } => *draft = Default::default(),
+        UiEvent::DictationTranscribed { text } => {
+            if let Ok(mut state) = draft.lock() {
+                state.inject_dictation(text);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether the root (Setup/Fix-deps) window should be OS-visible this frame.
 ///
 /// Shama is tray-first (spec §1 / FR-G1.3): it runs in the menu bar with no
@@ -1529,6 +1546,7 @@ impl ShamaApp {
     }
 
     fn handle_ui_event(&mut self, ev: UiEvent) {
+        update_correction_draft(&mut self.correction_ui, &ev);
         match ev {
             UiEvent::SessionCommitted { status, copied, .. } => {
                 // Success vs cleanup-fallback styling comes from the committed
@@ -1569,16 +1587,9 @@ impl ShamaApp {
                 // A committed revision changes the latest text; force a reload of
                 // the correction target and the history list.
                 self.correction_loaded_for = None;
+                self.correction_failed = false;
                 if self.history_open {
                     self.spawn_history_load();
-                }
-            }
-            UiEvent::DictationTranscribed { text } => {
-                // FR-G7.5: prefill the correction field with the transcribed
-                // refinement instruction (editable before Apply). Inject-once
-                // dedupes re-renders so the text isn't appended twice.
-                if let Ok(mut g) = self.correction_ui.lock() {
-                    g.inject_dictation(&text);
                 }
             }
             UiEvent::ActiveProjectChanged => {
@@ -1612,7 +1623,7 @@ impl ShamaApp {
                     std::time::Instant::now(),
                 ));
             }
-            UiEvent::Error { .. } => {}
+            UiEvent::Error { .. } | UiEvent::DictationTranscribed { .. } => {}
         }
     }
 
@@ -1977,9 +1988,7 @@ impl ShamaApp {
             // correction starts clean.
             if self.correction_loaded_for.is_some() {
                 self.correction_loaded_for = None;
-                if let Ok(mut g) = self.correction_ui.lock() {
-                    *g = ui::correction::CorrectionState::default();
-                }
+                self.correction_ui = Default::default();
                 self.correction_failed = false;
             }
             return;
@@ -2949,6 +2958,48 @@ mod tests {
         fn events(&self) -> broadcast::Receiver<shama::platform::HotkeyEvent> {
             self.tx.subscribe()
         }
+    }
+
+    #[test]
+    fn repeated_dictation_events_each_append_to_the_correction_draft() {
+        let mut draft: Arc<std::sync::Mutex<ui::correction::CorrectionState>> = Default::default();
+        let event = UiEvent::DictationTranscribed {
+            text: "very".into(),
+        };
+        update_correction_draft(&mut draft, &event);
+        update_correction_draft(&mut draft, &event);
+        assert_eq!(draft.lock().unwrap().text, "very very");
+    }
+
+    #[test]
+    fn committing_a_revision_clears_the_draft_for_the_next_correction() {
+        let mut draft: Arc<std::sync::Mutex<ui::correction::CorrectionState>> = Default::default();
+        draft.lock().unwrap().text = "keep the names".into();
+        update_correction_draft(
+            &mut draft,
+            &UiEvent::DictationTranscribed {
+                text: "use a numbered list".into(),
+            },
+        );
+        update_correction_draft(&mut draft, &UiEvent::CorrectionAttemptFailed);
+        assert_eq!(
+            draft.lock().unwrap().text,
+            "keep the names use a numbered list"
+        );
+
+        update_correction_draft(
+            &mut draft,
+            &UiEvent::CorrectionCommitted {
+                session_id: 3,
+                correction_id: 7,
+                copied: false,
+            },
+        );
+        let next = draft.lock().unwrap();
+        assert!(next.text.is_empty());
+        let flags =
+            ui::correction::CorrectionFlags::from_phase(&Phase::CorrectingAwaitingInstructions);
+        assert!(!next.show_transcribed_hint(flags));
     }
 
     #[test]

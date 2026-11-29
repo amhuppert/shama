@@ -476,10 +476,12 @@ mod cpal_impl {
         let stream = match sample_format {
             SampleFormat::I8 => make!(i8),
             SampleFormat::I16 => make!(i16),
+            SampleFormat::I24 => make!(cpal::I24),
             SampleFormat::I32 => make!(i32),
             SampleFormat::I64 => make!(i64),
             SampleFormat::U8 => make!(u8),
             SampleFormat::U16 => make!(u16),
+            SampleFormat::U24 => make!(cpal::U24),
             SampleFormat::U32 => make!(u32),
             SampleFormat::U64 => make!(u64),
             SampleFormat::F32 => make!(f32),

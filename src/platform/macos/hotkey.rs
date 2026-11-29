@@ -156,6 +156,12 @@ fn code_to_macos_keycode(code: &str) -> Option<u16> {
         "Space" => 0x31,
         "Backspace" => 0x33,
         "Escape" => 0x35,
+        "Insert" => 0x72,
+        "Home" => 0x73,
+        "PageUp" => 0x74,
+        "Delete" => 0x75,
+        "End" => 0x77,
+        "PageDown" => 0x79,
         "ArrowLeft" => 0x7B,
         "ArrowRight" => 0x7C,
         "ArrowDown" => 0x7D,
@@ -335,6 +341,25 @@ mod tests {
         for id in HotkeyId::ALL {
             let c = accelerator_to_chord(&Accelerator::default_for(id)).expect("default must map");
             assert!(c.ctrl && c.alt, "defaults are Ctrl+Alt+<key>");
+        }
+    }
+
+    #[test]
+    fn rebind_accepts_navigation_keys_offered_by_setup() {
+        let mut backend = MacosHotkeyBackend::new().unwrap();
+        for (key, keycode) in [
+            (egui::Key::Insert, 0x72),
+            (egui::Key::Home, 0x73),
+            (egui::Key::PageUp, 0x74),
+            (egui::Key::Delete, 0x75),
+            (egui::Key::End, 0x77),
+            (egui::Key::PageDown, 0x79),
+        ] {
+            let accelerator =
+                crate::ui::setup::egui_chord_to_accelerator(key, egui::Modifiers::CTRL).unwrap();
+            let id = HotkeyId::OpenHistory;
+            backend.register(id, accelerator).unwrap();
+            assert!(backend.chords.lock().unwrap()[&id].matches(keycode, true, false, false, false));
         }
     }
 

@@ -194,7 +194,7 @@ Applied to **every** response (including errors and the `204` preflight):
 | Key                | Type   | Default       | Meaning |
 |--------------------|--------|---------------|---------|
 | `enabled`          | bool   | `true`        | Start the server. When `false`, no port is bound; hotkeys still work. |
-| `bind_address`     | string | `"127.0.0.1"` | Bind address. Loopback (`127.0.0.1` / `::1` / `localhost`) or a UDS path keeps the API host-local. A non-loopback address (e.g. `0.0.0.0`) is **allowed but warned** (see below). |
+| `bind_address`     | string | `"127.0.0.1"` | TCP listener address. Use `127.0.0.1` or `localhost` for IPv4 loopback and `::1` for IPv6 loopback. Binding to a non-loopback address such as `0.0.0.0` triggers an exposure warning. |
 | `bind_port`        | u16    | `7880`        | Mirrors the legacy TS CLI default. |
 | `cors_allow_origin`| string | `"*"`         | Value for `Access-Control-Allow-Origin`. |
 | `verbose_logging`  | bool   | `false`       | When on, logs per-request method/path/status + **byte/char counts only** — never request/response bodies (§6 redaction). |

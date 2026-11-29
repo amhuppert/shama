@@ -14,6 +14,8 @@ pub mod paths;
 pub use paths::{AppPaths, APP_DIR_NAME, BUNDLE_ID, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE};
 
 use serde::{Deserialize, Serialize};
+use std::net::{AddrParseError, IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::path::Path;
 
 // ===========================================================================
@@ -156,11 +158,27 @@ impl Default for ServeSettings {
 }
 
 impl ServeSettings {
+    pub(crate) fn tcp_bind_addr(&self) -> Result<SocketAddr, AddrParseError> {
+        let host = self.bind_address.trim();
+        if host.starts_with('[') {
+            // Accept bracketed IPv6 literals as well as bare addresses.
+            return format!("{host}:{}", self.bind_port).parse();
+        }
+        let ip = if host.eq_ignore_ascii_case("localhost") {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            host.parse()?
+        };
+        Ok(SocketAddr::new(ip, self.bind_port))
+    }
+
     /// Whether the configured bind address is loopback / UDS (FR-G10.4.a).
     /// A non-loopback address triggers the "exposed beyond loopback" warning.
     pub fn is_loopback_bind(&self) -> bool {
-        let a = self.bind_address.trim();
-        a == "127.0.0.1" || a == "::1" || a == "localhost" || a.starts_with('/')
+        self.bind_address.trim().starts_with('/')
+            || self
+                .tcp_bind_addr()
+                .is_ok_and(|addr| addr.ip().is_loopback())
     }
 }
 
@@ -169,13 +187,13 @@ impl ServeSettings {
 #[serde(default)]
 pub struct RegistrySettings {
     /// mtime poll interval while idle. 5 s.
-    pub poll_interval_ms: u64,
+    pub poll_interval_ms: NonZeroU64,
 }
 
 impl Default for RegistrySettings {
     fn default() -> Self {
         RegistrySettings {
-            poll_interval_ms: 5_000,
+            poll_interval_ms: NonZeroU64::new(5_000).unwrap(),
         }
     }
 }
@@ -379,7 +397,7 @@ mod tests {
         assert_eq!(s.prompt.snapshot_total_cap_bytes, 4 * 1024 * 1024);
         // § 5.5
         // FR-G4.3
-        assert_eq!(s.registry.poll_interval_ms, 5_000);
+        assert_eq!(s.registry.poll_interval_ms.get(), 5_000);
         // § 5.8
         // FR-G10
         assert!(s.serve.enabled);
@@ -437,6 +455,16 @@ mod tests {
         // Keys absent from a partial file must keep the *spec* defaults
         // (`Preferences::defaults()`), not the derived zero-values.
         assert!(cfg.preferences.notifications_enabled);
+    }
+
+    #[test]
+    fn zero_registry_poll_interval_is_a_settings_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        std::fs::write(paths.settings_toml(), "[registry]\npoll_interval_ms = 0").unwrap();
+        let cfg = AppConfig::load(&paths);
+        assert!(matches!(cfg.settings_status, LoadStatus::ParseError(_)));
+        assert_eq!(cfg.settings.registry, RegistrySettings::default());
     }
 
     #[test]

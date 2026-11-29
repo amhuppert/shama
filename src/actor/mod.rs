@@ -177,6 +177,9 @@ struct CorrectionContext {
     /// `started_at` stamped when the attempt began (dictation/transcribe/submit),
     /// so a cancelled/failed attempt row records the right start time.
     attempt_started_at: Option<i64>,
+    /// An accidental first clip rolls back the attempt it opened. A later
+    /// accidental clip leaves the previous instructions pending for review.
+    clip_started_attempt: bool,
 }
 
 /// How often the run loop drains the audio capture ring while a session is
@@ -904,12 +907,17 @@ impl StateActor {
 
     /// Stop and drop any armed live-capture session, releasing the mic/stream
     /// (spec § 5.7). Called on every path that leaves `Recording` without
-    /// encoding (cancel/quit/error). A best-effort `stop()` error is ignored —
-    /// dropping the session releases the device regardless.
-    fn discard_recording_session(&mut self) {
-        if let Some(mut capture) = self.capture.take() {
-            let _ = capture.session.stop();
-        }
+    /// encoding (cancel/quit/error). Return the duration of complete captured
+    /// frames, including the final undrained block, for cancellation history.
+    fn discard_recording_session(&mut self) -> u64 {
+        let Some(mut capture) = self.capture.take() else {
+            return 0;
+        };
+        let _ = capture.session.stop();
+        let format = capture.session.format;
+        let samples = capture.samples.len() + capture.session.consumer.len();
+        let frames = samples / usize::from(format.channels.max(1));
+        (frames as u64 * 1000 / u64::from(format.sample_rate.max(1))).min(capture.limit_ms)
     }
 
     // =======================================================================
@@ -926,18 +934,19 @@ impl StateActor {
     async fn on_cancel(&mut self) {
         match self.state.phase {
             Phase::Recording => {
-                // Discard: no transcription, no row that loses audio. Record a
-                // cancelled diagnostic row only if there's useful metadata.
-                if let Some(job) = self.job.clone() {
+                let duration_ms = self.discard_recording_session();
+                if let Some(job) = self.job.take() {
                     job.cancel.cancel();
-                    self.persist_diagnostic_session(
-                        &job,
-                        SessionStatus::Cancelled,
-                        None,
-                        0,
-                        Some("recording discarded".into()),
-                    )
-                    .await;
+                    if duration_ms >= self.config.settings.recording.min_capture_ms {
+                        self.persist_diagnostic_session(
+                            &job,
+                            SessionStatus::Cancelled,
+                            None,
+                            duration_ms,
+                            Some("recording discarded".into()),
+                        )
+                        .await;
+                    }
                 }
                 self.finish_to_idle();
             }
@@ -948,7 +957,7 @@ impl StateActor {
                 }
             }
             Phase::CorrectingAwaitingInstructions => {
-                // Pre-attempt cancel: no durable row (§ 5.3 / FR-G7.8).
+                self.cancel_dictation_attempt(AttemptSource::Dictated).await;
                 self.correction = None;
                 self.finish_to_idle();
             }
@@ -959,11 +968,8 @@ impl StateActor {
                 // the drain tick must not keep accumulating) while the user
                 // edits instructions.
                 self.discard_recording_session();
-                self.write_cancelled_correction(AttemptSource::DictatedAborted, None)
+                self.cancel_dictation_attempt(AttemptSource::DictatedAborted)
                     .await;
-                if let Some(c) = &mut self.correction {
-                    c.attempt_started_at = None;
-                }
                 self.set_phase(Phase::CorrectingAwaitingInstructions);
             }
             Phase::CorrectingTranscribingInstr | Phase::CorrectingCleaning => {
@@ -1103,6 +1109,7 @@ impl StateActor {
             instructions: String::new(),
             dictated: false,
             attempt_started_at: None,
+            clip_started_attempt: false,
         });
         self.correction_cancel = None;
         self.set_phase(Phase::CorrectingAwaitingInstructions);
@@ -1131,10 +1138,10 @@ impl StateActor {
                 return;
             }
         }
-        // The dictated-instruction recording starts the attempt (§ 5.3 lifecycle).
+        // Additional clips extend the same instructions until submit or cancel.
         if let Some(c) = &mut self.correction {
-            c.attempt_started_at = Some(Self::now_ms());
-            c.dictated = true;
+            c.clip_started_attempt = c.attempt_started_at.is_none();
+            c.attempt_started_at.get_or_insert_with(Self::now_ms);
         }
         // Reuse the recording-started sound (best effort).
         let beep = self
@@ -1190,7 +1197,11 @@ impl StateActor {
                 ErrorLevel::Info,
                 "instruction recording too short — discarded",
             );
-            self.stay_open_for_retry();
+            if ctx.clip_started_attempt {
+                self.stay_open_for_retry();
+            } else {
+                self.set_phase(Phase::CorrectingAwaitingInstructions);
+            }
             return;
         }
         let cancel = CancellationToken::new();
@@ -1217,8 +1228,12 @@ impl StateActor {
         match transcript {
             Ok(RawTranscript(text)) => {
                 if let Some(c) = &mut self.correction {
-                    c.instructions = text.clone();
-                    c.dictated = true;
+                    if c.instructions.trim().is_empty() {
+                        c.instructions = text.clone();
+                        c.dictated = true;
+                    } else if !text.is_empty() {
+                        c.instructions = format!("{} {}", c.instructions.trim(), text);
+                    }
                 }
                 // FR-G7.5: surface the transcribed instruction so the correction
                 // window prefills it for review/edit before Apply. Emitted right
@@ -1482,18 +1497,18 @@ impl StateActor {
         self.set_phase(Phase::CorrectingAwaitingInstructions);
     }
 
-    /// Write a cancelled `correction_attempts` row for the active correction
-    /// context (§ 5.3 / FR-G7.8). No-op if there is no context.
-    async fn write_cancelled_correction(
-        &mut self,
-        source: AttemptSource,
-        instructions: Option<String>,
-    ) {
-        let Some(c) = self.correction.clone() else {
+    /// Close an open dictation once, keeping any text already transcribed.
+    /// Opening the editor or returning after a finalized failure starts no attempt.
+    async fn cancel_dictation_attempt(&mut self, source: AttemptSource) {
+        let Some(c) = self.correction.as_mut() else {
             return;
         };
-        let started_at = c.attempt_started_at.unwrap_or_else(Self::now_ms);
-        self.write_cancelled_correction_for(c.session_id, started_at, source, instructions)
+        let Some(started_at) = c.attempt_started_at.take() else {
+            return;
+        };
+        let session_id = c.session_id;
+        let instructions = (!c.instructions.is_empty()).then(|| c.instructions.clone());
+        self.write_cancelled_correction_for(session_id, started_at, source, instructions)
             .await;
     }
 
@@ -1521,11 +1536,11 @@ impl StateActor {
         cancelled: bool,
         error: &str,
     ) {
-        let Some(c) = self.correction.clone() else {
+        let Some(c) = self.correction.as_ref() else {
             return;
         };
         let started_at = c.attempt_started_at.unwrap_or_else(Self::now_ms);
-        let attempt = if cancelled {
+        let mut attempt = if cancelled {
             cancelled_correction_attempt(
                 c.session_id,
                 started_at,
@@ -1539,6 +1554,7 @@ impl StateActor {
                 error.to_string(),
             )
         };
+        attempt.instructions = (!c.instructions.is_empty()).then(|| c.instructions.clone());
         if let Err(e) = self.store.insert_correction_attempt(attempt, None).await {
             self.error(
                 ErrorLevel::Error,
@@ -1634,19 +1650,10 @@ impl StateActor {
     // Shutdown (§ 5.3 Quit rows / § 9.4 / FR-G9.4)
     // =======================================================================
 
-    /// Best-effort shutdown: trip any live token, return to `Idle`. SQLite is
-    /// flushed by dropping the store handle (its bg thread drains writes).
+    /// Use the same attempt boundaries as Cancel before closing the actor.
     async fn shutdown(&mut self) {
-        if let Some(job) = &self.job {
-            job.cancel.cancel();
-        }
-        if let Some(tok) = &self.correction_cancel {
-            tok.cancel();
-        }
-        // Release any armed capture stream (mic freed; no audio encoded) on quit.
-        self.discard_recording_session();
-        // Indicator dismiss / viewport teardown is an L4/L5 main-thread concern.
-        self.set_phase(Phase::Idle);
+        self.on_cancel().await;
+        self.return_correction_to_idle();
     }
 
     // =======================================================================
@@ -1955,6 +1962,11 @@ mod tests {
         /// drain stage; § 16.4 — no cpal device in CI).
         fn supply(&mut self, duration_ms: u64) {
             self.capture.push(&vec![0.1; duration_ms as usize * 16]);
+        }
+        async fn dictate_clip(&mut self, duration_ms: u64) {
+            self.send(Command::StartDictateInstructions).await;
+            self.supply(duration_ms);
+            self.send(Command::StopDictateInstructions).await;
         }
         /// Drain all currently-available UiEvents.
         fn drain_events(&mut self) -> Vec<UiEvent> {
@@ -2584,17 +2596,31 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_during_recording_discards_with_cancelled_row() {
-        let mut h = HarnessBuilder::new().build().await;
-        h.send(Command::StartRecording(Mode::Clipboard)).await;
-        assert_eq!(h.phase(), Phase::Recording);
-        h.send(Command::Cancel).await;
-        assert_eq!(h.phase(), Phase::Idle);
-        // No transcription happened; a cancelled diagnostic row may exist but
-        // last_session_id is NOT bumped (cancelled is not correction-eligible).
-        assert!(h.state().last_session_id.is_none());
-        let rows = h.store.list_history(None, 10, 0).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].session.status, SessionStatus::Cancelled);
+        for dismiss in [Command::Cancel, Command::QuitConfirmed] {
+            let mut h = HarnessBuilder::new().build().await;
+            h.send(Command::StartRecording(Mode::Clipboard)).await;
+            h.supply(250);
+            h.actor.recording_tick().await;
+            h.supply(50);
+            h.send(dismiss).await;
+            assert_eq!(h.phase(), Phase::Idle);
+            assert!(h.state().last_session_id.is_none());
+            let rows = h.store.list_history(None, 10, 0).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].session.status, SessionStatus::Cancelled);
+            assert_eq!(rows[0].session.duration_ms, 300);
+        }
+    }
+
+    #[tokio::test]
+    async fn dismiss_accidental_recording_skips_history() {
+        for dismiss in [Command::Cancel, Command::QuitConfirmed] {
+            let mut h = HarnessBuilder::new().build().await;
+            h.send(Command::StartRecording(Mode::Clipboard)).await;
+            h.supply(299);
+            h.send(dismiss).await;
+            assert!(h.store.list_history(None, 10, 0).await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -2801,6 +2827,128 @@ mod tests {
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].status, AttemptStatus::CleanupFailed);
         assert_eq!(h.state().last_session_id, Some(sid));
+    }
+
+    async fn open_seeded_correction() -> (Harness, i64) {
+        let mut h = HarnessBuilder::new().build().await;
+        let sid = seed_ok_session(&h.store).await;
+        h.actor.state.last_session_id = Some(sid);
+        h.send(Command::CorrectLast).await;
+        (h, sid)
+    }
+
+    #[tokio::test]
+    async fn dismiss_dictated_correction_preserves_open_attempt() {
+        for dismiss in [Command::Cancel, Command::QuitConfirmed] {
+            let (mut h, sid) = open_seeded_correction().await;
+            h.dictate_clip(800).await;
+            h.send(dismiss).await;
+
+            assert_eq!(h.phase(), Phase::Idle);
+            let attempts = h.store.list_correction_attempts(sid).await.unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].status, AttemptStatus::Cancelled);
+            assert_eq!(attempts[0].instructions_source, AttemptSource::Dictated);
+            assert_eq!(attempts[0].instructions.as_deref(), Some("hello world"));
+            assert_eq!(h.state().last_session_id, Some(sid));
+            assert!(h.clipboard_last().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_dictation_completes_one_attempt() {
+        let combined = "hello world and goodbye";
+        for (finish, status) in [
+            (Command::QuitConfirmed, AttemptStatus::Cancelled),
+            (
+                Command::SubmitCorrection {
+                    instructions: combined.into(),
+                },
+                AttemptStatus::Ok,
+            ),
+        ] {
+            let (mut h, sid) = open_seeded_correction().await;
+            h.send(Command::StartDictateInstructions).await;
+            let started_at = h
+                .actor
+                .correction
+                .as_ref()
+                .unwrap()
+                .attempt_started_at
+                .unwrap();
+            h.supply(800);
+            h.send(Command::StopDictateInstructions).await;
+            h.actor.backends.transcription = Arc::new(FakeTranscriber::returning("and goodbye"));
+            h.dictate_clip(800).await;
+            h.send(finish).await;
+
+            let attempts = h.store.list_correction_attempts(sid).await.unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].status, status);
+            assert_eq!(attempts[0].started_at, started_at);
+            assert_eq!(attempts[0].instructions_source, AttemptSource::Dictated);
+            assert_eq!(attempts[0].instructions.as_deref(), Some(combined));
+        }
+    }
+
+    #[tokio::test]
+    async fn short_additional_dictation_keeps_the_pending_attempt() {
+        let (mut h, sid) = open_seeded_correction().await;
+        h.dictate_clip(800).await;
+        let started_at = h
+            .actor
+            .correction
+            .as_ref()
+            .unwrap()
+            .attempt_started_at
+            .unwrap();
+        h.dictate_clip(299).await;
+        h.send(Command::Cancel).await;
+
+        let attempts = h.store.list_correction_attempts(sid).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, AttemptStatus::Cancelled);
+        assert_eq!(attempts[0].started_at, started_at);
+        assert_eq!(attempts[0].instructions.as_deref(), Some("hello world"));
+    }
+
+    #[tokio::test]
+    async fn failed_additional_dictation_keeps_the_previous_text_in_history() {
+        for expected in [AttemptStatus::TranscribeFailed, AttemptStatus::Cancelled] {
+            let (mut h, sid) = open_seeded_correction().await;
+            h.dictate_clip(800).await;
+            h.send(Command::StartDictateInstructions).await;
+            h.supply(800);
+            if expected == AttemptStatus::Cancelled {
+                h.actor.backends.transcription = Arc::new(BlockingTranscriber);
+                h.queue(Command::Cancel);
+            } else {
+                h.actor.backends.transcription = Arc::new(FakeTranscriber::failing("offline"));
+            }
+            h.send(Command::StopDictateInstructions).await;
+            h.send(Command::Cancel).await;
+
+            let attempts = h.store.list_correction_attempts(sid).await.unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].status, expected);
+            assert_eq!(attempts[0].instructions.as_deref(), Some("hello world"));
+        }
+    }
+
+    #[tokio::test]
+    async fn quit_while_recording_another_instruction_clip_cancels_once() {
+        let (mut h, sid) = open_seeded_correction().await;
+        h.dictate_clip(800).await;
+        h.send(Command::StartDictateInstructions).await;
+        h.send(Command::QuitConfirmed).await;
+        let attempts = h.store.list_correction_attempts(sid).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, AttemptStatus::Cancelled);
+        assert_eq!(
+            attempts[0].instructions_source,
+            AttemptSource::DictatedAborted
+        );
+        assert_eq!(attempts[0].instructions.as_deref(), Some("hello world"));
     }
 
     #[tokio::test]

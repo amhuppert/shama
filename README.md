@@ -74,8 +74,9 @@ cargo build --release    # optimized single binary (LTO, stripped)
 
 The workspace must stay green (`cargo build` + `cargo test`). Unit tests are
 colocated in each module behind `#[cfg(test)]`; cross-module integration tests
-live in `tests/` (history bootstrap/wipe, prompt-vector parity, the `serve`
-HTTP suite, and the headless record→transcribe→clean pipeline trace).
+live in `tests/` (history bootstrap/wipe, prompt-vector parity, and a headless
+trace of HTTP dictation beside the actor). `tests/live_*.rs` call OpenAI and
+Claude for real and run only with `-- --ignored`.
 
 ## Install (global)
 
@@ -207,11 +208,18 @@ projects can be added/removed without a restart (`registry.poll_interval_ms`).
 
 ## HTTP `serve` API (FR-G10)
 
-Enabled by default on `127.0.0.1:7880` (`settings.toml` `[serve]`). It funnels
-every request through the same state-actor as the hotkeys, so exactly one audio
-pipeline runs at a time. `POST /transcribe` (multipart `audio` WAV + optional
-`projectPath`) returns `{ rawText, cleanText, status, sessionId, historySaved }`;
-`GET /health` returns `{ status, version, activeJob }`.
+Enabled by default on `127.0.0.1:7880` (`settings.toml` `[serve]`). Other local
+apps use it to dictate into their own text fields. A client posts the recording
+together with a description of the field, and gets back text shaped for it.
+Requests run beside the hotkeys and do not touch the clipboard. See
+[`SERVE_API.md`](SERVE_API.md).
+
+To develop a client without disturbing an installed Shama, run the API alone,
+with temporary history, on another port:
+
+```sh
+cargo run --example serve -- 7881
+```
 
 ## Manual release checklist
 

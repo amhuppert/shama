@@ -6,14 +6,17 @@
 
 pub mod commands;
 pub mod events;
+pub mod field;
 pub mod ids;
 pub mod job;
 pub mod prompt;
 pub mod snapshot;
+pub mod speech;
 pub mod state;
 
-pub use commands::{Command, ServeStatus, ServeTranscribe, ServeTranscribeResponse};
+pub use commands::Command;
 pub use events::{ErrorLevel, UiEvent, UI_EVENT_CHANNEL_CAPACITY};
+pub use field::{Field, FieldContext, FieldFormat, Surrounding};
 pub use ids::{HotkeyId, HotkeySource, JobId, Mode, ProjectId, SessionId};
 pub use job::RecordingJob;
 pub use prompt::PersistedPromptInputs;

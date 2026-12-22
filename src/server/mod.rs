@@ -1,26 +1,26 @@
-//! In-process HTTP server (FR-G10) — the TS `serve` API replacement.
+//! In-process HTTP server (FR-G10): dictation for other local apps.
 //!
-//! The server runs on the **same** Tokio runtime as the [`StateActor`] and the
-//! global hotkeys; there is no second process and no daemon/UI IPC (FR-G10.1).
-//! Every request funnels through the actor's `mpsc::Sender<Command>` exactly
-//! like a hotkey press, so **exactly one audio pipeline runs at a time** across
-//! hotkey / shell / serve inputs (FR-G10.2): a request that arrives while a
-//! pipeline is active is rejected with `409 Conflict`.
+//! The server runs on the same Tokio runtime as the
+//! [`StateActor`](crate::actor::StateActor); there is no second process
+//! (FR-G10.1). Requests go to [`FieldDictation`], not through the actor, so
+//! several may run at once and none of them block the hotkeys (FR-G10.2).
 //!
 //! # Endpoints (FR-G10.3)
-//! - `POST /transcribe` — multipart (`audio` required; `projectPath`
-//!   optional). On success returns the **GUI** shape `{ rawText, cleanText,
-//!   status, sessionId, historySaved }` — intentionally *not* the legacy `{ text }`. Errors:
-//!   `400` (missing/invalid audio), `409` (concurrent attempt), `5xx`
-//!   (pipeline failure → `{ error, status }`).
-//! - `GET /health` — `200 { status, version, activeJob }` (additive-compatible
-//!   with the TS `{ status, version }`).
+//! - `POST /transcribe` — multipart: `audio` (required), `projectPath`, and
+//!   `request` (JSON [`FieldContext`]). Returns `{ rawText, cleanText, status,
+//!   sessionId, historySaved }`. A client that sends `Accept:
+//!   application/x-ndjson` gets the transcript as its own line before cleanup
+//!   starts. Errors: `400` (bad form), `503` (no API key), `500` (transcription
+//!   failed → `{ error, status }`).
+//! - `GET /health` — `200 { status, version, apiVersion, ready, reason, activeJob }`.
 //! - `OPTIONS *` — CORS preflight (`204`, headers per FR-G10.3).
+//!
+//! Closing the connection abandons the request: axum drops the handler, and with
+//! it the OpenAI request or the Claude process.
 //!
 //! # CORS / security (FR-G10.4 / FR-G10.4.a)
 //! Loopback bind by default; wildcard CORS by default (or `serve.cors_allow_origin`);
-//! no auth, no rate limiting — a deliberate v1 compatibility trade-off so existing
-//! local `serve` clients keep working.
+//! no auth, no rate limiting — a deliberate v1 trade-off for local clients.
 //!
 //! # Payload ownership
 //! Bounded upload bytes move directly into the pipeline; no spool file is created.
@@ -33,26 +33,39 @@
 //! [`BindDiagnostic::LegacyTsServe`] so the Fix-dependencies panel can offer to
 //! stop the legacy process rather than show a generic error.
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::body::{Body, Bytes};
 use axum::extract::{multipart::MultipartRejection, Multipart, State};
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use futures_util::{stream, StreamExt};
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::watch;
 
 use crate::audio::UploadFormat;
 use crate::config::ServeSettings;
-use crate::domain::commands::ServeError;
-use crate::domain::commands::{Command, ServeStatus, ServeTranscribe, ServeTranscribeResponse};
-use crate::domain::state::AppState;
+use crate::dictation::{Dictation, DictationRequest, DictationStatus, FieldDictation};
+use crate::domain::field::FieldContext;
+use crate::domain::state::{AppState, Health};
+use crate::error::AppError;
 
 /// The crate version reported by `GET /health` (`version` field). Sourced from
 /// the build-time `CARGO_PKG_VERSION` so it tracks `Cargo.toml`.
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The HTTP contract's version, reported as `apiVersion`. Clients compare this
+/// instead of the crate version to learn whether `request` is understood.
+pub const API_VERSION: u32 = 2;
+
+/// Shown to the person whose dictation cannot start.
+const NEEDS_API_KEY: &str = "Shama needs an OpenAI API key. Add one in its Setup window.";
+
+const NDJSON: &str = "application/x-ndjson";
 
 /// Maximum accepted `POST /transcribe` request-body size (64 MiB).
 ///
@@ -68,18 +81,19 @@ pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// OOM/DoS protection for the unauthenticated loopback API (NFR-G8).
 pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Largest accepted `request` field. Everything in it is read by Claude before
+/// the first word comes back, so a client that sends more has a bug.
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
 // ---------------------------------------------------------------------------
 // Router state (DI seam) — cloned per request by axum.
 // ---------------------------------------------------------------------------
 
-/// Shared state injected into every handler. Holds the actor command sender
-/// (the single funnel, FR-G10.2), a `watch` receiver for the live phase
-/// (`/health.activeJob`), and resolved server options.
+/// Shared state injected into every handler.
 #[derive(Clone)]
 pub struct ServerState {
-    /// The only way to drive the pipeline — same channel hotkeys use.
-    command_tx: mpsc::Sender<Command>,
-    /// Latest published [`AppState`] (for `activeJob` reporting).
+    dictation: FieldDictation,
+    /// Latest published [`AppState`], for readiness and `activeJob`.
     state_rx: watch::Receiver<AppState>,
     /// `Access-Control-Allow-Origin` value (wildcard or configured).
     cors_origin: Arc<str>,
@@ -89,19 +103,22 @@ pub struct ServerState {
 }
 
 impl ServerState {
-    /// Build the router state from the actor's command sender + state receiver
-    /// and the `[serve]` config.
     pub fn new(
-        command_tx: mpsc::Sender<Command>,
+        dictation: FieldDictation,
         state_rx: watch::Receiver<AppState>,
         serve: &ServeSettings,
     ) -> Self {
         ServerState {
-            command_tx,
+            dictation,
             state_rx,
             cors_origin: Arc::from(serve.cors_allow_origin.as_str()),
             verbose_logging: serve.verbose_logging,
         }
+    }
+
+    /// Why a dictation would fail before it starts, if it would.
+    fn not_ready(&self) -> Option<&'static str> {
+        (self.state_rx.borrow().health == Health::Setup).then_some(NEEDS_API_KEY)
     }
 }
 
@@ -220,22 +237,21 @@ fn apply_cors(mut resp: Response, origin: &str) -> Response {
 // GET /health
 // ---------------------------------------------------------------------------
 
-/// `GET /health` → `200 { status, version, activeJob }` (FR-G10.3 / §16.4.1/1).
-/// `activeJob` is the current busy phase's display name, or `null` when idle.
+/// `GET /health` (FR-G10.3 / §16.4.1/1). `ready` says whether a dictation could
+/// succeed and `reason` says why not. `activeJob` is the hotkey pipeline's busy
+/// phase, or `null`; it does not affect readiness.
 async fn handle_health(State(st): State<ServerState>) -> Response {
     let phase = st.state_rx.borrow().phase.clone();
-    let active_job = if phase.is_busy() {
-        serde_json::Value::String(display_state(&phase).to_string())
-    } else {
-        serde_json::Value::Null
-    };
-    let body = json!({
+    let reason = st.not_ready();
+    Json(json!({
         "status": "ok",
         "version": SERVER_VERSION,
-        "activeJob": active_job,
-    });
-    // CORS headers are added by the `cors_layer` middleware for every response.
-    (StatusCode::OK, Json(body)).into_response()
+        "apiVersion": API_VERSION,
+        "ready": reason.is_none(),
+        "reason": reason,
+        "activeJob": phase.is_busy().then(|| display_state(&phase)),
+    }))
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -252,164 +268,156 @@ async fn handle_fallback() -> Response {
 // POST /transcribe
 // ---------------------------------------------------------------------------
 
-/// `POST /transcribe` — the full FR-G10.3 surface. Parses the multipart form,
-/// moves the bounded audio buffer into a
-/// [`Command::ServeTranscribe`], and maps the pipeline result
-/// (or 409 conflict / 5xx failure) to the HTTP response.
+/// `POST /transcribe` — the full FR-G10.3 surface.
 async fn handle_transcribe(
     State(st): State<ServerState>,
+    headers: HeaderMap,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Response {
-    let mut multipart = match multipart {
-        Ok(multipart) => multipart,
+    let form = match multipart {
+        Ok(multipart) => read_form(multipart).await,
         Err(e) => return error_response(e.status(), &e.body_text(), None),
     };
-    // --- Parse multipart: `audio` (required) + `projectPath` + `context`. ---
-    let mut audio_bytes: Option<Vec<u8>> = None;
-    let mut audio_format = UploadFormat::wav();
-    let mut project_path: Option<String> = None;
-    let mut context: Option<String> = None;
-
-    loop {
-        match multipart.next_field().await {
-            Ok(Some(field)) => {
-                let name = field.name().map(str::to_owned);
-                match name.as_deref() {
-                    Some("audio") => {
-                        let filename = field.file_name().map(str::to_owned);
-                        let content_type = field.content_type().map(str::to_owned);
-                        let format =
-                            UploadFormat::from_upload(filename.as_deref(), content_type.as_deref());
-                        match field.bytes().await {
-                            Ok(b) => {
-                                audio_bytes = Some(b.to_vec());
-                                audio_format = format;
-                            }
-                            Err(e) => {
-                                return error_response(
-                                    StatusCode::BAD_REQUEST,
-                                    &format!("invalid audio field: {e}"),
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                    Some("projectPath") => {
-                        if let Ok(t) = field.text().await {
-                            let t = t.trim().to_string();
-                            if !t.is_empty() {
-                                project_path = Some(t);
-                            }
-                        }
-                    }
-                    Some("context") => {
-                        // FR-G10.3 TS-`serve` parity: a blank/whitespace-only
-                        // `context` is treated as absent (TS `context.trim() ?
-                        // context : undefined`); otherwise the ORIGINAL untrimmed
-                        // value is preserved as the file-mode prior document.
-                        if let Ok(t) = field.text().await {
-                            if !t.trim().is_empty() {
-                                context = Some(t);
-                            }
-                        }
-                    }
-                    // Other unknown fields are ignored — the body must still be
-                    // drained, which `next_field` does.
-                    _ => {
-                        let _ = field.bytes().await;
-                    }
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("malformed multipart body: {e}"),
-                    None,
-                );
-            }
-        }
-    }
-
-    // FR-G10.3 / §16.4.1/3: missing audio → 400, no session row written.
-    let Some(audio) = audio_bytes else {
-        return error_response(StatusCode::BAD_REQUEST, "Missing audio file", None);
+    let request = match form {
+        Ok(request) => request,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message, None),
     };
-
-    let (reply_tx, reply_rx) = oneshot::channel();
-    let cmd = Command::ServeTranscribe(ServeTranscribe {
-        audio,
-        audio_format,
-        project_path,
-        context,
-        reply: reply_tx,
-    });
-    if st.command_tx.send(cmd).await.is_err() {
-        // Actor gone (shutting down).
+    if let Some(reason) = st.not_ready() {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            "server shutting down",
+            reason,
             Some("transcribe_failed"),
         );
     }
 
-    let resp = match reply_rx.await {
-        Ok(Ok(ok)) => success_response(ok),
-        Ok(Err(err)) => map_actor_error(err),
-        Err(_) => {
-            // The actor dropped the reply without sending (e.g. shutdown
-            // mid-flight). Treat as a pipeline failure.
-            error_response(
+    let streaming = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains(NDJSON));
+
+    let dictation = st.dictation;
+    let transcript = match dictation.listen(request).await {
+        Ok(Some(transcript)) => transcript,
+        Ok(None) if streaming => return ndjson(stream::iter([no_speech_body()])),
+        Ok(None) => return Json(no_speech_body()).into_response(),
+        Err(error) => {
+            let message = match error {
+                AppError::Transcription(message) => message,
+                other => other.to_string(),
+            };
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "pipeline ended without a result",
+                &message,
                 Some("transcribe_failed"),
-            )
+            );
         }
     };
-    resp
+
+    if !streaming {
+        return Json(result_body(dictation.write(transcript).await)).into_response();
+    }
+    let heard = json!({ "type": "transcript", "rawText": transcript.raw_text() });
+    ndjson(stream::iter([heard]).chain(stream::once(async move {
+        result_body(dictation.write(transcript).await)
+    })))
+}
+
+/// Read the multipart form, or say what is wrong with it.
+async fn read_form(mut multipart: Multipart) -> Result<DictationRequest, String> {
+    let mut audio: Option<(Vec<u8>, UploadFormat)> = None;
+    let mut project_path = None;
+    let mut field = None;
+
+    while let Some(part) = multipart
+        .next_field()
+        .await
+        .map_err(|e| format!("malformed multipart body: {e}"))?
+    {
+        let name = part.name().unwrap_or_default().to_owned();
+        match name.as_str() {
+            "audio" => {
+                let format = UploadFormat::from_upload(part.file_name(), part.content_type());
+                let bytes = part
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("invalid audio field: {e}"))?;
+                audio = Some((bytes.to_vec(), format));
+            }
+            "projectPath" => {
+                let path = part
+                    .text()
+                    .await
+                    .map_err(|e| format!("invalid projectPath field: {e}"))?;
+                project_path = Some(path.trim().to_owned()).filter(|p| !p.is_empty());
+            }
+            "request" => {
+                let json = part
+                    .text()
+                    .await
+                    .map_err(|e| format!("invalid request field: {e}"))?;
+                if json.len() > MAX_REQUEST_BYTES {
+                    return Err(format!(
+                        "invalid request field: {} bytes, the limit is {MAX_REQUEST_BYTES}",
+                        json.len()
+                    ));
+                }
+                field = Some(
+                    FieldContext::from_json(&json)
+                        .map_err(|e| format!("invalid request field: {e}"))?,
+                );
+            }
+            _ => {} // Dropping an unread part skips it.
+        }
+    }
+
+    // §16.4.1/3: missing audio → 400, no session row written.
+    let (audio, audio_format) = audio.ok_or("Missing audio file")?;
+    Ok(DictationRequest {
+        audio,
+        audio_format,
+        project_path,
+        field,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Response mapping.
 // ---------------------------------------------------------------------------
 
-/// `200 { rawText, cleanText, status, sessionId, historySaved }` (FR-G10.3 success shape).
+/// The finished text (FR-G10.3 success shape).
 /// Intentionally omits the legacy `text` field (§16.4.1/4).
-fn success_response(ok: ServeTranscribeResponse) -> Response {
-    let status = match ok.status {
-        ServeStatus::Ok => "ok",
-        ServeStatus::CleanupFallback => "cleanup_fallback",
-    };
-    let body = json!({
-        "rawText": ok.raw_text,
-        "cleanText": ok.clean_text,
-        "status": status,
-        "sessionId": ok.session_id,
-        "historySaved": ok.session_id.is_some(),
-    });
-    (StatusCode::OK, Json(body)).into_response()
+fn result_body(done: Dictation) -> serde_json::Value {
+    json!({
+        "type": "result",
+        "rawText": done.raw_text,
+        "cleanText": done.clean_text,
+        "status": match done.status {
+            DictationStatus::Ok => "ok",
+            DictationStatus::CleanupFallback => "cleanup_fallback",
+        },
+        "sessionId": done.session_id,
+        "historySaved": done.session_id.is_some(),
+    })
 }
 
-/// Exhaustive mapping from the actor's typed failure to the HTTP contract.
-fn map_actor_error(err: ServeError) -> Response {
-    let message = err.to_string();
-    match err {
-        ServeError::Busy(phase) => (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": message, "state": display_state(&phase) })),
-        )
-            .into_response(),
-        ServeError::Transcription(message) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &message,
-            Some("transcribe_failed"),
-        ),
-        ServeError::Unavailable(message) => error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &message,
-            Some("transcribe_failed"),
-        ),
-    }
+/// The clip held no speech, so there is nothing to insert and nothing to record.
+fn no_speech_body() -> serde_json::Value {
+    json!({
+        "type": "result",
+        "rawText": "",
+        "cleanText": "",
+        "status": "no_speech",
+        "sessionId": null,
+        "historySaved": false,
+    })
+}
+
+/// Send each value as its own line, as soon as it is ready.
+fn ndjson(lines: impl stream::Stream<Item = serde_json::Value> + Send + 'static) -> Response {
+    let body = Body::from_stream(
+        lines.map(|line| Ok::<Bytes, Infallible>(Bytes::from(format!("{line}\n")))),
+    );
+    ([(header::CONTENT_TYPE, NDJSON)], body).into_response()
 }
 
 /// Build an error response. `status_kind` is `Some` for `POST /transcribe`
@@ -423,8 +431,8 @@ fn error_response(code: StatusCode, message: &str, status_kind: Option<&str>) ->
     (code, Json(body)).into_response()
 }
 
-/// Display form of a busy phase for the `409 state` / `health.activeJob` fields
-/// (spec shows `"Transcribing"`). Idle/awaiting collapse to `"Idle"` defensively
+/// Display form of a busy phase for `health.activeJob` (spec shows
+/// `"Transcribing"`). Idle/awaiting collapse to `"Idle"` defensively
 /// (the server never reports those as an active job).
 fn display_state(phase: &crate::domain::state::Phase) -> &'static str {
     use crate::domain::state::Phase;
@@ -597,37 +605,30 @@ pub async fn serve(listener: tokio::net::TcpListener, state: ServerState) -> std
 }
 
 // ===========================================================================
-// §16.4.1 `serve` HTTP API compatibility tests (all 12 cases).
+// §16.4.1 `serve` HTTP API tests.
 //
-// The in-process server runs against the PRODUCTION StateActor (spawned on the
-// Tokio runtime) with MOCKED TranscriptionBackend + CleanupBackend (Fake*), so
-// HTTP-layer behavior is decoupled from real OpenAI/Claude. We bind an ephemeral
+// The in-process server runs the PRODUCTION FieldDictation with MOCKED
+// TranscriptionBackend + CleanupBackend (Fake*), so HTTP-layer behavior is
+// decoupled from real OpenAI/Claude. We bind an ephemeral
 // loopback port, drive real HTTP via reqwest, and assert the durable rows in the
 // shared HistoryStore.
 // ===========================================================================
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::{ActorBackends, ActorHandles, SnapshotResolver, StateActor};
-    use crate::audio::UploadFormat;
     use crate::backends::{
-        AudioBytes, CleanupBackend, FakeCleanup, FakeTranscriber, RawTranscript,
+        AudioBytes, CleanupBackend, FakeCleanup, FakeTranscriber, PreparedCleanup, RawTranscript,
         TranscriptionBackend, TranscriptionContext,
     };
     use crate::config::AppConfig;
-    use crate::domain::commands::Command;
-    use crate::domain::ids::{Mode, ProjectId};
+    use crate::dictation::test_support::{service, temp_store, SpyResolver};
     use crate::domain::snapshot::RecordingConfigSnapshot;
-    use crate::domain::state::{AppState, Phase};
-    use crate::error::{AppError, Result};
+    use crate::error::Result;
     use crate::history::models::{SessionMode, SessionStatus};
-    use crate::history::store::NoopWipeNotifier;
     use crate::history::HistoryStore;
-    use crate::platform::{
-        ClipboardBackend, FeedbackSoundBackend, FeedbackSoundEvent, NoticeLevel,
-        NotificationBackend,
-    };
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
     // Extra imports for the live-resolver context cases (below): the production
@@ -638,77 +639,50 @@ mod tests {
     use crate::projects::ValidProject;
     use std::path::{Path, PathBuf};
 
-    // ---- platform fakes (mirror the actor's, kept local to this module) ----
-
+    /// Signals when a stage starts, and again when its future is dropped before
+    /// finishing, which is how both real backends learn to stop.
     #[derive(Default)]
-    struct RecordingClipboard {
-        last: Mutex<Option<String>>,
+    struct Stalled {
+        entered: Notify,
+        abandoned: Arc<Notify>,
     }
-    impl ClipboardBackend for RecordingClipboard {
-        fn set_text(&self, s: &str) -> Result<()> {
-            *self.last.lock().unwrap() = Some(s.to_string());
-            Ok(())
+    impl Stalled {
+        async fn stall(&self) {
+            struct OnDrop(Arc<Notify>);
+            impl Drop for OnDrop {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _guard = OnDrop(self.abandoned.clone());
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
         }
-    }
-
-    #[derive(Default)]
-    struct RecordingNotifier {
-        messages: Mutex<Vec<(NoticeLevel, String)>>,
-    }
-    impl NotificationBackend for RecordingNotifier {
-        fn notify(&self, level: NoticeLevel, _t: &str, body: &str) {
-            self.messages
-                .lock()
-                .unwrap()
-                .push((level, body.to_string()));
-        }
-    }
-
-    #[derive(Default)]
-    struct NoopSound;
-    impl FeedbackSoundBackend for NoopSound {
-        fn play(&self, _e: FeedbackSoundEvent, _beep: bool) {}
-    }
-
-    /// A resolver that records the `serve_project_path` it was asked to resolve,
-    /// and returns a snapshot tagged with that path (so §16.4.1/10 can assert
-    /// per-request resolution + project_id NULL for an unregistered path).
-    #[derive(Default)]
-    struct SpyResolver {
-        seen_serve_path: Mutex<Option<Option<String>>>,
-    }
-    impl SnapshotResolver for SpyResolver {
-        fn resolve(
-            &self,
-            _active: Option<&ProjectId>,
-            serve_path: Option<&str>,
-        ) -> (RecordingConfigSnapshot, Vec<String>) {
-            *self.seen_serve_path.lock().unwrap() = Some(serve_path.map(str::to_string));
-            let snap = RecordingConfigSnapshot {
-                voice_json_path: serve_path.map(|p| format!("{p}/voice.json")),
-                ..Default::default()
-            };
-            (snap, Vec::new())
-        }
-    }
-
-    /// A transcriber that blocks until its cancel token fires — keeps the actor
-    /// in `Transcribing` so the 409 / hotkey-busy cases (7, 8) are deterministic.
-    struct BlockingTranscriber {
-        entered: Arc<tokio::sync::Notify>,
     }
     #[async_trait::async_trait]
-    impl TranscriptionBackend for BlockingTranscriber {
+    impl TranscriptionBackend for Stalled {
         async fn transcribe(
             &self,
             _a: AudioBytes,
             _c: &TranscriptionContext<'_>,
-            cancel: CancellationToken,
+            _cancel: CancellationToken,
         ) -> Result<RawTranscript> {
-            self.entered.notify_one();
-            cancel.cancelled().await;
-            Err(AppError::Cancelled)
+            self.stall().await;
+            unreachable!()
         }
+    }
+    #[async_trait::async_trait]
+    impl CleanupBackend for Stalled {
+        async fn clean(&self, _: &PreparedCleanup, _cancel: CancellationToken) -> Result<String> {
+            self.stall().await;
+            unreachable!()
+        }
+    }
+
+    async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(3), future)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
     }
 
     #[derive(Default)]
@@ -728,22 +702,29 @@ mod tests {
         }
     }
 
-    // ---- a running-actor harness (server tests need the spawned run loop) ----
-
     struct Server {
         base: String,
         store: HistoryStore,
-        command_tx: mpsc::Sender<Command>,
-        notifier: Arc<RecordingNotifier>,
         resolver: Arc<SpyResolver>,
-        /// Owns the tempdir for the spawned actor/server task lifetime.
         _tmp: tempfile::TempDir,
-        _state_rx: watch::Receiver<AppState>,
+        _state_tx: watch::Sender<AppState>,
     }
 
     struct ServerBuilder {
         transcription: Arc<dyn TranscriptionBackend>,
         cleanup: Arc<dyn CleanupBackend>,
+        state: AppState,
+    }
+
+    /// Serve on an ephemeral loopback port and return the base URL.
+    async fn start_http(dictation: FieldDictation, state_rx: watch::Receiver<AppState>) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0u16))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = ServerState::new(dictation, state_rx, &ServeSettings::default());
+        tokio::spawn(super::serve(listener, st));
+        format!("http://{addr}")
     }
 
     impl ServerBuilder {
@@ -751,6 +732,7 @@ mod tests {
             ServerBuilder {
                 transcription: Arc::new(FakeTranscriber::returning("hello world")),
                 cleanup: Arc::new(FakeCleanup::returning(Ok("Hello, world.".into()))),
+                state: AppState::default(),
             }
         }
         fn transcription(mut self, t: Arc<dyn TranscriptionBackend>) -> Self {
@@ -761,65 +743,23 @@ mod tests {
             self.cleanup = c;
             self
         }
+        fn health(mut self, health: Health) -> Self {
+            self.state.health = health;
+            self
+        }
 
         async fn start(self) -> Server {
-            // Real store on a tempdir.
-            let tmp = tempfile::tempdir().unwrap();
-            let db = tmp.path().join("history.sqlite");
-            let wal = tmp.path().join("history.sqlite-wal");
-            let shm = tmp.path().join("history.sqlite-shm");
-            let store = HistoryStore::open_at(db, wal, shm, Arc::new(NoopWipeNotifier))
-                .await
-                .unwrap()
-                .0;
-
-            let notifier = Arc::new(RecordingNotifier::default());
+            let (store, tmp) = temp_store().await;
             let resolver = Arc::new(SpyResolver::default());
-            let backends = ActorBackends {
-                transcription: self.transcription,
-                cleanup: self.cleanup,
-                clipboard: Arc::new(RecordingClipboard::default()),
-                notification: notifier.clone(),
-                feedback: Arc::new(NoopSound),
-                snapshot_resolver: resolver.clone(),
-                audio_capture: Arc::new(
-                    crate::audio::capture::test_support::FakeCapture::failing_open(
-                        "unexpected microphone request",
-                    ),
-                ), // serve supplies pre-formed encoded audio
-            };
-            let (actor, handles): (StateActor, ActorHandles) = StateActor::new(
-                backends,
-                store.clone(),
-                AppConfig::default(),
-                AppState::default(),
-            );
-            let command_tx = handles.command_tx.clone();
-            let state_rx = handles.state_rx.clone();
-            // Spawn the real run loop on the Tokio runtime.
-            tokio::spawn(actor.run());
-
-            // The running-server harness binds an ephemeral port directly (the
-            // `serve.enabled = false` short-circuit is covered separately in
-            // case 11 via `bind`), so this config is always enabled.
-            let serve_cfg = ServeSettings::default();
-            let st = ServerState::new(command_tx.clone(), state_rx.clone(), &serve_cfg);
-
-            // Bind an ephemeral loopback port and serve.
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0u16))
-                .await
-                .unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(super::serve(listener, st));
-
+            let mut dictation = service(self.transcription, self.cleanup, store.clone());
+            dictation.snapshot_resolver = resolver.clone();
+            let (state_tx, state_rx) = watch::channel(self.state);
             Server {
-                base: format!("http://{addr}"),
+                base: start_http(dictation, state_rx).await,
                 store,
-                command_tx,
-                notifier,
                 resolver,
                 _tmp: tmp,
-                _state_rx: state_rx,
+                _state_tx: state_tx,
             }
         }
     }
@@ -829,6 +769,14 @@ mod tests {
             reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
+                .unwrap()
+        }
+        async fn post(&self, form: reqwest::multipart::Form) -> reqwest::Response {
+            Self::client()
+                .post(format!("{}/transcribe", self.base))
+                .multipart(form)
+                .send()
+                .await
                 .unwrap()
         }
         /// Count sessions persisted (newest-first list, generous limit).
@@ -930,9 +878,33 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["status"], "ok");
         assert_eq!(body["version"], SERVER_VERSION);
+        assert_eq!(body["apiVersion"], API_VERSION);
+        assert_eq!(body["ready"], true);
+        assert!(body["reason"].is_null());
         assert!(body["activeJob"].is_null());
         // It is NOT the legacy shape (has activeJob).
         assert!(!is_legacy_health_shape(&body));
+    }
+
+    #[tokio::test]
+    async fn missing_api_key_is_reported_before_and_after_recording() {
+        let srv = ServerBuilder::new().health(Health::Setup).start().await;
+        let health: serde_json::Value = Server::client()
+            .get(format!("{}/health", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["ready"], false);
+        assert_eq!(health["reason"], NEEDS_API_KEY);
+
+        let resp = srv.post(Server::audio_form(None)).await;
+        assert_eq!(resp.status(), 503);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], NEEDS_API_KEY);
+        assert_eq!(srv.session_count().await, 0);
     }
 
     // =====================================================================
@@ -1025,63 +997,161 @@ mod tests {
     }
 
     // =====================================================================
-    // FR-G10.3 TS-`serve` parity: the `context` form field drives file-mode
-    // cleanup; a blank/whitespace-only value normalizes to absent (normal mode).
-    // Asserted on the durable `prompt_inputs_json` (the backend re-derives the
-    // same selection), so it holds even with the mocked cleanup backend.
+    // FR-G10.3: the `request` form field describes the text field.
     // =====================================================================
-    async fn persisted_prompt_inputs(
-        srv: &Server,
-        sid: i64,
-    ) -> crate::domain::prompt::PersistedPromptInputs {
-        let session = srv.store.get_session(sid).await.unwrap().unwrap();
-        serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap()
+    const TITLE_REQUEST: &str = r#"{
+        "field": {"label": "Session name", "format": "title"},
+        "before": "Fix ",
+        "surroundings": [{"label": "Last message", "text": "The retry loop is fixed."}],
+        "terms": ["auth-refresh"]
+    }"#;
+
+    #[tokio::test]
+    async fn request_field_reaches_both_models_in_the_right_places() {
+        let transcriber = Arc::new(FakeTranscriber::returning("auth token refresh"));
+        let srv = ServerBuilder::new()
+            .transcription(transcriber.clone())
+            .start()
+            .await;
+        let resp = srv
+            .post(Server::audio_form(None).text("request", TITLE_REQUEST))
+            .await;
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+
+        assert_eq!(*transcriber.last_keywords.lock().unwrap(), ["auth-refresh"]);
+        let session = srv
+            .store
+            .get_session(body["sessionId"].as_i64().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let inputs: crate::domain::prompt::PersistedPromptInputs =
+            serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap();
+        assert!(inputs.cleanup_prompt.contains("The retry loop is fixed."));
+        assert!(!inputs
+            .transcription_prompt
+            .unwrap()
+            .contains("The retry loop"));
     }
 
-    async fn post_with_context(srv: &Server, context: &str) -> i64 {
-        let part = reqwest::multipart::Part::bytes(b"RIFFfake-wav-bytes".to_vec())
-            .file_name("clip.wav")
-            .mime_str("audio/wav")
-            .unwrap();
-        let form = reqwest::multipart::Form::new()
-            .part("audio", part)
-            .text("context", context.to_string());
+    #[tokio::test]
+    async fn bad_request_fields_are_refused_before_spending_anything() {
+        let transcriber = Arc::new(FakeTranscriber::returning("unused"));
+        let srv = ServerBuilder::new()
+            .transcription(transcriber.clone())
+            .start()
+            .await;
+        let oversized = format!(
+            r#"{{"field":{{"label":"Name","format":"title"}},"before":"{}"}}"#,
+            "x".repeat(MAX_REQUEST_BYTES)
+        );
+        for bad in ["not json", r#"{"field":{"label":"Name"}}"#, &oversized] {
+            let resp = srv
+                .post(Server::audio_form(None).text("request", bad.to_string()))
+                .await;
+            assert_eq!(resp.status(), 400);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert!(body["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid request field"));
+        }
+        assert_eq!(*transcriber.last_prompt.lock().unwrap(), None);
+        assert_eq!(srv.session_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn silence_returns_no_speech_in_both_response_forms() {
+        let srv = ServerBuilder::new()
+            .transcription(Arc::new(FakeTranscriber::returning("[typing]")))
+            .start()
+            .await;
+        for accept in ["application/json", NDJSON] {
+            let resp = Server::client()
+                .post(format!("{}/transcribe", srv.base))
+                .header("accept", accept)
+                .multipart(Server::audio_form(None))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let body: serde_json::Value =
+                serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+            assert_eq!(body["status"], "no_speech");
+            assert_eq!(body["cleanText"], "");
+            assert!(body["sessionId"].is_null());
+        }
+        assert_eq!(srv.session_count().await, 0);
+    }
+
+    // =====================================================================
+    // FR-G10.3: NDJSON delivers the transcript while cleanup is still running.
+    // =====================================================================
+    async fn open_stream(srv: &Server) -> reqwest::Response {
         let resp = Server::client()
             .post(format!("{}/transcribe", srv.base))
-            .multipart(form)
+            .header("accept", NDJSON)
+            .multipart(Server::audio_form(None))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-type"], NDJSON);
+        resp
+    }
+
+    #[tokio::test]
+    async fn stream_sends_the_transcript_then_the_result() {
+        let srv = ServerBuilder::new().start().await;
+        let text = open_stream(&srv).await.text().await.unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            json!({ "type": "transcript", "rawText": "hello world" })
+        );
+        assert_eq!(lines[1]["type"], "result");
+        assert_eq!(lines[1]["cleanText"], "Hello, world.");
+        assert_eq!(lines[1]["historySaved"], true);
+    }
+
+    #[tokio::test]
+    async fn stream_transcript_does_not_wait_for_cleanup_and_hanging_up_stops_it() {
+        let cleanup = Arc::new(Stalled::default());
+        let srv = ServerBuilder::new().cleanup(cleanup.clone()).start().await;
+        let mut resp = open_stream(&srv).await;
+        let first = within("the transcript line", resp.chunk())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("hello world"));
+        within("cleanup to start", cleanup.entered.notified()).await;
+
+        drop(resp);
+        within("cleanup to stop", cleanup.abandoned.notified()).await;
+        assert_eq!(srv.session_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn stream_reports_a_failed_transcription_as_an_http_error() {
+        let srv = ServerBuilder::new()
+            .transcription(Arc::new(FakeTranscriber::failing("openai 500")))
+            .start()
+            .await;
+        let resp = Server::client()
+            .post(format!("{}/transcribe", srv.base))
+            .header("accept", NDJSON)
+            .multipart(Server::audio_form(None))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 500);
         let body: serde_json::Value = resp.json().await.unwrap();
-        body["sessionId"].as_i64().unwrap()
-    }
-
-    #[tokio::test]
-    async fn context_form_field_triggers_file_mode_cleanup() {
-        let srv = ServerBuilder::new().start().await;
-        let sid = post_with_context(&srv, "# Spec\n\nThe earlier section.").await;
-        let pi = persisted_prompt_inputs(&srv, sid).await;
-        assert_eq!(
-            pi.cleanup_system_prompt,
-            crate::prompts::file_mode::FILE_MODE_CLEANUP_SYSTEM_PROMPT
-        );
-        assert!(pi.cleanup_prompt.contains(
-            "Prior document content (continue from where this ends):\n<prior-output>\n# Spec\n\nThe earlier section.\n</prior-output>"
-        ));
-    }
-
-    #[tokio::test]
-    async fn blank_context_form_field_stays_normal_cleanup() {
-        let srv = ServerBuilder::new().start().await;
-        // Whitespace-only `context` ⇒ treated as absent (TS `context.trim()`).
-        let sid = post_with_context(&srv, "   \n\t  ").await;
-        let pi = persisted_prompt_inputs(&srv, sid).await;
-        assert_eq!(
-            pi.cleanup_system_prompt,
-            crate::prompts::CLEANUP_SYSTEM_PROMPT
-        );
-        assert!(!pi.cleanup_prompt.contains("<prior-output>"));
+        assert_eq!(body["error"], "openai 500");
     }
 
     // =====================================================================
@@ -1138,114 +1208,72 @@ mod tests {
     }
 
     // =====================================================================
-    // Case 7: POST while pipeline active → 409 { error, state:"Transcribing" }.
+    // Case 7: clips are independent — one slow request blocks nothing.
     // =====================================================================
+    struct SlowFirst {
+        stalled: Arc<Stalled>,
+        first: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl TranscriptionBackend for SlowFirst {
+        async fn transcribe(
+            &self,
+            _a: AudioBytes,
+            _c: &TranscriptionContext<'_>,
+            _cancel: CancellationToken,
+        ) -> Result<RawTranscript> {
+            if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.stalled.stall().await;
+            }
+            Ok(RawTranscript("second clip".into()))
+        }
+    }
+
     #[tokio::test]
-    async fn case07_conflict_409_while_busy() {
-        let entered = Arc::new(tokio::sync::Notify::new());
+    async fn case07_a_second_clip_does_not_wait_for_the_first() {
+        let stalled = Arc::new(Stalled::default());
         let srv = ServerBuilder::new()
-            .transcription(Arc::new(BlockingTranscriber {
-                entered: entered.clone(),
+            .transcription(Arc::new(SlowFirst {
+                stalled: stalled.clone(),
+                first: true.into(),
             }))
             .start()
             .await;
-
-        // Drive the actor into Transcribing via a hotkey-style recording on a
-        // SEPARATE channel (the command sender), with injected audio. We cannot
-        // inject audio over the channel, so we use a serve request to occupy the
-        // pipeline (it blocks in BlockingTranscriber), then fire a 2nd request.
-        let occupy = {
-            let base = srv.base.clone();
-            tokio::spawn(async move {
-                let _ = Server::client()
-                    .post(format!("{base}/transcribe"))
-                    .multipart(Server::audio_form(None))
-                    .send()
-                    .await;
-            })
-        };
-        // Wait until the transcriber is actually in-flight (Transcribing).
-        entered.notified().await;
-
-        // Second concurrent request must be refused with 409 + state.
-        let resp = Server::client()
-            .post(format!("{}/transcribe", srv.base))
-            .multipart(Server::audio_form(None))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 409);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(
-            body["error"],
-            "recording or transcription already in progress"
+        let first = tokio::spawn(
+            Server::client()
+                .post(format!("{}/transcribe", srv.base))
+                .multipart(Server::audio_form(None))
+                .send(),
         );
-        assert_eq!(body["state"], "Transcribing");
+        within("the first clip to start", stalled.entered.notified()).await;
 
-        // Only the first (still-running) pipeline exists; no 2nd session yet.
-        // Cancel the occupying pipeline so the test ends cleanly.
-        let _ = srv.command_tx.send(Command::Cancel).await;
-        let _ = occupy.await;
-        // The cancelled first pipeline writes at most one (cancelled) row; the
-        // refused second request wrote none.
-        assert!(srv.session_count().await <= 1);
+        let resp = srv.post(Server::audio_form(None)).await;
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["rawText"], "second clip");
+        first.abort();
     }
 
     // =====================================================================
-    // Case 8: hotkey rejected while serve pipeline active (§5.3 notification).
+    // Case 8: a caller that hangs up stops the work it asked for.
     // =====================================================================
     #[tokio::test]
-    async fn case08_hotkey_rejected_while_serve_active() {
-        let entered = Arc::new(tokio::sync::Notify::new());
+    async fn case08_hanging_up_stops_transcription_and_leaves_no_history() {
+        let stalled = Arc::new(Stalled::default());
         let srv = ServerBuilder::new()
-            .transcription(Arc::new(BlockingTranscriber {
-                entered: entered.clone(),
-            }))
+            .transcription(stalled.clone())
             .start()
             .await;
-        let occupy = {
-            let base = srv.base.clone();
-            tokio::spawn(async move {
-                let _ = Server::client()
-                    .post(format!("{base}/transcribe"))
-                    .multipart(Server::audio_form(None))
-                    .send()
-                    .await;
-            })
-        };
-        entered.notified().await;
-
-        // Simulate a hotkey press (StartRecording) while the serve pipeline runs.
-        srv.command_tx
-            .send(Command::StartRecording(Mode::Clipboard))
-            .await
-            .unwrap();
-        // The occupying pipeline is in `Transcribing`, so per the §5.3 table the
-        // ignored-hotkey notice is "still processing" (FR-G10.2 cites both
-        // "recording in progress"/"still processing" depending on the phase).
-        let busy_notice = |m: &str| m == "still processing" || m == "recording in progress";
-        let mut posted = false;
-        for _ in 0..100 {
-            if srv
-                .notifier
-                .messages
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(_, m)| busy_notice(m))
-            {
-                posted = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            posted,
-            "hotkey during serve pipeline must post the §5.3 busy notification"
+        let request = tokio::spawn(
+            Server::client()
+                .post(format!("{}/transcribe", srv.base))
+                .multipart(Server::audio_form(None))
+                .send(),
         );
-
-        let _ = srv.command_tx.send(Command::Cancel).await;
-        let _ = occupy.await;
+        within("transcription to start", stalled.entered.notified()).await;
+        request.abort();
+        within("transcription to stop", stalled.abandoned.notified()).await;
+        assert_eq!(srv.session_count().await, 0);
     }
 
     #[tokio::test]
@@ -1267,77 +1295,6 @@ mod tests {
         assert_eq!(body["historySaved"], false);
         assert!(body["sessionId"].is_null());
         assert_eq!(srv.session_count().await, 0);
-    }
-
-    #[tokio::test]
-    async fn cancellation_keeps_the_stage_specific_http_contract() {
-        struct BlockingCleanup(Arc<tokio::sync::Notify>);
-        #[async_trait::async_trait]
-        impl CleanupBackend for BlockingCleanup {
-            async fn clean(
-                &self,
-                _: &crate::backends::PreparedCleanup,
-                cancel: CancellationToken,
-            ) -> Result<String> {
-                self.0.notify_one();
-                cancel.cancelled().await;
-                Err(AppError::Cancelled)
-            }
-        }
-        for in_cleanup in [false, true] {
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let builder = if in_cleanup {
-                ServerBuilder::new().cleanup(Arc::new(BlockingCleanup(entered.clone())))
-            } else {
-                ServerBuilder::new().transcription(Arc::new(BlockingTranscriber {
-                    entered: entered.clone(),
-                }))
-            };
-            let srv = builder.start().await;
-            let base = srv.base.clone();
-            let pending = tokio::spawn(async move {
-                Server::client()
-                    .post(format!("{base}/transcribe"))
-                    .multipart(Server::audio_form(None))
-                    .send()
-                    .await
-                    .unwrap()
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
-                .await
-                .unwrap();
-            srv.command_tx.send(Command::Cancel).await.unwrap();
-            let response = pending.await.unwrap();
-            assert_eq!(
-                response.status().as_u16(),
-                if in_cleanup { 200 } else { 500 }
-            );
-            let body: serde_json::Value = response.json().await.unwrap();
-            assert_eq!(
-                body["status"],
-                if in_cleanup {
-                    "cleanup_fallback"
-                } else {
-                    "transcribe_failed"
-                }
-            );
-            if in_cleanup {
-                assert_eq!(body["cleanText"], "hello world");
-                assert_eq!(body["historySaved"], true);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn typed_failure_preserves_message_punctuation() {
-        let response = map_actor_error(ServeError::Transcription("service | unavailable".into()));
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"], "service | unavailable");
-        assert_eq!(body["status"], "transcribe_failed");
     }
 
     // =====================================================================
@@ -1363,7 +1320,7 @@ mod tests {
 
         // The resolver was asked to resolve the supplied serve path (not the
         // active project).
-        let seen = srv.resolver.seen_serve_path.lock().unwrap().clone();
+        let seen = srv.resolver.seen.lock().unwrap().clone();
         assert_eq!(seen, Some(Some("/some/unregistered/project".to_string())));
 
         // The persisted session has project_id = NULL but the snapshot carries
@@ -1399,57 +1356,6 @@ mod tests {
                 matches!(other, BindOutcome::Bound(_))
             ),
         }
-
-        // And hotkeys still work: build the actor WITHOUT a server and drive a
-        // command through it (proves the server being off doesn't gate the actor).
-        let tmp = tempfile::tempdir().unwrap();
-        let store = HistoryStore::open_at(
-            tmp.path().join("h.sqlite"),
-            tmp.path().join("h.sqlite-wal"),
-            tmp.path().join("h.sqlite-shm"),
-            Arc::new(NoopWipeNotifier),
-        )
-        .await
-        .unwrap()
-        .0;
-        let backends = ActorBackends {
-            transcription: Arc::new(FakeTranscriber::returning("x")),
-            cleanup: Arc::new(FakeCleanup::returning(Ok("X.".into()))),
-            clipboard: Arc::new(RecordingClipboard::default()),
-            notification: Arc::new(RecordingNotifier::default()),
-            feedback: Arc::new(NoopSound),
-            snapshot_resolver: Arc::new(SpyResolver::default()),
-            audio_capture: Arc::new(
-                crate::audio::capture::test_support::FakeCapture::delivering(
-                    crate::audio::capture::CaptureFormat {
-                        sample_rate: 16_000,
-                        channels: 1,
-                    },
-                    vec![],
-                ),
-            ),
-        };
-        let (actor, handles): (StateActor, ActorHandles) =
-            StateActor::new(backends, store, AppConfig::default(), AppState::default());
-        let tx = handles.command_tx.clone();
-        let mut rx = handles.state_rx.clone();
-        tokio::spawn(actor.run());
-        tx.send(Command::StartRecording(Mode::Clipboard))
-            .await
-            .unwrap();
-        // The actor processed the hotkey (phase advanced to Recording).
-        let mut became_recording = false;
-        for _ in 0..100 {
-            if rx.borrow_and_update().phase == Phase::Recording {
-                became_recording = true;
-                break;
-            }
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), rx.changed()).await;
-        }
-        assert!(
-            became_recording,
-            "hotkeys must work with the server disabled"
-        );
     }
 
     // =====================================================================
@@ -1534,13 +1440,6 @@ mod tests {
     }
 
     #[test]
-    fn conflict_error_maps_to_409_with_capitalized_state() {
-        let err = ServeError::Busy(Phase::Transcribing);
-        let resp = map_actor_error(err);
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-    }
-
-    #[test]
     fn bind_diagnostic_messages_are_human_readable() {
         let d = BindDiagnostic::LegacyTsServe {
             addr: "127.0.0.1:7880".parse().unwrap(),
@@ -1611,7 +1510,7 @@ mod tests {
     // `RegistrySnapshotResolver` (exactly as `main::build_services` does) over a
     // real loopback port, with on-disk global + per-project `voice.json`
     // fixtures, and drive real HTTP. They assert the durable
-    // `config_snapshot_json` the actor persisted — i.e. the exact resolved
+    // `config_snapshot_json` the server persisted — i.e. the exact resolved
     // context a `serve` client's request produced — proving: global inheritance,
     // global→local accumulation + ordering, dedup by resolved absolute path,
     // scalar local-wins / global-fallback, per-request project isolation, and
@@ -1724,59 +1623,23 @@ mod tests {
     }
 
     impl LiveServer {
-        /// Stand up server + actor + `RegistrySnapshotResolver` (global layer at
+        /// Stand up a server with the production resolver (global layer at
         /// `fixtures.global_voice_json()`, registry = `fixtures.projects()`).
         async fn start(fixtures: Fixtures) -> Self {
-            let tmp = tempfile::tempdir().unwrap();
-            let store = HistoryStore::open_at(
-                tmp.path().join("history.sqlite"),
-                tmp.path().join("history.sqlite-wal"),
-                tmp.path().join("history.sqlite-shm"),
-                Arc::new(NoopWipeNotifier),
-            )
-            .await
-            .unwrap()
-            .0;
-
-            // The PRODUCTION resolver — same type main.rs wires (bootstrap.rs).
-            let resolver = Arc::new(RegistrySnapshotResolver::new(
+            let (store, tmp) = temp_store().await;
+            let mut dictation = service(
+                Arc::new(FakeTranscriber::returning("hello world")),
+                Arc::new(FakeCleanup::returning(Ok("Hello, world.".into()))),
+                store.clone(),
+            );
+            dictation.snapshot_resolver = Arc::new(RegistrySnapshotResolver::new(
                 fixtures.global_voice_json(),
                 AppConfig::default(),
                 crate::projects::ProjectCatalog::from_projects(fixtures.projects()),
             ));
-
-            let backends = ActorBackends {
-                transcription: Arc::new(FakeTranscriber::returning("hello world")),
-                cleanup: Arc::new(FakeCleanup::returning(Ok("Hello, world.".into()))),
-                clipboard: Arc::new(RecordingClipboard::default()),
-                notification: Arc::new(RecordingNotifier::default()),
-                feedback: Arc::new(NoopSound),
-                snapshot_resolver: resolver,
-                audio_capture: Arc::new(
-                    crate::audio::capture::test_support::FakeCapture::failing_open(
-                        "unexpected microphone request",
-                    ),
-                ),
-            };
-            let (actor, handles): (StateActor, ActorHandles) = StateActor::new(
-                backends,
-                store.clone(),
-                AppConfig::default(),
-                AppState::default(),
-            );
-            let command_tx = handles.command_tx.clone();
-            let state_rx = handles.state_rx.clone();
-            tokio::spawn(actor.run());
-
-            let st = ServerState::new(command_tx, state_rx, &ServeSettings::default());
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0u16))
-                .await
-                .unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(super::serve(listener, st));
-
+            let (_state_tx, state_rx) = watch::channel(AppState::default());
             LiveServer {
-                base: format!("http://{addr}"),
+                base: start_http(dictation, state_rx).await,
                 store,
                 _tmp: tmp,
                 _fixtures: fixtures,
@@ -1799,7 +1662,7 @@ mod tests {
         }
 
         /// Load + deserialize the durable `config_snapshot_json` for a session —
-        /// the resolved context the actor actually fed to the pipeline.
+        /// the resolved context actually fed to the pipeline.
         async fn snapshot(&self, session_id: i64) -> RecordingConfigSnapshot {
             let session = self.store.get_session(session_id).await.unwrap().unwrap();
             serde_json::from_str(session.config_snapshot_json.as_deref().unwrap()).unwrap()

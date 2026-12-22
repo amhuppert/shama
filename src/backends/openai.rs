@@ -2,10 +2,10 @@
 //! FR-G5.11).
 //!
 //! POSTs audio to `…/v1/audio/transcriptions` with
-//! `model=gpt-4o-transcribe` and `response_format=text`, attaching the
-//! vocabulary prompt from L1 when present. Native capture is normalized WAV;
-//! serve uploads preserve the filename/MIME mapping from the legacy TS
-//! `transcriber.ts`, and `prompt` is sent only when non-empty.
+//! `model=gpt-transcribe` and `response_format=json`. The model takes two kinds
+//! of help: `prompt` describes the recording, and `keywords[]` lists literal
+//! terms it may contain. Native capture is normalized WAV; field dictation
+//! uploads keep the filename/MIME of the browser's recording.
 //!
 //! ## DI seam (testability, CLAUDE.md)
 //!
@@ -28,8 +28,9 @@ use crate::error::{AppError, Result};
 
 /// Default OpenAI transcription endpoint (overridable for tests / proxies).
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
-/// The v1 transcription model (FR-G5.2).
-pub const MODEL: &str = "gpt-4o-transcribe";
+/// The transcription model (FR-G5.2). OpenAI shuts down its predecessor,
+/// `gpt-4o-transcribe`, on 2027-02-26.
+pub const MODEL: &str = "gpt-transcribe";
 /// Default multipart filename used for normalized native WAV capture.
 pub const AUDIO_FILENAME: &str = "audio.wav";
 /// Default MIME for normalized native WAV capture.
@@ -74,9 +75,10 @@ pub struct TranscriptionRequest {
     pub response_format: &'static str,
     pub filename: &'static str,
     pub mime: &'static str,
-    /// Exact transcription prompt. The pipeline always supplies the base prompt;
-    /// transport also accepts absent prompts for callers that need omission.
+    /// What the recording is about. Omitted from the form when absent.
     pub prompt: Option<String>,
+    /// Literal terms the audio may contain, sent as repeated `keywords[]`.
+    pub keywords: Vec<String>,
     pub audio: bytes::Bytes,
 }
 
@@ -97,6 +99,7 @@ impl std::fmt::Debug for TranscriptionRequest {
                 "prompt_chars",
                 &self.prompt.as_ref().map(|p| p.chars().count()),
             )
+            .field("keyword_count", &self.keywords.len())
             .field("audio_bytes", &self.audio.len())
             .finish()
     }
@@ -110,7 +113,7 @@ pub struct HttpResponse {
     /// Parsed `Retry-After` delay, if the header was present and understood
     /// (FR-G5.11: honored on `429`).
     pub retry_after: Option<Duration>,
-    /// Response body. For `2xx` this is the transcript text; for errors it is
+    /// Response body. For `2xx` this is the JSON transcript; for errors it is
     /// the error body (used in the diagnostic message).
     pub body: String,
 }
@@ -219,39 +222,47 @@ impl OpenAiTranscription {
         self
     }
 
+    /// The key to use now. A keychain read blocks its thread for as long as the
+    /// operating system waits for an answer to its access question, so it runs
+    /// where that holds up nothing else and gives way to a cancellation.
+    async fn current_api_key(&self, cancel: &CancellationToken) -> Result<String> {
+        let Some(reader) = self.keychain.clone() else {
+            return Ok(self.api_key.clone());
+        };
+        let env_fallback = self.env_fallback.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let has_fallback = env_fallback.is_some();
+            crate::bootstrap::resolve_api_key(reader.as_ref(), env_fallback, has_fallback).key
+        });
+        let key = tokio::select! {
+            () = cancel.cancelled() => return Err(AppError::Cancelled),
+            read = read => read
+                .map_err(|error| AppError::Transcription(format!("reading the API key: {error}")))?,
+        };
+        key.ok_or_else(|| {
+            AppError::Transcription("OpenAI API key is missing; save one in Setup".into())
+        })
+    }
+
     /// Build the transport-agnostic request for the given audio + context.
     fn build_request(
         &self,
+        api_key: String,
         audio: AudioBytes,
         ctx: &TranscriptionContext<'_>,
-    ) -> Result<TranscriptionRequest> {
-        // Preserve the caller's prompt, treating only an empty value as absent.
-        let prompt = ctx
-            .vocabulary_prompt
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        let api_key = match &self.keychain {
-            Some(reader) => crate::bootstrap::resolve_api_key(
-                reader.as_ref(),
-                self.env_fallback.clone(),
-                self.env_fallback.is_some(),
-            )
-            .key
-            .ok_or_else(|| {
-                AppError::Transcription("OpenAI API key is missing; save one in Setup".into())
-            })?,
-            None => self.api_key.clone(),
-        };
-        Ok(TranscriptionRequest {
+    ) -> TranscriptionRequest {
+        let prompt = ctx.prompt.filter(|s| !s.is_empty()).map(str::to_string);
+        TranscriptionRequest {
             url: self.base_url.clone(),
             api_key,
             model: MODEL,
-            response_format: "text",
+            response_format: "json",
             filename: ctx.audio_format.filename,
             mime: ctx.audio_format.mime,
             prompt,
+            keywords: ctx.keywords.to_vec(),
             audio: audio.0.into(),
-        })
+        }
     }
 
     /// Compute the backoff before a retry (FR-G5.11): if the failed response
@@ -292,7 +303,8 @@ impl TranscriptionBackend for OpenAiTranscription {
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        let req = self.build_request(audio, ctx)?;
+        let api_key = self.current_api_key(&cancel).await?;
+        let req = self.build_request(api_key, audio, ctx);
         let max_attempts = self.policy.retry_attempts.saturating_add(1);
 
         let mut last_err: Option<AppError> = None;
@@ -302,8 +314,7 @@ impl TranscriptionBackend for OpenAiTranscription {
             }
             match self.executor.execute(&req, &cancel).await {
                 Ok(resp) if resp.is_success() => {
-                    // OpenAI `response_format=text` returns the bare transcript.
-                    return Ok(RawTranscript(resp.body));
+                    return parse_transcript(&resp.body);
                 }
                 Ok(resp) => {
                     let msg = format!(
@@ -353,6 +364,27 @@ impl TranscriptionBackend for OpenAiTranscription {
         Err(last_err
             .unwrap_or_else(|| AppError::Transcription("no transcription attempt ran".into())))
     }
+}
+
+/// The part of the JSON transcript Shama uses.
+#[derive(serde::Deserialize)]
+struct TranscriptBody {
+    text: String,
+}
+
+/// Read the transcript out of a `2xx` body. The body itself never reaches the
+/// error message, because it may hold what the user said.
+fn parse_transcript(body: &str) -> Result<RawTranscript> {
+    serde_json::from_str::<TranscriptBody>(body)
+        .map(|b| RawTranscript(b.text))
+        .map_err(|e| {
+            AppError::Transcription(format!(
+                "OpenAI returned an unreadable transcript ({:?} at line {}, column {})",
+                e.classify(),
+                e.line(),
+                e.column()
+            ))
+        })
 }
 
 /// Truncate a body to a short prefix for error messages / logs (FR-G5: redact
@@ -411,6 +443,9 @@ impl HttpExecutor for ReqwestExecutor {
             .text("response_format", req.response_format);
         if let Some(prompt) = &req.prompt {
             form = form.text("prompt", prompt.clone());
+        }
+        for keyword in &req.keywords {
+            form = form.text("keywords[]", keyword.clone());
         }
         let part = reqwest::multipart::Part::stream(req.audio.clone())
             .file_name(req.filename)
@@ -512,7 +547,7 @@ mod tests {
         Ok(HttpResponse {
             status: 200,
             retry_after: None,
-            body: body.to_string(),
+            body: serde_json::json!({ "text": body, "languages": ["en"] }).to_string(),
         })
     }
     fn err_resp(status: u16, retry_after: Option<Duration>) -> Result<HttpResponse> {
@@ -543,10 +578,10 @@ mod tests {
         (b, exec, sleeper)
     }
 
-    fn ctx_with_vocab(v: Option<&str>) -> TranscriptionContext<'_> {
+    fn ctx_with_prompt(v: Option<&str>) -> TranscriptionContext<'_> {
         TranscriptionContext {
-            vocabulary_prompt: v,
-            language_hint: None,
+            prompt: v,
+            keywords: &[],
             audio_format: crate::audio::UploadFormat::wav(),
         }
     }
@@ -567,7 +602,7 @@ mod tests {
         backend
             .transcribe(
                 AudioBytes(vec![]),
-                &ctx_with_vocab(None),
+                &ctx_with_prompt(None),
                 CancellationToken::new(),
             )
             .await
@@ -578,38 +613,89 @@ mod tests {
         );
     }
 
+    /// macOS asks before it lets a newly built Shama read the saved key, and the
+    /// read does not return until someone answers.
     #[tokio::test]
-    async fn builds_request_with_model_format_prompt_and_audio() {
+    async fn an_unanswered_keychain_question_holds_up_nothing_else() {
+        struct Unanswered(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl crate::bootstrap::KeychainReader for Unanswered {
+            fn read(&self, _: &str, _: &str) -> Option<String> {
+                let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                None
+            }
+        }
+        let (answer, question) = std::sync::mpsc::channel();
+        let (backend, _, _) = backend(vec![], TranscriptionPolicy::default());
+        let backend = backend.with_keychain(Arc::new(Unanswered(Mutex::new(question))), None);
+        let cancel = CancellationToken::new();
+        let context = ctx_with_prompt(None);
+        let started = std::time::Instant::now();
+        let (outcome, ()) = tokio::join!(
+            backend.transcribe(AudioBytes(vec![]), &context, cancel.clone()),
+            async { cancel.cancel() },
+        );
+        let waited = started.elapsed();
+        drop(answer);
+        assert!(matches!(outcome, Err(AppError::Cancelled)), "{outcome:?}");
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn builds_request_with_model_format_prompt_keywords_and_audio() {
         let (b, exec, _) = backend(vec![ok_resp("hi")], TranscriptionPolicy::default());
+        let keywords = vec!["Shama".to_string(), "auth token".to_string()];
+        let ctx = TranscriptionContext {
+            prompt: Some("Dictation into a field named \"Session name\"."),
+            keywords: &keywords,
+            audio_format: crate::audio::UploadFormat::wav(),
+        };
         let out = b
-            .transcribe(
-                AudioBytes(vec![1, 2, 3]),
-                &ctx_with_vocab(Some(
-                    "Accurately transcribe the spoken audio. Domain vocabulary: Shama.",
-                )),
-                CancellationToken::new(),
-            )
+            .transcribe(AudioBytes(vec![1, 2, 3]), &ctx, CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(out, RawTranscript("hi".into()));
         let seen = &exec.seen.lock().unwrap()[0];
         assert_eq!(seen.url, "http://mock.local/v1/audio/transcriptions");
         assert_eq!(seen.api_key, "sk-test");
-        assert_eq!(seen.model, "gpt-4o-transcribe");
-        assert_eq!(seen.response_format, "text");
+        assert_eq!(seen.model, "gpt-transcribe");
+        assert_eq!(seen.response_format, "json");
         assert_eq!(seen.filename, "audio.wav");
         assert_eq!(seen.mime, "audio/wav");
         assert_eq!(seen.audio, vec![1, 2, 3]);
         assert_eq!(
             seen.prompt.as_deref(),
-            Some("Accurately transcribe the spoken audio. Domain vocabulary: Shama.")
+            Some("Dictation into a field named \"Session name\".")
         );
+        assert_eq!(seen.keywords, keywords);
+    }
+
+    #[tokio::test]
+    async fn unreadable_success_body_fails_without_quoting_it() {
+        let (b, _, _) = backend(
+            vec![Ok(HttpResponse {
+                status: 200,
+                retry_after: None,
+                body: "private words that are not JSON".into(),
+            })],
+            TranscriptionPolicy::default(),
+        );
+        let err = b
+            .transcribe(
+                AudioBytes(vec![]),
+                &ctx_with_prompt(None),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unreadable transcript"), "{err}");
+        assert!(!err.contains("private words"), "{err}");
     }
 
     #[tokio::test]
     async fn builds_request_with_supplied_audio_format() {
         let (b, exec, _) = backend(vec![ok_resp("hi")], TranscriptionPolicy::default());
-        let mut ctx = ctx_with_vocab(None);
+        let mut ctx = ctx_with_prompt(None);
         ctx.audio_format =
             crate::audio::UploadFormat::from_upload(Some("recording.webm"), Some("audio/webm"));
 
@@ -628,23 +714,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_or_absent_vocab_omits_prompt_field() {
-        // None vocab → no prompt.
+    async fn empty_or_absent_prompt_is_omitted() {
+        // No prompt supplied.
         let (b, exec, _) = backend(vec![ok_resp("x")], TranscriptionPolicy::default());
         b.transcribe(
             AudioBytes(vec![]),
-            &ctx_with_vocab(None),
+            &ctx_with_prompt(None),
             CancellationToken::new(),
         )
         .await
         .unwrap();
         assert!(exec.seen.lock().unwrap()[0].prompt.is_none());
 
-        // Empty-string vocab also omitted (parity: empty is "absent").
+        // An empty prompt counts as absent.
         let (b2, exec2, _) = backend(vec![ok_resp("x")], TranscriptionPolicy::default());
         b2.transcribe(
             AudioBytes(vec![]),
-            &ctx_with_vocab(Some("")),
+            &ctx_with_prompt(Some("")),
             CancellationToken::new(),
         )
         .await
@@ -661,7 +747,7 @@ mod tests {
         let out = b
             .transcribe(
                 AudioBytes(vec![]),
-                &ctx_with_vocab(None),
+                &ctx_with_prompt(None),
                 CancellationToken::new(),
             )
             .await
@@ -684,7 +770,7 @@ mod tests {
         let err = b
             .transcribe(
                 AudioBytes(vec![]),
-                &ctx_with_vocab(None),
+                &ctx_with_prompt(None),
                 CancellationToken::new(),
             )
             .await;
@@ -702,7 +788,7 @@ mod tests {
         let err = b
             .transcribe(
                 AudioBytes(vec![]),
-                &ctx_with_vocab(None),
+                &ctx_with_prompt(None),
                 CancellationToken::new(),
             )
             .await;
@@ -721,7 +807,7 @@ mod tests {
             let out = b
                 .transcribe(
                     AudioBytes(vec![]),
-                    &ctx_with_vocab(None),
+                    &ctx_with_prompt(None),
                     CancellationToken::new(),
                 )
                 .await
@@ -744,7 +830,7 @@ mod tests {
         );
         b.transcribe(
             AudioBytes(vec![]),
-            &ctx_with_vocab(None),
+            &ctx_with_prompt(None),
             CancellationToken::new(),
         )
         .await
@@ -758,7 +844,7 @@ mod tests {
         );
         b2.transcribe(
             AudioBytes(vec![]),
-            &ctx_with_vocab(None),
+            &ctx_with_prompt(None),
             CancellationToken::new(),
         )
         .await
@@ -778,7 +864,7 @@ mod tests {
         let out = b
             .transcribe(
                 AudioBytes(vec![]),
-                &ctx_with_vocab(None),
+                &ctx_with_prompt(None),
                 CancellationToken::new(),
             )
             .await
@@ -804,7 +890,7 @@ mod tests {
             );
             b.transcribe(
                 AudioBytes(vec![]),
-                &ctx_with_vocab(None),
+                &ctx_with_prompt(None),
                 CancellationToken::new(),
             )
             .await
@@ -830,7 +916,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let err = b
-            .transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), cancel)
+            .transcribe(AudioBytes(vec![]), &ctx_with_prompt(None), cancel)
             .await;
         assert!(matches!(err, Err(AppError::Cancelled)));
         assert_eq!(exec.calls(), 0);
@@ -860,7 +946,7 @@ mod tests {
             Arc::new(CancelOnSleep(cancel.clone())),
         );
         let err = b
-            .transcribe(AudioBytes(vec![]), &ctx_with_vocab(None), cancel)
+            .transcribe(AudioBytes(vec![]), &ctx_with_prompt(None), cancel)
             .await;
         assert!(matches!(err, Err(AppError::Cancelled)));
         // Only the first attempt ran; the retry was aborted by cancellation.
@@ -889,11 +975,12 @@ mod tests {
         let req = TranscriptionRequest {
             url: "http://mock.local/v1/audio/transcriptions".into(),
             api_key: "sk-super-secret-key".into(),
-            model: "gpt-4o-transcribe",
-            response_format: "text",
+            model: MODEL,
+            response_format: "json",
             filename: "audio.wav",
             mime: "audio/wav",
-            prompt: Some("Domain vocabulary: Shama, egui.".into()),
+            prompt: Some("Dictation about Shama.".into()),
+            keywords: vec!["secret-project".into()],
             audio: vec![0xAA, 0xBB, 0xCC, 0xDD].into(),
         };
         let dbg = format!("{req:?}");
@@ -908,5 +995,7 @@ mod tests {
         // Prompt shown by char count, not its text.
         assert!(dbg.contains("prompt_chars"));
         assert!(!dbg.contains("Shama"), "prompt text must not leak: {dbg}");
+        assert!(dbg.contains("keyword_count: 1"));
+        assert!(!dbg.contains("secret-project"), "keywords leaked: {dbg}");
     }
 }

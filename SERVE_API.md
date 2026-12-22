@@ -1,28 +1,25 @@
 # Shama Serve API (HTTP) — Contract & Behavior
 
-The **serve API** is Shama's in-process HTTP server (`src/server/mod.rs`, FR-G10). It is
-the drop-in replacement for the legacy `voice-to-text` TypeScript `serve` command: a local
-HTTP endpoint that accepts a recorded audio clip, runs it through the **same** transcribe →
-clean pipeline that the global hotkeys use, and returns the cleaned text.
+The **serve API** is Shama's in-process HTTP server (`src/server/mod.rs`, FR-G10). Another
+local app records audio for one of its own text fields, posts the clip with a description of
+the field, and gets back text to insert.
+
+**API version: 2** (`apiVersion` in [`GET /health`](#get-health)).
 
 ## What it is (and isn't)
 
-- **In-process, single runtime.** The server runs on the same Tokio runtime as the
-  `StateActor` and the global hotkeys — there is no second process, no daemon, and no UI/IPC
-  socket (FR-G10.1). Every request funnels through the actor's command channel exactly like a
-  hotkey press.
-- **One pipeline at a time.** Hotkey, shell, and serve inputs share a single audio pipeline
-  (FR-G10.2). A request that arrives while a pipeline is already running is rejected with
-  `409 Conflict` — it never queues and never runs concurrently.
-- **Enabled by default**, bound to **loopback** (`127.0.0.1:7880`) so existing local `serve`
-  clients keep working with no configuration.
-- **Not authenticated.** There is no API key, token, or rate limiting on the endpoint — a
-  deliberate v1 compatibility trade-off (see [Security](#security)). Treat access to the port
-  as access to the user's OpenAI key.
+- **In-process.** The server runs inside the desktop app on the same Tokio runtime
+  (FR-G10.1). There is no second process.
+- **Independent of the hotkeys.** The caller owns the microphone and the text field, so a
+  request does not enter the recording pipeline (FR-G10.2). Several may run at once, none are
+  refused because a hotkey recording is active, and the clipboard is never written.
+- **Abandoned when the caller hangs up.** Closing the connection drops the OpenAI request or
+  kills Claude. No history row is written.
+- **Enabled by default**, bound to **loopback** (`127.0.0.1:7880`).
+- **Not authenticated.** There is no API key, token, or rate limiting on the endpoint (see
+  [Security](#security)). Treat access to the port as access to the user's OpenAI key.
 
 ---
-
-Cancellation during transcription returns `500` with `transcribe_failed`. Cancellation during cleanup returns `200` with raw text and `cleanup_fallback`. Missing credentials return `503` until a key is saved in Setup.
 
 ## Endpoints
 
@@ -31,7 +28,7 @@ Base URL (default): `http://127.0.0.1:7880`
 | Method & Path      | Purpose                              | Success      |
 |--------------------|--------------------------------------|--------------|
 | `POST /transcribe` | Transcribe + clean an audio clip     | `200` JSON   |
-| `GET  /health`     | Liveness + active-job probe          | `200` JSON   |
+| `GET  /health`     | Liveness and readiness               | `200` JSON   |
 | `OPTIONS *`        | CORS preflight                       | `204`        |
 | any other path     | Not found                            | `404` JSON   |
 
@@ -50,7 +47,7 @@ endpoint.
 |---------------|----------|---------------|-------|
 | `audio`       | **yes**  | file          | The clip to transcribe. Legacy formats are preserved when forwarded to OpenAI: `wav`, `webm`, `mp3`, `ogg`, `flac`, and `m4a`. Unknown extensions/content types fall back to WAV metadata. |
 | `projectPath` | no       | text (string) | Absolute path used to resolve per-project context (see [Context resolution](#context-resolution-projectpath)). A directory, or a path ending in `voice.json`. Empty/whitespace is treated as absent. |
-| `context`     | no       | text (string) | Legacy prior-output field. Non-blank values switch cleanup to file mode; blank/whitespace is treated as absent. |
+| `request`     | no       | text (JSON)   | Describes the text field (see [The `request` field](#the-request-field)). At most 64 KiB. Without it, the text is cleaned the way a clipboard recording is. |
 
 Unknown fields are accepted and ignored — the body is still drained so the request parses.
 
@@ -62,12 +59,44 @@ the connection mid-upload — a client `fetch` sees that as an opaque
 25 MB file limit is the effective downstream ceiling; a clip that passes this cap
 but exceeds OpenAI's limit fails as a normal `transcribe_failed` (with a row).
 
+#### The `request` field
+
+```json
+{
+  "field": { "label": "Session name", "format": "title" },
+  "before": "Fix ",
+  "after": "",
+  "surroundings": [
+    { "label": "Last message", "text": "I fixed the retry loop in the auth client." }
+  ],
+  "terms": ["auth-refresh", "resolveCaptureDestination"]
+}
+```
+
+| Key            | Required | Sent to         | Meaning |
+|----------------|----------|-----------------|---------|
+| `field.label`  | yes      | OpenAI, Claude  | The name the speaker sees on the field. |
+| `field.format` | yes      | OpenAI, Claude  | How the text is shaped; see below. |
+| `before`, `after` | no    | Claude          | Text already in the field on either side of the insertion point. The result continues it and does not repeat it. |
+| `surroundings` | no       | Claude          | Labelled text on the speaker's screen. Claude may use it to recognise names, and is told never to copy from it or answer it. |
+| `terms`        | no       | OpenAI, Claude  | Names the speaker is likely to say, spelled correctly. Sent to OpenAI as `keywords[]`, ahead of the project vocabulary. Terms containing `<`, `>` or a line break are left out. |
+
+Unknown keys are rejected with `400`, so that a misspelled key is not silently ignored.
+
+| `format`   | Result |
+|------------|--------|
+| `title`    | One line, sentence case, no closing period. |
+| `line`     | One line, punctuated normally. |
+| `search`   | One line, straight from the transcript. Claude is skipped to save time. |
+| `markdown` | Free text; may use lists, paragraphs, and Markdown. |
+
 **Success — `200 OK`**
 
 ```json
 {
-  "rawText":   "the raw transcript from OpenAI",
-  "cleanText": "The cleaned-up text from Claude.",
+  "type":      "result",
+  "rawText":   "call it auth token refresh",
+  "cleanText": "Auth token refresh",
   "status":    "ok",
   "sessionId": 42,
   "historySaved": true
@@ -76,11 +105,23 @@ but exceeds OpenAI's limit fails as a normal `transcribe_failed` (with a row).
 
 | Field       | Type   | Meaning |
 |-------------|--------|---------|
-| `rawText`   | string | The verbatim transcription (pre-cleanup). |
-| `cleanText` | string | The cleaned text. On `cleanup_fallback` this carries the **raw** transcript (cleanup was skipped/failed but the transcription succeeded). |
-| `status`    | string | `"ok"` or `"cleanup_fallback"`. |
-| `sessionId` | number or null | Persisted session id, or null if history saving failed. |
+| `rawText`   | string | The transcription before cleanup. |
+| `cleanText` | string | The text to insert. |
+| `status`    | string | `"ok"`; `"cleanup_fallback"` when Claude failed, so `cleanText` is the transcript as heard; `"no_speech"` when the clip held no words, so both texts are empty and nothing was recorded in history. |
+| `sessionId` | number or null | Persisted session id, or null if nothing was saved. |
 | `historySaved` | boolean | Whether the result was saved to History. Produced text is returned with HTTP 200 even if saving fails. |
+
+**Streaming.** Cleanup takes about two seconds, and the transcript is ready before it. A
+client that sends `Accept: application/x-ndjson` receives one JSON object per line, each as
+soon as it is known:
+
+```
+{"type":"transcript","rawText":"call it auth token refresh"}
+{"type":"result","rawText":"call it auth token refresh","cleanText":"Auth token refresh","status":"ok","sessionId":42,"historySaved":true}
+```
+
+A clip without speech sends only the result line. Errors happen before the first line and
+arrive as ordinary HTTP errors.
 
 > **Intentional divergence from the legacy TS API:** the success body is the **GUI shape**
 > above and does **not** include the legacy `{ "text": ... }` field. Clients that read `text`
@@ -91,10 +132,9 @@ but exceeds OpenAI's limit fails as a normal `transcribe_failed` (with a row).
 | Status | Body                                     | When |
 |--------|------------------------------------------|------|
 | `400`  | `{ "error": "Missing audio file" }`      | No `audio` field. |
-| `400`  | `{ "error": "<detail>" }`                | Malformed multipart / unreadable `audio` field. |
-| `409`  | `{ "error": "recording or transcription already in progress", "state": "Transcribing" }` | A pipeline is already running (hotkey, shell, or another serve request). `state` is the current phase display name: `Idle` / `Recording` / `Transcribing` / `Cleaning`. **No session row is written for the rejected request.** |
+| `400`  | `{ "error": "<detail>" }`                | Malformed multipart, or an invalid `request`. Nothing has been sent to OpenAI. |
 | `500`  | `{ "error": "<message>", "status": "transcribe_failed" }` | Transcription failed. A diagnostic session row is written with this status. |
-| `503` | `{ "error": "<message>", "status": "transcribe_failed" }` | Credentials are missing or the actor is unavailable. |
+| `503` | `{ "error": "<message>", "status": "transcribe_failed" }` | No OpenAI API key is saved. `GET /health` reports this before recording. |
 
 Note the two error envelope shapes: `POST /transcribe` pipeline failures include a `status`
 discriminator (`{ error, status }`); the `400` and `404` bodies are plain `{ error }`.
@@ -103,15 +143,18 @@ discriminator (`{ error, status }`); the `400` and `404` bodies are plain `{ err
 
 ### `GET /health`
 
-Liveness probe and active-job indicator.
+Tells a client whether dictation would work, so it can say so before the user speaks.
 
 **Response — `200 OK`**
 
 ```json
 {
-  "status":    "ok",
-  "version":   "0.1.0",
-  "activeJob": null
+  "status":     "ok",
+  "version":    "0.1.0",
+  "apiVersion": 2,
+  "ready":      true,
+  "reason":     null,
+  "activeJob":  null
 }
 ```
 
@@ -119,7 +162,10 @@ Liveness probe and active-job indicator.
 |-------------|-----------------|---------|
 | `status`    | string          | Always `"ok"` when the server answers. |
 | `version`   | string          | Crate version (`CARGO_PKG_VERSION`). |
-| `activeJob` | string \| null  | The busy phase display name (`"Recording"` / `"Transcribing"` / `"Cleaning"`) while a pipeline runs, or `null` when idle. |
+| `apiVersion`| number          | Version of this contract. Absent before version 2. |
+| `ready`     | boolean         | Whether a dictation could succeed. |
+| `reason`    | string \| null  | When not ready, one sentence for the user that says what to do. |
+| `activeJob` | string \| null  | What the hotkey pipeline is doing (`"Recording"` / `"Transcribing"` / `"Cleaning"`), or `null`. It does not affect requests. |
 
 > **Legacy detection:** the GUI server is distinguished from a legacy TS `serve` by the
 > presence of `activeJob`. The legacy server answers `/health` with `{ status, version }` and
@@ -233,7 +279,7 @@ Health check:
 
 ```bash
 curl -s http://127.0.0.1:7880/health
-# {"status":"ok","version":"0.1.0","activeJob":null}
+# {"status":"ok","version":"0.1.0","apiVersion":2,"ready":true,"reason":null,"activeJob":null}
 ```
 
 Transcribe a clip (no project context — global config only):
@@ -244,19 +290,14 @@ curl -s -X POST http://127.0.0.1:7880/transcribe \
 # {"rawText":"...","cleanText":"...","status":"ok","sessionId":42,"historySaved":true}
 ```
 
-Transcribe with per-project context:
+Dictate into a field of a project, and see the transcript before cleanup finishes:
 
 ```bash
-curl -s -X POST http://127.0.0.1:7880/transcribe \
+curl -sN -X POST http://127.0.0.1:7880/transcribe \
+  -H "Accept: application/x-ndjson" \
   -F "audio=@clip.webm;type=audio/webm" \
-  -F "projectPath=/Users/me/code/my-project"
-```
-
-Conflict while a pipeline is already running:
-
-```bash
-# HTTP 409
-# {"error":"recording or transcription already in progress","state":"Transcribing"}
+  -F "projectPath=/Users/me/code/my-project" \
+  -F 'request={"field":{"label":"Session name","format":"title"},"terms":["auth-refresh"]}'
 ```
 
 ---
@@ -264,16 +305,15 @@ Conflict while a pipeline is already running:
 ## Tests
 
 Acceptance coverage lives in `src/server/mod.rs` (`#[cfg(test)] mod tests`), all driving real
-HTTP over an ephemeral loopback port against the production `StateActor`:
+HTTP over an ephemeral loopback port against the production `FieldDictation`:
 
-- **`case01`–`case12`** — the §16.4.1 HTTP-surface cases (health, preflight, missing audio,
-  happy path, cleanup fallback, transcription failure, 409 conflict, hotkey-busy interaction,
-  temp-file cleanup, `projectPath` resolution, disabled-bind, legacy-collision diagnostic).
-  These inject a spy resolver to isolate the HTTP layer.
+- **The §16.4.1 cases** — health and readiness, preflight, bad forms, the `request` field, no
+  speech, streaming, cleanup fallback, transcription failure, concurrent clips, hanging up,
+  history failure, disabled bind, and the legacy-collision diagnostic.
 - **`live_*`** — five cases that wire the **production `RegistrySnapshotResolver`** with
   on-disk `voice.json` fixtures and assert the durable resolved snapshot: global inheritance +
   local accumulation/ordering, dedup by absolute path, scalar local-wins / global-fallback,
   per-request project isolation, and the `project_id = NULL` / per-request-snapshot rule.
 
-Transcription and cleanup backends are faked in these tests (no OpenAI/Claude calls); the
-server, actor, single-pipeline funnel, multipart parsing, and context resolver are all real.
+Transcription and cleanup backends are faked in these tests. `tests/live_openai.rs` and
+`tests/live_field_prompts.rs` call the real services and run only with `-- --ignored`.

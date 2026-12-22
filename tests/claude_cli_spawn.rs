@@ -9,8 +9,7 @@ fn request() -> PreparedCleanup {
         &Default::default(),
         PromptSet::Clipboard,
         "raw words",
-        1024,
-        None,
+        Default::default(),
     )
     .cleanup
 }

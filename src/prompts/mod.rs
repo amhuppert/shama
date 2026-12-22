@@ -1,14 +1,15 @@
 //! Prompt assembly — **PARITY-CRITICAL** with the TS voice-to-text CLI.
 //!
-//! This module reproduces, byte-for-byte, three prompt artifacts the TS CLI
+//! This module reproduces, byte-for-byte, two prompt artifacts the TS CLI
 //! produces (spec § 6, § 16.3):
 //!
-//! 1. the OpenAI **transcription vocabulary prompt**
-//!    (`voice-to-text/src/utils/context.ts::buildTranscriptionPrompt`);
-//! 2. the Claude CLI **cleanup system prompt** (verbatim long string) and
+//! 1. the Claude CLI **cleanup system prompt** (verbatim long string) and
 //!    **cleanup user prompt** assembled from file sections
 //!    (`voice-to-text/src/services/cleanup.ts` + `prompt-sections.ts`);
-//! 3. the Claude CLI **argv vector** (`voice-to-text/src/services/claude-cli.ts`).
+//! 2. the Claude CLI **argv vector** (`voice-to-text/src/services/claude-cli.ts`).
+//!
+//! The vocabulary the TS CLI folded into a transcription prompt is sent as
+//! literal [`keywords`] instead, which is what `gpt-transcribe` expects.
 //!
 //! ## Where the GUI differs from the TS source (and why parity still holds)
 //!
@@ -29,19 +30,14 @@
 //! keeps (`Global → "Global"`, `Local → "Project"`), matching the TS
 //! `SOURCE_LABELS` entries for the only two layers the GUI resolves (§ 4.0.4).
 //!
-//! **File mode** (the TS file-mode system prompt and `{PRIOR_OUTPUT}` template)
-//! is otherwise deferred (spec § 1.3) but IS ported in [`file_mode`] for the one
-//! place v1 needs it: the `serve` HTTP API's `context` form field (FR-G10.3
-//! parity). Hotkey/file-output file mode remains deferred.
+//! [`field`] holds the GUI-only prompts for dictating into one text field. The TS
+//! file mode (`{PRIOR_OUTPUT}`) is not ported (spec § 1.3).
 
 use crate::domain::snapshot::{FileSource, ResolvedFileSnapshot};
 
 pub mod correction;
-pub mod file_mode;
-
-/// Base sentence prepended to every transcription prompt
-/// (`context.ts::TRANSCRIPTION_BASE`).
-pub const TRANSCRIPTION_BASE: &str = "Accurately transcribe the spoken audio.";
+pub mod field;
+pub mod keywords;
 
 /// The cleanup `--system-prompt` body, copied **verbatim** from
 /// `cleanup.ts::CLEANUP_SYSTEM_PROMPT`. Any edit here is a parity break and
@@ -133,81 +129,6 @@ fn source_label(source: FileSource) -> &'static str {
     match source {
         FileSource::Global => "Global",
         FileSource::Local => "Project",
-    }
-}
-
-/// Build the OpenAI transcription prompt from resolved vocabulary snapshots.
-///
-/// Parity with `context.ts::buildTranscriptionPrompt`:
-/// - non-empty trimmed lines are accumulated across files in order;
-/// - duplicate trimmed lines are skipped, preserving first-occurrence order;
-/// - files with no captured contents are skipped (≈ TS `existsSync` false);
-/// - empty term set returns [`TRANSCRIPTION_BASE`] unchanged;
-/// - otherwise `"{base} Domain vocabulary: {t1, t2, …}."`.
-///
-/// This function does **not** apply the FR-G5.12 8 KiB cap; callers that send
-/// the prompt to OpenAI must run it through [`cap_transcription_prompt`] so the
-/// cap and its diagnostic are explicit at the boundary (spec § 5, type safety).
-pub fn build_transcription_prompt(vocabulary_files: &[ResolvedFileSnapshot]) -> String {
-    let mut terms: Vec<&str> = Vec::new();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-
-    for file in vocabulary_files {
-        let Some(content) = file.contents.as_deref() else {
-            continue; // ≈ TS: !existsSync(file.path)
-        };
-        for line in content.split('\n') {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed) {
-                terms.push(trimmed);
-            }
-        }
-    }
-
-    if terms.is_empty() {
-        return TRANSCRIPTION_BASE.to_string();
-    }
-    format!(
-        "{TRANSCRIPTION_BASE} Domain vocabulary: {}.",
-        terms.join(", ")
-    )
-}
-
-/// Outcome of applying the FR-G5.12 transcription-prompt cap.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CappedPrompt {
-    /// The prompt, truncated on a UTF-8 char boundary if it exceeded the cap.
-    pub prompt: String,
-    /// `Some(diagnostic)` when the prompt was truncated; `None` otherwise.
-    pub diagnostic: Option<String>,
-}
-
-/// Enforce the FR-G5.12 transcription-prompt hard cap (default 8 KiB UTF-8).
-///
-/// If `prompt` is within `cap_bytes`, it is returned unchanged with no
-/// diagnostic. Otherwise it is truncated at the largest UTF-8 char boundary
-/// `<= cap_bytes` and a diagnostic string is produced for
-/// `prompt_inputs.diagnostics` and a `tracing` warning (spec § 5, FR-G5.12).
-pub fn cap_transcription_prompt(prompt: String, cap_bytes: usize) -> CappedPrompt {
-    if prompt.len() <= cap_bytes {
-        return CappedPrompt {
-            prompt,
-            diagnostic: None,
-        };
-    }
-    // Truncate on a char boundary <= cap_bytes.
-    let mut end = cap_bytes;
-    while end > 0 && !prompt.is_char_boundary(end) {
-        end -= 1;
-    }
-    let original_len = prompt.len();
-    let mut truncated = prompt;
-    truncated.truncate(end);
-    CappedPrompt {
-        prompt: truncated,
-        diagnostic: Some(format!(
-            "transcription prompt truncated from {original_len} to {end} bytes (cap {cap_bytes} bytes, FR-G5.12)"
-        )),
     }
 }
 
@@ -327,59 +248,6 @@ mod tests {
             contents: contents.map(|s| s.to_string()),
             content_truncated: false,
         }
-    }
-
-    // ---- transcription prompt (context.ts) ----
-
-    #[test]
-    fn transcription_empty_returns_base() {
-        assert_eq!(build_transcription_prompt(&[]), TRANSCRIPTION_BASE);
-        // A file with no captured contents is skipped (≈ !existsSync).
-        assert_eq!(
-            build_transcription_prompt(&[snap(FileSource::Global, None)]),
-            TRANSCRIPTION_BASE
-        );
-        // A file whose contents are only blank lines yields no terms.
-        assert_eq!(
-            build_transcription_prompt(&[snap(FileSource::Local, Some("\n  \n\t\n"))]),
-            TRANSCRIPTION_BASE
-        );
-    }
-
-    #[test]
-    fn transcription_dedupes_preserving_order_across_files() {
-        let files = vec![
-            snap(FileSource::Global, Some("egui\n  Shama  \nrubato\negui\n")),
-            snap(FileSource::Local, Some("rubato\ntokio\nShama")),
-        ];
-        // egui, Shama (trimmed), rubato from global; tokio new from local.
-        // Duplicates (rubato, Shama) skipped; first-occurrence order preserved.
-        assert_eq!(
-            build_transcription_prompt(&files),
-            "Accurately transcribe the spoken audio. Domain vocabulary: egui, Shama, rubato, tokio."
-        );
-    }
-
-    #[test]
-    fn transcription_cap_truncates_on_char_boundary_with_diagnostic() {
-        // Build a prompt that exceeds a tiny cap with a multibyte char straddling it.
-        let p = "Accurately transcribe the spoken audio. Domain vocabulary: café.".to_string();
-        // café: 'é' is 2 bytes. Pick a cap that lands inside the 'é'.
-        let idx = p.find('é').unwrap();
-        let cap = idx + 1; // one byte into the 2-byte 'é'
-        let capped = cap_transcription_prompt(p.clone(), cap);
-        assert!(capped.diagnostic.is_some());
-        // Truncated to a valid char boundary <= cap (i.e. just before 'é').
-        assert_eq!(capped.prompt, &p[..idx]);
-        assert!(capped.prompt.is_char_boundary(capped.prompt.len()));
-    }
-
-    #[test]
-    fn transcription_cap_noop_when_within_budget() {
-        let p = TRANSCRIPTION_BASE.to_string();
-        let capped = cap_transcription_prompt(p.clone(), 8 * 1024);
-        assert_eq!(capped.prompt, p);
-        assert!(capped.diagnostic.is_none());
     }
 
     // ---- file sections (prompt-sections.ts) ----

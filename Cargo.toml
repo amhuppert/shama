@@ -26,6 +26,7 @@ cpal = "0.17.3"
 dirs = "6.0.0"
 eframe = { version = "0.34.3", default-features = false, features = ["default_fonts"] }
 egui = "0.34.3"
+futures-util = { version = "0.3.32", default-features = false }
 hound = "3.5.1"
 image = "0.25.10"
 keyring = "4.1.5"

@@ -11,6 +11,7 @@ pub mod audio;
 pub mod backends;
 pub mod bootstrap;
 pub mod config;
+pub mod dictation;
 pub mod domain;
 pub mod error;
 pub mod history;

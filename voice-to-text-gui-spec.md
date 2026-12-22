@@ -78,7 +78,7 @@ File-output mode and auto-insert are outside this application's scope. Existing 
 | Native Cocoa throughout | Too much code for too little gain. |
 | Swift shell around Rust core | **Not v1.** Doubles toolchain & debugging surface. Reserved only as last-resort fallback if Rust-native macOS integration hits an intractable edge case during prototyping. If `eframe` specifically becomes inadequate, the fallback is Slint or GPUI — not a second language. |
 | Direct Anthropic API for cleanup | **Not v1.** Shelling to `claude -p` is locked in for v1 (user answer #2) to preserve exact existing behavior. The `CleanupBackend` trait allows migration later. |
-| Local Whisper (`whisper-rs`) | Not v1. Hosted OpenAI `gpt-4o-transcribe` matches existing FR3.1. `TranscriptionBackend` trait allows migration later. |
+| Local Whisper (`whisper-rs`) | Not v1. Hosted OpenAI transcription matches existing FR3.1. `TranscriptionBackend` trait allows migration later. |
 | Auto-insert at cursor | **Not v1** (user answer #5). No auto-insert code or platform contract is included. |
 
 ---
@@ -92,7 +92,7 @@ The existing TypeScript CLI remains the behavior reference only where this docum
 | Existing area | GUI v1 disposition |
 |---|---|
 | Audio format and max duration | **Inherited.** 16 kHz, mono, 16-bit PCM WAV; 300 s default maximum for normal dictation. |
-| OpenAI transcription | **Inherited.** `gpt-4o-transcribe` with the existing vocabulary prompt construction. |
+| OpenAI transcription | **Changed.** `gpt-transcribe`, which replaces the TS CLI's `gpt-4o-transcribe` (shut down by OpenAI on 2027-02-26). The same vocabulary terms are sent as literal keywords instead of inside a prompt sentence. |
 | Cleanup prompt and fallback | **Inherited.** Same prompt assembly, Claude CLI invocation semantics, and raw-transcription fallback on cleanup failure. |
 | `voice.json` schema | **Inherited for parsing.** No schema migration. Keys unsupported by GUI v1 are accepted and ignored with a warning, not treated as invalid. |
 | Clipboard output | **Inherited.** Successful normal recordings copy the latest cleaned text to the system clipboard. |
@@ -303,7 +303,7 @@ Resolution rules:
 
 #### FR-G5: Transcription pipeline (parity with existing tool)
 - FR-G5.1: Audio capture: 16 kHz, mono, 16-bit PCM, encoded to WAV (matches FR2.2/FR2.3).
-- FR-G5.2: Transcription via `OpenAI gpt-4o-transcribe`, with vocabulary prompt built from existing `voice.json` `vocabularyFile` resolution semantics. `contextFile` is **not** sent to OpenAI as the transcription prompt in v1.
+- FR-G5.2: Transcription via `OpenAI gpt-transcribe`. The terms resolved from `voice.json` `vocabularyFile` are sent as `keywords[]`, one term each; terms containing `<`, `>` or a line break are left out with a diagnostic, because OpenAI rejects the whole request over one of them. `contextFile` is **not** sent to OpenAI in v1.
 - FR-G5.3: Cleanup via subprocess to the `claude` binary resolved from the app launch environment. The cleanup model is configurable via existing `voice.json` `claudeModel`; there is no existing `voice.json` key for a custom Claude binary path.
 - FR-G5.4: Cleanup prompt construction reuses existing `voice.json` `contextFile`, `vocabularyFile`, and `instructionsFile` resolution semantics (matches current TS behavior).
 - FR-G5.5: On cleanup failure (CLI missing, non-zero exit, empty output, timeout, or user choosing "Stop cleanup and keep raw"), raw transcription is used as fallback (matches FR4.7). The cleanup backend returns an explicit fallback outcome carrying the raw text and error, so the actor can persist `status = 'cleanup_fallback'`, `cleanup_fallback = 1`, and the diagnostic message. A missing cold-start `claude` binary therefore degrades normal recording to raw-transcript output instead of blocking recording.
@@ -311,6 +311,7 @@ Resolution rules:
 - FR-G5.7: Maximum recording duration: 300 s default (matches FR2.4). The app-level fallback is configurable via the TOML settings file (`recording.max_duration_ms`; shell mode uses `recording.shell_max_duration_ms` per FR-G11.7), but `voice.json.maxRecordingDuration` still overrides that fallback via the precedence chain in § 4.0.3.
 - FR-G5.8: Temp audio files are deleted after processing, including on error.
 - FR-G5.9: Recordings shorter than 300 ms of captured audio are discarded with a notification and no session row.
+- FR-G5.9.a: A transcript without words (empty, punctuation only, or a bracketed sound such as `[typing]`) is discarded with a "no speech heard" notification. Cleanup is not run, the clipboard is unchanged, and no session row is written.
 - FR-G5.10: If transcription fails, an attempt row/status is stored for diagnostics, but no successful session is created and `last_session_id` is unchanged.
 - FR-G5.11: OpenAI transcription request timeouts and retries (all values configurable via the TOML settings file, § 4.0.3; no UI in v1):
   - **Connect timeout:** default 10 seconds (TCP + TLS handshake). Key: `transcription.connect_timeout_ms`.
@@ -319,7 +320,7 @@ Resolution rules:
   - **Cancellation:** at any point during connect/upload/wait, the user-visible Cancel control aborts the HTTP request via the `CancellationToken` and the request future is dropped (closing the connection).
   - Timeout, retry, and cancel events are logged via `tracing` for diagnostics.
 - FR-G5.12: Prompt-size budgets:
-  - Transcription prompt hard cap: **8 KiB UTF-8** after vocabulary assembly. Terms beyond the cap are omitted with a `tracing` warning and a session diagnostic.
+  - Transcription keyword hard cap: **8 KiB UTF-8** in total. Terms beyond the cap are omitted with a `tracing` warning and a session diagnostic.
   - Cleanup prompt soft cap: **256 KiB UTF-8** for argv transport (§ 6). Larger prompts use the large-prompt transport path and log only the transport name and byte counts.
   - Resolved file capture defaults: **256 KiB per file** and **4 MiB total per recording config snapshot**. Truncation sets `content_truncated = true` and records a diagnostic.
 
@@ -346,10 +347,10 @@ Resolution rules:
 - FR-G7.5: **Voice refinement (nested recording flow):**
   - State machine uses the `Correcting::AwaitingInstructions` sub-state (§ 5.3) as the rendezvous between typed and dictated instruction paths.
   - Pressing "Dictate instructions" enters a sub-recording. Indicator pill shows `Refining` phase label.
-  - Stopping that recording transcribes via `OpenAI gpt-4o-transcribe` (no cleanup pass on the instruction itself).
+  - Stopping that recording transcribes via `OpenAI gpt-transcribe` (no cleanup pass on the instruction itself).
   - Correction-instruction dictation has a default 60 s maximum duration; configurable via the TOML settings file (`correction.instruction_max_duration_ms`). There is no `voice.json` key for this.
   - The resulting transcribed instruction is shown in the correction window for review/edit before submit. (User can edit before sending — this avoids "I said X but it heard Y" frustration.)
-- FR-G7.5.a: Correction-instruction transcription **reuses the original session's vocabulary prompt** (sourced from the persisted `config_snapshot_json` / `prompt_inputs_json`). The active-at-correction-time project's vocabulary is *not* used, because the user is correcting prior output and any unusual terms in their instructions are likely the same domain vocabulary used in the original recording. If the original session has no persisted vocabulary (e.g., legacy row written before § 7 added the columns), the instruction transcription runs with no vocabulary prompt.
+- FR-G7.5.a: Correction-instruction transcription **reuses the original session's vocabulary** (sourced from the persisted `config_snapshot_json` / `prompt_inputs_json`). The active-at-correction-time project's vocabulary is *not* used, because the user is correcting prior output and any unusual terms in their instructions are likely the same domain vocabulary used in the original recording. If the original session has no persisted vocabulary (e.g., legacy row written before § 7 added the columns), the instruction transcription runs with no vocabulary prompt.
 - FR-G7.5.b: If the original session lacks persisted prompt inputs/config snapshot for any reason (e.g., older session written before the schema added those columns, or a row imported from an external source), correction degrades explicitly:
   - If raw transcription and latest clean text are present, typed correction can run with no project context after warning the user that original context was not retained.
   - Dictated correction instructions run with no vocabulary prompt unless a persisted transcription prompt is available.
@@ -380,16 +381,21 @@ Resolution rules:
 - FR-G9.4: Tray-menu Quit during processing asks whether to cancel the in-flight job and quit. If the current state is normal `Cleaning` and raw text already exists, accepting the confirmation follows the same durable behavior as the indicator Cancel control: write `status = 'cleanup_fallback'`, copy raw text to the clipboard, then quit. It does not discard already-produced raw text.
 
 #### FR-G10: HTTP server mode (in scope for v1)
-- FR-G10.1: The single resident GUI process exposes the existing TS `serve` HTTP API behavior over localhost. The server runs in-process on the same Tokio runtime as the state actor and global hotkeys; there is no second process and no internal daemon/UI IPC.
-- FR-G10.2: The HTTP server and global hotkeys operate concurrently in one Rust process. Both input sources route through the same state actor; **exactly one audio pipeline may be active at a time across hotkey, shell, and serve requests.** A request that arrives while a pipeline is active is rejected synchronously with HTTP `409 Conflict` and the body `{"error":"recording or transcription already in progress","state":"<current state>"}`. Hotkey presses that arrive while a serve-initiated pipeline is active are no-ops with the same notification semantics defined in § 5.3 ("recording in progress" / "still processing").
-- FR-G10.3: **HTTP API compatibility and intentional drift.** V1 keeps the TS `serve` endpoint paths, request fields, default bind, status-code classes, and CORS defaults, but intentionally changes the `POST /transcribe` success response shape. Response headers, internal logging strings, and timing are implementation details:
-  - `POST /transcribe` — multipart form. Fields: `audio` (binary, required, the WAV payload), `projectPath` (string, optional — resolves to a registered project or falls back to per-request `RecordingConfigSnapshot` built from that path). **Breaking response-shape change from TS `serve`:** the TS server returned `200 application/json { "text": "<cleaned text>" }`; Rust GUI v1 returns `200 application/json { "rawText": "...", "cleanText": "...", "status": "ok" | "cleanup_fallback", "sessionId": <int or null>, "historySaved": <bool> }` and intentionally does not include the legacy `text` field. Clients must read `cleanText` instead. Produced text is returned with HTTP 200 even when history persistence fails: `sessionId` is null and `historySaved` is false. A cleanup failure (including cancellation after transcription) returns raw text with `status = "cleanup_fallback"`. Cancellation during transcription returns 5xx `transcribe_failed`. Errors: `400` (missing/invalid `audio`), `409` (concurrent attempt, FR-G10.2), `5xx` (transcription failure/cancellation mapped to `{ "error": "...", "status": "transcribe_failed" }`).
-  - `GET /health` — additive-compatible with TS `serve`: `200 application/json { "status": "ok", "version": "<semver>", "activeJob": "<state>" | null }`. Existing clients that read `status` and `version` continue to work; `activeJob` is new.
+- FR-G10.1: The single resident GUI process exposes dictation to other local apps over HTTP. The server runs in-process on the same Tokio runtime as the state actor and global hotkeys; there is no second process and no internal daemon/UI IPC.
+- FR-G10.2: The HTTP server and global hotkeys operate concurrently and independently. An HTTP client owns its own microphone and text field, so its requests do not enter the state actor: several may run at once, none are refused because a hotkey recording is active, and hotkeys are never ignored because of one. HTTP dictation does not change the phase, indicator, clipboard, or `last_session_id`. Closing the connection abandons the request: the OpenAI request is dropped or Claude is killed, and no session row is written.
+- FR-G10.3: **HTTP API compatibility and intentional drift.** The TS `serve` endpoint paths, default bind, status-code classes, and CORS defaults are kept. The `POST /transcribe` request and response are Shama's own, versioned by `apiVersion` in `GET /health` (currently `2`) and specified in full in `SERVE_API.md`. Response headers, internal logging strings, and timing are implementation details:
+  - `POST /transcribe` — multipart form. Fields: `audio` (binary, required), `projectPath` (string, optional), and `request` (JSON, optional). `request` describes the text field being dictated into: `field.label`, `field.format` (`title` | `line` | `search` | `markdown`), the text `before` and `after` the insertion point, `surroundings` (labelled on-screen text), and `terms` (names the speaker is likely to say). A malformed `request` returns `400`. Without `request`, the text is cleaned as a clipboard recording is.
+  - What leaves the machine: OpenAI receives the audio, the field's label and format, and the terms. `before`, `after`, and `surroundings` go only to Claude, which is told to use them for recognising names and never to copy or answer them.
+  - `title`, `line`, and `search` fields never receive a line break. `search` skips cleanup, because speed matters more there than polish.
+  - Success returns `200 { "rawText", "cleanText", "status": "ok" | "cleanup_fallback" | "no_speech", "sessionId": <int or null>, "historySaved": <bool> }`. `no_speech` carries empty text and writes no session row. History failure still returns the produced text.
+  - A client that sends `Accept: application/x-ndjson` receives one JSON object per line: `{ "type": "transcript", "rawText" }` as soon as transcription ends, then `{ "type": "result", … }` with the fields above. Errors before the transcript keep their HTTP status.
+  - Transcription failure returns `500 { "error", "status": "transcribe_failed" }`. A missing API key returns `503` with the same shape.
+  - `GET /health` — `200 { "status": "ok", "version", "apiVersion", "ready", "reason", "activeJob" }`. `ready` is false when a dictation would fail before it starts, and `reason` then says why in a sentence fit to show a user. `activeJob` reports the hotkey pipeline only.
   - `OPTIONS *` — CORS preflight: `Access-Control-Allow-Origin: *` by default (or `serve.cors_allow_origin` if configured), `Access-Control-Allow-Methods: POST, GET, OPTIONS`, `Access-Control-Allow-Headers: Content-Type`.
   - Uploads are bounded by the HTTP body limit and moved directly into the pipeline; no audio spool file is created. An upload has unknown duration, recorded as 0 and displayed as unknown rather than a fabricated capture time.
   - `projectPath` resolution: matches TS `serve` behavior — if the path is a registered project, use its `voice.json`; otherwise resolve `voice.json` at that path as a one-off snapshot without mutating the registry.
   - Verbose logging gate: a TOML `serve.verbose_logging` boolean (default off) enables request/response tracing via `tracing`; bodies are redacted by character count (matching § 6 redaction rules).
-  - Drift policy: the `POST /transcribe` response-shape break is recorded in § 14. If any other observable API behavior is intentionally changed during implementation, § 14 records the diff so clients of the TS `serve` API know what to update.
+  - Drift policy: differences from TS `serve` are recorded in § 14.
 - FR-G10.4: The server bind address and port are configurable via the TOML settings file (`serve.bind_address`, `serve.bind_port`). The default `serve.bind_address` is **`127.0.0.1`** (loopback only). The default `serve.bind_port` mirrors the TS CLI default.
 - FR-G10.4.a: **Security model (loopback-only by default, no authentication).** The HTTP server has no authentication, no API key check, wildcard CORS by default, and no rate limiting. Anyone who can send a packet to the bind address can post audio for transcription and spend the user's OpenAI quota. With the default loopback bind, this includes local processes and browser pages running on the user's machine that can reach `127.0.0.1`. This is an explicit v1 compatibility trade-off: the defaults stay aligned with TS `serve` so existing local clients keep working. The user can disable the server with `serve.enabled = false` or change CORS with `serve.cors_allow_origin`, but no authentication is added automatically in v1.
 
@@ -401,10 +407,10 @@ Resolution rules:
 
   Bind failures (port in use, permission denied for low ports) follow FR-G10.8. Loopback is enforced only by the default value, not by code that rejects non-loopback configurations.
 - FR-G10.5: The server is **enabled by default** so the Rust GUI replaces the TS `serve` subcommand on first launch — otherwise existing `serve` API clients would silently break when users migrate. A TOML setting (`serve.enabled = false`) disables the server entirely.
-- FR-G10.6: Server-initiated recordings use the active project's `RecordingConfigSnapshot` exactly as hotkey-initiated recordings do, **unless** the request supplies `projectPath`. When `projectPath` is supplied, a per-request snapshot is built (matching TS `serve` behavior) and the active project is not changed. If the supplied path does not match a registered project, the request does **not** mutate the registry; any resulting `sessions` row has `project_id = NULL`, while the persisted snapshot still carries `voice_json_path` and any displayable path/name metadata for history detail.
-- FR-G10.7: Server-initiated recordings write `sessions` rows with `mode = 'serve'`, the same status semantics as hotkey-initiated recordings (`ok` / `cleanup_fallback` / `transcribe_failed` / `cancelled`), and the same persisted prompt inputs / config snapshot. History rows for unregistered `projectPath` requests render a "serve path" hint from the snapshot rather than a project badge.
+- FR-G10.6: Each request resolves its own `RecordingConfigSnapshot` from the global `voice.json` plus the one at `projectPath`, when supplied. The active project is neither used nor changed. If the supplied path does not match a registered project, the request does **not** mutate the registry; any resulting `sessions` row has `project_id = NULL`, while the persisted snapshot still carries `voice_json_path` and any displayable path/name metadata for history detail.
+- FR-G10.7: Server-initiated recordings write `sessions` rows with `mode = 'serve'`, the statuses `ok`, `cleanup_fallback`, and `transcribe_failed`, and the same persisted prompt inputs / config snapshot. History rows for unregistered `projectPath` requests render a "serve path" hint from the snapshot rather than a project badge.
 - FR-G10.8: Bind failures (port already in use, permission denied) surface in the Fix-dependencies panel and as a tray badge; they do not crash the app, and global hotkeys continue to work. If binding the default port fails, the app probes `GET /health` on that port. If the response matches legacy TS `serve` (`{ "status": "ok", "version": ... }` without the GUI-only fields), the Fix-dependencies panel says "legacy TS serve is already running on this port" and offers to keep the GUI server disabled or stop the legacy process; other bind failures use the generic diagnostic path.
-- FR-G10.9: V1 `POST /transcribe` produces normal (clipboard-pipeline) output only — there is no shell-mode HTTP entry point in V1. Shell mode is hotkey-only in V1. Adding `mode=shell` to the HTTP form is reserved for a post-V1 follow-up.
+- FR-G10.9: There is no shell-mode HTTP entry point in V1. Shell mode is hotkey-only.
 
 #### FR-G11: Shell-command mode (in scope for v1)
 - FR-G11.1: Shell-command mode reuses the existing TS CLI shell-mode prompt assembly: `shellContextFile`, `shellVocabularyFile`, `shellInstructionsFile`, and `shellClaudeModel` resolve via the same global+local layering as their non-shell siblings (§ 4.0.4).
@@ -575,11 +581,11 @@ Diagnostics use `tracing` with sensitive values redacted to lengths. No rolling-
 
 `TranscriptionBackend` accepts owned audio bytes, a vocabulary prompt, upload format, and a cancellation token. `CleanupBackend::clean(&PreparedCleanup, CancellationToken) -> Result<String>` accepts exactly the prepared system prompt, user prompt, model, and operation (`Normal`, `File`, or `Correction`). The pipeline assembles that request once and persists the same strings and model. The backend only transports it and reports text or an error. Pure row builders choose raw-transcript fallback for normal cleanup and failed-attempt/no-revision for correction errors.
 
-The OpenAI base sentence is always sent, even without domain vocabulary. Persisted `transcription_prompt: None` separately records the absence of vocabulary terms for correction diagnostics. A saved API key is read through the credential provider on the next request in the same launch, subject to the existing Keychain-first/development-only environment policy.
+The keywords and prompt sent to OpenAI are persisted as `transcription_keywords` and `transcription_prompt`. Rows written before keywords existed carry their vocabulary inside `transcription_prompt`, and corrections send it as they find it. A saved API key is read through the credential provider on the next request in the same launch, subject to the existing Keychain-first/development-only environment policy.
 
 ### v1 implementations
 
-- **`OpenAiTranscription`** — POSTs WAV to `https://api.openai.com/v1/audio/transcriptions` with `model=gpt-4o-transcribe`, sends the prompt assembled from `voice.json` vocabulary entries by the pipeline. The prompt text matches the TS helper: `Accurately transcribe the spoken audio.` plus `Domain vocabulary: ...` when terms exist. The base sentence is always sent; nullable persisted vocabulary metadata retains its separate meaning.
+- **`OpenAiTranscription`** — POSTs the audio to `https://api.openai.com/v1/audio/transcriptions` with `model=gpt-transcribe` and `response_format=json`. The pipeline supplies `keywords[]` from the `voice.json` vocabulary. `prompt` is sent only for HTTP dictation, where it is one sentence naming the field; per OpenAI's guidance it describes the audio and does not restate the task.
 - **`ClaudeCliCleanup`** — Shells out to `claude` with the pipeline’s exact prepared prompts (FR4.1-FR4.5). Returns an error if the binary is missing, fails, exits non-zero, times out, or emits empty stdout. In correction cleanup, the same underlying subprocess failure returns an error so the actor records `correction_attempts.status = 'cleanup_failed'` and leaves the base session/clipboard unchanged.
 - **`MacosFeedbackSound`** — Plays short NSSound feedback cues, with a system-alert fallback. The sound mapping is:
 
@@ -983,13 +989,13 @@ The implementation covers the resident macOS app and a reduced Ubuntu desktop mo
 |---|---|
 | FR1 (hotkeys) | App-level global hotkeys replace `voice.json` hotkey configuration. Defaults are Control+Option+Space for record, Control+Option+S for shell-record, Control+Option+R for correct, and Control+Option+V for history. All hotkeys are user-configurable (FR-G2.1). Terminal fallback obsolete (GUI replaces it). Hotkey behavior is state-specific per § 5.3. |
 | FR2 (audio) | Same format (16 kHz mono 16-bit PCM → WAV). cpal instead of sox/arecord. |
-| FR3 (transcription) | Same model (`gpt-4o-transcribe`), same vocabulary-prompt construction from `vocabularyFile`. |
+| FR3 (transcription) | `gpt-transcribe` replaces `gpt-4o-transcribe`. The `vocabularyFile` terms are the same, sent as `keywords[]` rather than inside a prompt sentence. |
 | FR4 (cleanup) | Same Claude CLI invocation, prompt assembly, and fallback. Exact flags are specified in § 6. |
 | FR5 (output) | Clipboard for normal (`mode = 'clipboard'`) and shell (`mode = 'shell'`) recordings; auto-execution of shell output is deferred. File mode keys are parsed but ignored with warning. |
 | FR6 (feedback) | Visible indicator pill replaces terminal status. **Beeps are supported in v1** via `FeedbackSoundBackend` (§ 8) using built-in macOS system sounds — no bundled audio assets; per-project `beepEnabled` (default true, matches TS CLI) gates playback. Error and notification sounds remain routed through `NotificationBackend`. |
 | FR7 (config) | Per-project `voice.json` parsed verbatim per § 4.0.1, including shell-mode keys. CLI-arg layer obsolete for individual recordings. Active project replaces cwd-based resolution. |
 | FR8 (lifecycle) | Background app via launchd. Tray icon replaces ready-message. The Rust GUI fully replaces the TS CLI; there is no parallel CLI install path. |
-| FR9 (server mode) | **In scope for v1.** The single resident GUI process hosts the existing `serve` HTTP API behavior (FR-G10) in-process alongside global hotkeys. The Rust server keeps TS-compatible endpoint paths, request fields, status-code classes, CORS defaults, and default bind. **Intentional breaking change:** `POST /transcribe` no longer returns `{ "text": "<cleaned text>" }`; it returns `{ "rawText", "cleanText", "status", "sessionId", "historySaved" }`, and clients must read `cleanText`. `GET /health` remains additive-compatible with TS by preserving `status` and `version` while adding `activeJob`. The TS `serve` subcommand is retired with the rest of the TS CLI. |
+| FR9 (server mode) | **In scope for v1.** The single resident GUI process hosts the HTTP API in-process (FR-G10). Endpoint paths, default bind, CORS defaults, and status-code classes match TS `serve`. **Intentional differences:** the success body is `{ "rawText", "cleanText", "status", "sessionId", "historySaved" }`, not `{ "text" }`; the `context` field and its file-mode cleanup are gone, replaced by `request`; requests run concurrently, so `409` is never returned; the clipboard is not written; `GET /health` adds `apiVersion`, `ready`, `reason`, and `activeJob`. |
 | FR10 (installer) | Rust-side: codesigned `.app` bundle, launchd plist install on first run, permissions onboarding. |
 | Shell-command mode | **In scope for v1** (FR-G11). Shell-mode `voice.json` keys (`shellContextFile`, `shellVocabularyFile`, `shellInstructionsFile`, `shellClaudeModel`) are honored. |
 
@@ -1062,20 +1068,23 @@ CI does not exercise the `cpal` device path itself (requires hardware). The fall
 
 ### 16.4.1 `serve` HTTP API compatibility tests
 
-Because the V1 GUI intentionally keeps the TS `serve` endpoint paths/defaults while changing the `POST /transcribe` success response shape (FR-G10.3), the HTTP surface needs its own acceptance suite. Tests spin up the in-process server against the production state actor with **mocked** `TranscriptionBackend` and `CleanupBackend` (so HTTP-layer behavior is decoupled from real OpenAI/Claude calls). Required cases:
+Tests drive real HTTP against the in-process server with **mocked** `TranscriptionBackend` and `CleanupBackend` (so HTTP-layer behavior is decoupled from real OpenAI/Claude calls). Required cases:
 
-1. **`GET /health`** returns `200` with `{ "status": "ok", "version": "...", "activeJob": null }` when idle.
+1. **`GET /health`** returns `200` with every field in FR-G10.3 when idle, and `ready: false` with a reason when the API key is missing.
 2. **`OPTIONS /transcribe`** preflight returns the headers enumerated in FR-G10.3.
 3. **`POST /transcribe` missing `audio`** returns `400` with `{ "error": "..." }`; no session row written.
 4. **`POST /transcribe` happy path** (mocked backends `ok`) returns `200` with `{ "rawText", "cleanText", "status": "ok", "sessionId", "historySaved": true }`; it intentionally does **not** return the legacy `{ "text": ... }` success shape. Session written with `mode = 'serve'`, `status = 'ok'`.
 5. **`POST /transcribe` cleanup-fallback** (mocked cleanup fails) returns `200` with `status: "cleanup_fallback"`; session written with `status = 'cleanup_fallback'`.
 6. **`POST /transcribe` transcription failure** (mocked transcription fails) returns `5xx` with `{ "error": "...", "status": "transcribe_failed" }`; session written with `status = 'transcribe_failed'`.
-7. **`POST /transcribe` while pipeline active** (drive state to `Transcribing` via a separate channel; issue HTTP request) returns `409` with `{ "error": "...", "state": "Transcribing" }`; no second session is written.
-8. **Hotkey rejects while serve-initiated pipeline is active** — symmetric: drive a serve request to in-flight, then simulate a hotkey press, assert it is ignored with the § 5.3 notification.
-9. **Storage failure and cancellation.** Produced text still returns HTTP 200 with null sessionId and false historySaved when saving fails. Cancellation during transcription returns 500; cancellation during cleanup returns 200 with raw-text fallback.
+7. **Independent requests** — a second clip completes while the first is still being transcribed.
+8. **Hanging up** — closing the connection during transcription, or during cleanup of a streamed response, drops the backend call and writes no session.
+9. **Storage failure** — produced text still returns `200` with null `sessionId` and false `historySaved`.
 10. **`projectPath` resolution** — request with a registered-project path uses the registry's `voice.json`; request with an unregistered path resolves `voice.json` at that path as a per-request snapshot without mutating the registry and writes `sessions.project_id = NULL`.
 11. **`serve.enabled = false`** — server does not bind; `GET /health` returns connection-refused; hotkeys still work.
 12. **Default-port collision with legacy TS `serve`** — when binding the default port fails and `GET /health` on that port returns the legacy TS shape, the Fix-dependencies diagnostic says "legacy TS serve is already running on this port" rather than the generic bind-failure message.
+13. **`request`** — the terms reach transcription, the surroundings reach only cleanup, and a malformed or oversized value returns `400` before either backend is called.
+14. **No speech** — a wordless transcript returns `no_speech` in both response forms and writes no session.
+15. **Streaming** — the transcript line arrives while cleanup is still running, and the result line follows it.
 
 If TS `serve` adds endpoints or fields post-V1, fixtures are updated and § 14 records the diff.
 
@@ -1090,7 +1099,7 @@ Versioned at `tests/manual/RELEASE_CHECKLIST.md`, updated when native behavior c
 - Microphone permission denied → notification + Settings deep-link works.
 - Input Monitoring permission denied → hotkey registration failure UI (FR-G2.8) works.
 - Notarization smoke test on a clean macOS account (Gatekeeper accepts the launch).
-- HTTP server (FR-G10) accepts a `serve` API request while a hotkey-initiated recording is idle, and refuses concurrent recording attempts cleanly.
+- HTTP server (FR-G10) completes a request while a hotkey recording is in progress, and the hotkey recording is unaffected.
 - Shell-command-mode hotkey (FR-G11) records, transcribes with shell-mode vocabulary, cleans with shell-mode prompt set, and produces a `mode = 'shell'` session in history.
 - Schema-version mismatch on launch (simulate by bumping the embedded version) wipes `history.sqlite` and notifies the user without crashing.
 

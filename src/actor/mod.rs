@@ -7,8 +7,8 @@
 //! [`StateActor`] owns the canonical [`AppState`], a `watch::Sender<AppState>`
 //! (latest-value state for the UI), and a `broadcast::Sender<UiEvent>` (cap 256,
 //! discrete events). It consumes [`Command`]s from an `mpsc` channel — the *only*
-//! way to drive a state change (UI viewports, hotkeys, the tray, and the HTTP
-//! server all funnel through it, § 5.6). It holds every backend by `Arc<dyn …>`
+//! way to drive a state change (UI viewports, hotkeys, and the tray all funnel
+//! through it, § 5.6). It holds every backend by `Arc<dyn …>`
 //! and the [`HistoryStore`] by value (DI seam, § 16.1: tests inject fakes).
 //!
 //! # Concurrency model
@@ -43,13 +43,13 @@ use crate::backends::{
     AudioBytes, CleanupBackend, RawTranscript, TranscriptionBackend, TranscriptionContext,
 };
 use crate::config::AppConfig;
-use crate::domain::commands::{
-    Command, ServeError, ServeResult, ServeStatus, ServeTranscribe, ServeTranscribeResponse,
-};
+use crate::domain::commands::Command;
 use crate::domain::events::{ErrorLevel, UiEvent, UI_EVENT_CHANNEL_CAPACITY};
 use crate::domain::ids::{Mode, ProjectId};
 use crate::domain::job::RecordingJob;
+use crate::domain::prompt::PersistedPromptInputs;
 use crate::domain::snapshot::RecordingConfigSnapshot;
+use crate::domain::speech::heard_speech;
 use crate::domain::state::{AppState, Phase};
 use crate::error::{AppError, Result};
 use crate::history::models::{AttemptSource, SessionStatus};
@@ -60,7 +60,8 @@ use crate::platform::{
 
 use pipeline::{
     assemble_correction_prompts, assemble_normal_prompts, cancelled_correction_attempt,
-    correction_from_cleanup, diagnostic_session, session_from_cleanup, AssembledPrompts, PromptSet,
+    correction_from_cleanup, diagnostic_session, normal_keywords, session_from_cleanup,
+    AssembledPrompts, PromptSet,
 };
 
 /// Resolves a [`RecordingConfigSnapshot`] for the currently-active project at
@@ -97,9 +98,8 @@ pub struct ActorBackends {
 }
 
 /// Audio captured for a recording, already normalized + encoded to WAV by the
-/// time it reaches the pipeline for native capture. The serve API can inject
-/// other OpenAI-supported formats and carries their metadata alongside the
-/// bytes. Capture tests use the same ring-buffer path through FakeCapture so the
+/// time it reaches the pipeline.
+/// Capture tests use the same ring-buffer path through FakeCapture so the
 /// §16.1 traces don't need a `cpal` device (spec § 16.4 "CI does not exercise
 /// the cpal path").
 #[derive(Clone, Debug)]
@@ -112,23 +112,6 @@ pub struct CapturedAudio {
     pub duration_ms: u64,
     /// Diagnostics from normalization (e.g. saturation count) to persist.
     pub diagnostics: Vec<String>,
-}
-
-impl CapturedAudio {
-    /// A trivially-usable clip (≥ 300 ms) for serve callers that already hold
-    /// encoded audio bytes plus upload-derived metadata.
-    pub fn from_upload(
-        bytes: Vec<u8>,
-        format: crate::audio::UploadFormat,
-        duration_ms: u64,
-    ) -> Self {
-        CapturedAudio {
-            bytes,
-            format,
-            duration_ms,
-            diagnostics: Vec::new(),
-        }
-    }
 }
 
 /// Resources with the same capture lifetime live together; backend work remains
@@ -167,9 +150,9 @@ struct CorrectionContext {
     prior_clean: String,
     /// Original session snapshot (None ⇒ degraded no-context, FR-G7.5.b).
     snapshot: Option<RecordingConfigSnapshot>,
-    /// Persisted transcription (vocabulary) prompt reused for dictated-instruction
-    /// transcription (FR-G7.5.a). `None` ⇒ no vocabulary on dictation.
-    transcription_prompt: Option<String>,
+    /// The original session's transcription inputs, reused when refinement
+    /// instructions are dictated (FR-G7.5.a). `None` ⇒ no vocabulary on dictation.
+    prompt_inputs: Option<PersistedPromptInputs>,
     /// The current instruction text (typed or transcribed-from-dictation).
     instructions: String,
     /// Whether the current instructions came from dictation (source mapping).
@@ -216,8 +199,6 @@ pub struct StateActor {
     /// Cancellation token for the in-flight correction sub-stage (instruction
     /// transcription / correction cleanup). `Some` only while one is running.
     correction_cancel: Option<CancellationToken>,
-    /// Reply channel for an in-flight `serve` request (FR-G10.3).
-    serve_reply: Option<tokio::sync::oneshot::Sender<ServeResult>>,
     /// Set when a `QuitConfirmed` is consumed *mid-stage* by [`Self::await_stage`]
     /// (the command never reaches [`Self::handle`], so the run loop checks this
     /// flag to end after the stage finalizes its §5.3 durable persistence).
@@ -265,7 +246,6 @@ impl StateActor {
             capture: None,
             correction: None,
             correction_cancel: None,
-            serve_reply: None,
             quit_pending: false,
         };
         let handles = ActorHandles {
@@ -530,7 +510,6 @@ impl StateActor {
             Command::SubmitCorrection { instructions } => {
                 self.on_submit_correction(instructions).await
             }
-            Command::ServeTranscribe(req) => self.on_serve_transcribe(req).await,
             Command::QuitConfirmed => {
                 self.shutdown().await;
                 return true;
@@ -629,8 +608,7 @@ impl StateActor {
             return;
         }
 
-        // Hotkey clipboard/shell recordings never carry serve `context`.
-        self.run_normal_pipeline(job, audio, None).await;
+        self.run_normal_pipeline(job, audio).await;
     }
 
     /// Stop the stream, fully drain its ring, and normalize+encode the captured
@@ -683,39 +661,18 @@ impl StateActor {
 
     /// Drive transcription → cleanup → persist → clipboard for a normal job,
     /// listening for cancel/quit at each `await` (§ 9.1, § 5.3 cancel rows).
-    /// Serve vs. normal is distinguished by `self.serve_reply` (set in
-    /// [`on_serve_transcribe`]), so this takes no extra discriminator.
-    async fn run_normal_pipeline(
-        &mut self,
-        job: RecordingJob,
-        audio: CapturedAudio,
-        prior_output: Option<String>,
-    ) {
+    async fn run_normal_pipeline(&mut self, job: RecordingJob, audio: CapturedAudio) {
         let mode = job.mode;
         let set = PromptSet::for_mode(mode);
         let snapshot = &job.config_snapshot;
-        // `Some(non-empty)` only for a serve request with a `context` form field
-        // (FR-G10.3): it switches cleanup to file mode for both the persisted row
-        // and the prompt sent to Claude.
-        let prior_output = prior_output.as_deref();
 
         // --- Transcribe (Recording → Transcribing) ---
         self.set_phase(Phase::Transcribing);
-        // Build the vocabulary prompt now (assembled with empty transcript; the
-        // cleanup body is rebuilt after we have the raw text).
-        let pre = assemble_normal_prompts(
+        let keywords = normal_keywords(
             snapshot,
             set,
-            "",
             self.config.settings.prompt.transcription_cap_bytes,
-            // Vocab-only pre-pass: the cleanup body is rebuilt post-transcription,
-            // so file mode is irrelevant here.
-            None,
         );
-        let vocab = pre
-            .transcription_prompt
-            .clone()
-            .unwrap_or_else(|| crate::prompts::TRANSCRIPTION_BASE.into());
 
         // Safe diagnostic (length + duration only, never the bytes) so future
         // audio issues — e.g. an empty WAV reaching OpenAI — are diagnosable.
@@ -728,8 +685,8 @@ impl StateActor {
         let transcript = {
             let backend = self.backends.transcription.clone();
             let ctx = TranscriptionContext {
-                vocabulary_prompt: Some(&vocab),
-                language_hint: None,
+                prompt: None,
+                keywords: &keywords.terms,
                 audio_format: audio.format,
             };
             let fut = backend.transcribe(AudioBytes(audio.bytes), &ctx, job.cancel.clone());
@@ -748,7 +705,6 @@ impl StateActor {
                     Some("cancelled during transcription".into()),
                 )
                 .await;
-                self.fail_serve("cancelled");
                 self.finish_to_idle();
                 return;
             }
@@ -761,24 +717,27 @@ impl StateActor {
                     SessionStatus::TranscribeFailed,
                     None,
                     audio.duration_ms,
-                    Some(msg.clone()),
+                    Some(msg),
                 )
                 .await;
-                self.fail_serve(&msg);
                 self.finish_to_idle();
                 return;
             }
         };
 
+        if !heard_speech(&raw) {
+            self.backends.notification.notify(
+                NoticeLevel::Info,
+                "Shama",
+                "no speech heard — discarded",
+            );
+            self.finish_to_idle();
+            return;
+        }
+
         // --- Cleanup (Transcribing → Cleaning) ---
         self.set_phase(Phase::Cleaning);
-        let prompts = assemble_normal_prompts(
-            snapshot,
-            set,
-            &raw,
-            self.config.settings.prompt.transcription_cap_bytes,
-            prior_output,
-        );
+        let prompts = assemble_normal_prompts(snapshot, set, &raw, keywords);
 
         let outcome = {
             let backend = self.backends.cleanup.clone();
@@ -798,8 +757,7 @@ impl StateActor {
     }
 
     /// Persist the terminal normal-session row, set the clipboard, emit the
-    /// committed event, play the fallback sound when applicable, and reply to a
-    /// pending serve request (§ 9.1 step 7, FR-G10.3).
+    /// committed event, and play the fallback sound when applicable (§ 9.1 step 7).
     async fn commit_normal_session(
         &mut self,
         job: &RecordingJob,
@@ -830,7 +788,7 @@ impl StateActor {
                 job.config_snapshot.beep_enabled,
             );
         }
-        let session_id = match self.store.insert_session(new).await {
+        match self.store.insert_session(new).await {
             Ok(id) => {
                 self.state.last_session_id = Some(id);
                 self.emit(UiEvent::SessionCommitted {
@@ -838,7 +796,6 @@ impl StateActor {
                     status,
                     copied,
                 });
-                Some(id)
             }
             Err(e) => {
                 self.error(
@@ -846,13 +803,11 @@ impl StateActor {
                     format!("text produced, but history could not be saved: {e}"),
                 );
                 self.emit(UiEvent::ResultUnsaved {
-                    text: clipboard_text.clone(),
+                    text: clipboard_text,
                     copied,
                 });
-                None
             }
-        };
-        self.reply_serve_ok(&raw, &clipboard_text, status, session_id);
+        }
         self.finish_to_idle();
     }
 
@@ -901,7 +856,6 @@ impl StateActor {
     fn finish_to_idle(&mut self) {
         self.discard_recording_session();
         self.job = None;
-        self.serve_reply = None;
         self.set_phase(Phase::Idle);
     }
 
@@ -1067,13 +1021,10 @@ impl StateActor {
             .config_snapshot_json
             .as_deref()
             .and_then(|j| serde_json::from_str(j).ok());
-        let transcription_prompt: Option<String> = session
+        let prompt_inputs: Option<PersistedPromptInputs> = session
             .prompt_inputs_json
             .as_deref()
-            .and_then(|j| {
-                serde_json::from_str::<crate::domain::prompt::PersistedPromptInputs>(j).ok()
-            })
-            .and_then(|p| p.transcription_prompt);
+            .and_then(|j| serde_json::from_str(j).ok());
 
         match pipeline::evaluate_correctability(
             session.status,
@@ -1105,7 +1056,7 @@ impl StateActor {
             raw_transcript: session.raw_text.unwrap_or_default(),
             prior_clean: latest.unwrap_or_default(),
             snapshot,
-            transcription_prompt,
+            prompt_inputs,
             instructions: String::new(),
             dictated: false,
             attempt_started_at: None,
@@ -1212,13 +1163,10 @@ impl StateActor {
         // vocabulary prompt (FR-G7.5.a).
         let transcript = {
             let backend = self.backends.transcription.clone();
+            let inputs = ctx.prompt_inputs.as_ref();
             let ctx_t = TranscriptionContext {
-                vocabulary_prompt: Some(
-                    ctx.transcription_prompt
-                        .as_deref()
-                        .unwrap_or(crate::prompts::TRANSCRIPTION_BASE),
-                ),
-                language_hint: None,
+                prompt: inputs.and_then(|i| i.transcription_prompt.as_deref()),
+                keywords: inputs.map_or(&[], |i| &i.transcription_keywords),
                 audio_format: audio.format,
             };
             let fut = backend.transcribe(AudioBytes(audio.bytes), &ctx_t, cancel.clone());
@@ -1572,81 +1520,6 @@ impl StateActor {
     }
 
     // =======================================================================
-    // Serve (§ 9.1 via FR-G10)
-    // =======================================================================
-
-    /// Handle an HTTP `serve` transcription request (FR-G10.2/10.3). Rejected
-    /// with a 409-style error reply when a pipeline is already active; otherwise
-    /// it runs the normal clipboard pipeline and replies over the oneshot.
-    async fn on_serve_transcribe(&mut self, req: ServeTranscribe) {
-        if self.state.phase != Phase::Idle {
-            // 409 Conflict (FR-G10.2): the handler maps this Err to the body.
-            let _ = req
-                .reply
-                .send(Err(ServeError::Busy(self.state.phase.clone())));
-            return;
-        }
-        if self.state.health == crate::domain::Health::Setup {
-            let _ = req.reply.send(Err(ServeError::Unavailable(
-                "Save an OpenAI API key in Setup".into(),
-            )));
-            return;
-        }
-        // Resolve a per-request snapshot (FR-G10.6) from the projectPath, if any.
-        let (snapshot, _diag) = self
-            .backends
-            .snapshot_resolver
-            .resolve(None, req.project_path.as_deref());
-        let job = RecordingJob::new(Mode::Serve, None, snapshot);
-        self.state.mode = Mode::Serve;
-        self.job = Some(job.clone());
-        self.serve_reply = Some(req.reply);
-
-        // Serve audio arrives fully-formed. Sub-300 ms guard still applies, but
-        // the duration is unknown here; serve clips are assumed valid (the
-        // client recorded deliberately).
-        let audio = CapturedAudio::from_upload(
-            req.audio,
-            req.audio_format,
-            0, // Uploaded audio has no decoded duration.
-        );
-        self.set_phase(Phase::Recording); // brief; run_normal_pipeline advances it
-                                          // The `context` form field (FR-G10.3) flows into file-mode cleanup.
-        self.run_normal_pipeline(job, audio, req.context).await;
-    }
-
-    /// Reply OK to a pending serve request (FR-G10.3).
-    fn reply_serve_ok(
-        &mut self,
-        raw: &str,
-        clean: &str,
-        status: SessionStatus,
-        session_id: Option<i64>,
-    ) {
-        if let Some(reply) = self.serve_reply.take() {
-            let serve_status = match status {
-                SessionStatus::Ok => ServeStatus::Ok,
-                SessionStatus::CleanupFallback => ServeStatus::CleanupFallback,
-                // transcribe_failed / cancelled never reach here (handled by fail_serve).
-                _ => ServeStatus::CleanupFallback,
-            };
-            let _ = reply.send(Ok(ServeTranscribeResponse {
-                raw_text: raw.to_string(),
-                clean_text: clean.to_string(),
-                status: serve_status,
-                session_id,
-            }));
-        }
-    }
-
-    /// Reply with an error to a pending serve request (FR-G10.3 5xx mapping).
-    fn fail_serve(&mut self, error: &str) {
-        if let Some(reply) = self.serve_reply.take() {
-            let _ = reply.send(Err(ServeError::Transcription(error.into())));
-        }
-    }
-
-    // =======================================================================
     // Shutdown (§ 5.3 Quit rows / § 9.4 / FR-G9.4)
     // =======================================================================
 
@@ -1692,15 +1565,6 @@ impl StateActor {
                             // `handle`, so the flag carries the quit out).
                             self.quit_pending = true;
                             cancel.cancel();
-                        }
-                        Some(Command::ServeTranscribe(req)) => {
-                            // A serve request that arrives while a pipeline is
-                            // already running must be refused synchronously with
-                            // 409 semantics (FR-G10.2). `await_stage` would
-                            // otherwise drop the command (and its reply sender),
-                            // closing the oneshot — so we reply with the same
-                            // conflict encoding `on_serve_transcribe` uses.
-                            let _ = req.reply.send(Err(ServeError::Busy(self.state.phase.clone())));
                         }
                         Some(other) => {
                             // Any other command during a busy stage is ignored
@@ -2222,22 +2086,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transcription_sends_base_prompt_without_vocabulary() {
+    async fn transcription_sends_vocabulary_as_keywords() {
         let transcriber = Arc::new(FakeTranscriber::returning("hello"));
-        let mut builder = HarnessBuilder::new().transcription(transcriber.clone());
-        builder.snapshot.vocabulary_files.clear();
-        let mut h = builder.build().await;
+        let mut h = HarnessBuilder::new()
+            .transcription(transcriber.clone())
+            .build()
+            .await;
         h.send(Command::StartRecording(Mode::Clipboard)).await;
         h.supply(1000);
         h.send(Command::StopRecording).await;
-        assert_eq!(
-            transcriber
-                .last_vocabulary_prompt
-                .lock()
-                .unwrap()
-                .as_deref(),
-            Some(crate::prompts::TRANSCRIPTION_BASE)
-        );
+        assert!(transcriber
+            .last_keywords
+            .lock()
+            .unwrap()
+            .contains(&"Shama".to_string()));
+        assert_eq!(*transcriber.last_prompt.lock().unwrap(), None);
     }
 
     #[tokio::test]
@@ -2494,8 +2357,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persisted_transcription_prompt_carries_vocabulary() {
-        // FR-G7.5.a precondition: the original session persists its vocab prompt.
+    async fn persisted_prompt_inputs_carry_vocabulary() {
+        // FR-G7.5.a precondition: the original session persists its vocabulary.
         let mut h = HarnessBuilder::new().build().await;
         h.send(Command::StartRecording(Mode::Clipboard)).await;
         h.supply(1000);
@@ -2504,13 +2367,34 @@ mod tests {
         let session = h.store.get_session(sid).await.unwrap().unwrap();
         let pi: crate::domain::prompt::PersistedPromptInputs =
             serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap();
-        assert!(pi.transcription_prompt.unwrap().contains("Shama"));
+        assert!(pi.transcription_keywords.contains(&"Shama".to_string()));
         assert!(session.config_snapshot_json.is_some());
     }
 
     // =====================================================================
     // Sub-300ms discard (FR-G5.9) + cleanup fallback mapping
     // =====================================================================
+
+    #[tokio::test]
+    async fn recording_without_speech_is_discarded_and_leaves_the_clipboard_alone() {
+        let mut h = HarnessBuilder::new()
+            .transcription(Arc::new(FakeTranscriber::returning("[typing]")))
+            .build()
+            .await;
+        h.send(Command::StartRecording(Mode::Clipboard)).await;
+        h.supply(1000);
+        h.send(Command::StopRecording).await;
+        assert_eq!(h.phase(), Phase::Idle);
+        assert!(h.store.list_history(None, 10, 0).await.unwrap().is_empty());
+        assert_eq!(h.clipboard_last(), None);
+        assert!(h
+            .notifier
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body.contains("no speech heard")));
+    }
 
     #[tokio::test]
     async fn sub_300ms_recording_is_discarded_with_no_row() {
@@ -3053,13 +2937,11 @@ mod tests {
             .drain_events()
             .iter()
             .any(|e| matches!(e, UiEvent::DictationTranscribed { text } if text == "spoken fix")));
-        // The instruction transcription reused the original vocab prompt.
-        let seen = instr_transcriber
-            .last_vocabulary_prompt
-            .lock()
-            .unwrap()
-            .clone();
-        assert!(seen.unwrap().contains("Shama"));
+        // The instruction transcription reused the original vocabulary.
+        assert_eq!(
+            *instr_transcriber.last_keywords.lock().unwrap(),
+            ["Shama", "egui"]
+        );
 
         // Submit the dictated instruction → dictated correction.
         h.send(Command::SubmitCorrection {
@@ -3386,123 +3268,6 @@ mod tests {
     }
 
     // =====================================================================
-    // Serve (§ 9.1 via FR-G10): happy path + 409 conflict
-    // =====================================================================
-
-    #[tokio::test]
-    async fn serve_transcribe_happy_path_returns_clean_text() {
-        let mut h = HarnessBuilder::new().build().await;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        h.send(Command::ServeTranscribe(ServeTranscribe {
-            audio: vec![1, 2, 3, 4],
-            audio_format: crate::audio::UploadFormat::wav(),
-            project_path: None,
-            context: None,
-            reply: tx,
-        }))
-        .await;
-        assert_eq!(h.phase(), Phase::Idle);
-        let resp = rx.await.unwrap().unwrap();
-        assert_eq!(resp.clean_text, "Hello, world.");
-        assert_eq!(resp.raw_text, "hello world");
-        assert_eq!(resp.status, ServeStatus::Ok);
-        assert!(resp.session_id.unwrap() > 0);
-        // Persisted with mode = serve.
-        let session = h
-            .store
-            .get_session(resp.session_id.unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(session.mode, SessionMode::Serve);
-    }
-
-    #[tokio::test]
-    async fn serve_transcribe_409_when_busy() {
-        let mut h = HarnessBuilder::new().build().await;
-        // Enter Recording so the actor is busy.
-        h.send(Command::StartRecording(Mode::Clipboard)).await;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        h.send(Command::ServeTranscribe(ServeTranscribe {
-            audio: vec![1, 2, 3, 4],
-            audio_format: crate::audio::UploadFormat::wav(),
-            project_path: None,
-            context: None,
-            reply: tx,
-        }))
-        .await;
-        // Still recording; the serve request was rejected with a conflict error
-        // carrying the current state (FR-G10.2).
-        assert_eq!(h.phase(), Phase::Recording);
-        let err = rx.await.unwrap().unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("already in progress"));
-        assert!(msg.contains("recording"));
-    }
-
-    #[tokio::test]
-    async fn serve_transcribe_context_drives_file_mode_cleanup() {
-        // FR-G10.3 parity: a serve `context` switches cleanup to file mode. We
-        // assert the persisted prompt inputs (which the backend re-derives the
-        // same way) reflect the file-mode system prompt + <prior-output> block.
-        let mut h = HarnessBuilder::new().build().await;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        h.send(Command::ServeTranscribe(ServeTranscribe {
-            audio: vec![1, 2, 3, 4],
-            audio_format: crate::audio::UploadFormat::wav(),
-            project_path: None,
-            context: Some("# Doc\n\nEarlier paragraph.".to_string()),
-            reply: tx,
-        }))
-        .await;
-        let resp = rx.await.unwrap().unwrap();
-        let session = h
-            .store
-            .get_session(resp.session_id.unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        let pi: crate::domain::prompt::PersistedPromptInputs =
-            serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap();
-        assert_eq!(
-            pi.cleanup_system_prompt,
-            crate::prompts::file_mode::FILE_MODE_CLEANUP_SYSTEM_PROMPT
-        );
-        assert!(pi.cleanup_prompt.contains(
-            "Prior document content (continue from where this ends):\n<prior-output>\n# Doc\n\nEarlier paragraph.\n</prior-output>"
-        ));
-    }
-
-    #[tokio::test]
-    async fn serve_transcribe_without_context_stays_normal_cleanup() {
-        // No `context` ⇒ the normal cleanup system prompt, no <prior-output>.
-        let mut h = HarnessBuilder::new().build().await;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        h.send(Command::ServeTranscribe(ServeTranscribe {
-            audio: vec![1, 2, 3, 4],
-            audio_format: crate::audio::UploadFormat::wav(),
-            project_path: None,
-            context: None,
-            reply: tx,
-        }))
-        .await;
-        let resp = rx.await.unwrap().unwrap();
-        let session = h
-            .store
-            .get_session(resp.session_id.unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        let pi: crate::domain::prompt::PersistedPromptInputs =
-            serde_json::from_str(session.prompt_inputs_json.as_deref().unwrap()).unwrap();
-        assert_eq!(
-            pi.cleanup_system_prompt,
-            crate::prompts::CLEANUP_SYSTEM_PROMPT
-        );
-        assert!(!pi.cleanup_prompt.contains("<prior-output>"));
-    }
-
-    // =====================================================================
     // Active project persistence (§ 9.2)
     // =====================================================================
 
@@ -3618,9 +3383,8 @@ mod tests {
         );
         // Persist prompt inputs carrying a vocabulary transcription prompt.
         let pi = crate::domain::prompt::PersistedPromptInputs {
-            transcription_prompt: Some(
-                "Accurately transcribe the spoken audio. Domain vocabulary: Shama, egui.".into(),
-            ),
+            transcription_prompt: None,
+            transcription_keywords: vec!["Shama".into(), "egui".into()],
             cleanup_system_prompt: "sys".into(),
             cleanup_prompt: "clean".into(),
             config_snapshot_json: None,

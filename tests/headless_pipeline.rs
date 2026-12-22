@@ -1,33 +1,26 @@
-//! Headless end-to-end integration trace (build-layer **L5**).
+//! Headless trace of field dictation running beside the state actor (FR-G10.2).
 //!
-//! Boots the production [`StateActor`] on a real Tokio runtime with a real
-//! (temp) [`HistoryStore`] and **fake** transcription/cleanup/platform backends,
-//! then drives a full record → transcribe → clean → *session-committed* pipeline
-//! **without any eframe window** (spec § 16.1 deterministic actor trace, § 9.1
-//! pipeline). This is the L5 wiring smoke test: it proves the DI seams compose,
-//! the actor's run loop services commands, the watch/broadcast channels publish,
-//! and a durable `ok` session lands in SQLite — the same flow `main.rs` wires.
-//!
-//! The end-to-end audio is carried via the `serve` command path
-//! ([`Command::ServeTranscribe`]) because it threads encoded bytes straight through
-//! the running actor's pipeline and returns the durable result over a oneshot —
-//! a headless trace that needs no cpal device. The hotkey/clipboard path
-//! is covered by the colocated `#[cfg(test)]` actor unit tests in
-//! `src/actor/mod.rs`; here we exercise the *spawned* run loop the binary uses.
+//! Boots the production [`StateActor`] and [`FieldDictation`] the way `main.rs`
+//! wires them: one [`HistoryStore`], one event channel, shared backends. The
+//! backends are fakes and there is no eframe window. The trace proves that a
+//! dictation lands in history while everything the hotkeys own (phase,
+//! clipboard, microphone, correction target) stays as it was.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use shama::actor::{ActorBackends, SnapshotResolver, StateActor};
+use shama::audio::UploadFormat;
 use shama::backends::{
     AudioBytes, CleanupBackend, PreparedCleanup, RawTranscript, TranscriptionBackend,
     TranscriptionContext,
 };
 use shama::config::AppConfig;
-use shama::domain::commands::{Command, ServeStatus, ServeTranscribe};
+use shama::dictation::{DictationRequest, DictationStatus, FieldDictation};
+use shama::domain::events::UiEvent;
+use shama::domain::field::FieldContext;
 use shama::domain::ids::ProjectId;
 use shama::domain::snapshot::RecordingConfigSnapshot;
 use shama::domain::state::{AppState, Phase};
@@ -44,7 +37,6 @@ use shama::Result;
 
 struct FakeTranscriber {
     text: String,
-    fail: Option<String>,
 }
 #[async_trait::async_trait]
 impl TranscriptionBackend for FakeTranscriber {
@@ -54,10 +46,7 @@ impl TranscriptionBackend for FakeTranscriber {
         _ctx: &TranscriptionContext<'_>,
         _cancel: CancellationToken,
     ) -> Result<RawTranscript> {
-        match &self.fail {
-            Some(msg) => Err(shama::AppError::Transcription(msg.clone())),
-            None => Ok(RawTranscript(self.text.clone())),
-        }
+        Ok(RawTranscript(self.text.clone()))
     }
 }
 
@@ -107,22 +96,11 @@ impl SnapshotResolver for FixedResolver {
 }
 
 // ---------------------------------------------------------------------------
-// Harness: build the production actor + a temp store, spawn the run loop.
+// The trace.
 // ---------------------------------------------------------------------------
 
-struct Harness {
-    command_tx: tokio::sync::mpsc::Sender<Command>,
-    state_rx: tokio::sync::watch::Receiver<AppState>,
-    event_rx: tokio::sync::broadcast::Receiver<shama::domain::events::UiEvent>,
-    store: HistoryStore,
-    clipboard: Arc<RecordingClipboard>,
-    _tmp: tempfile::TempDir,
-}
-
-async fn boot(
-    transcriber: Arc<dyn TranscriptionBackend>,
-    cleanup: Arc<dyn CleanupBackend>,
-) -> Harness {
+#[tokio::test]
+async fn field_dictation_runs_beside_the_actor_without_disturbing_it() {
     let tmp = tempfile::tempdir().unwrap();
     let store = HistoryStore::open_at(
         tmp.path().join("history.sqlite"),
@@ -133,184 +111,87 @@ async fn boot(
     .await
     .unwrap()
     .0;
-
     let clipboard = Arc::new(RecordingClipboard::default());
     let backends = ActorBackends {
-        transcription: transcriber,
-        cleanup,
+        transcription: Arc::new(FakeTranscriber {
+            text: "hello world".into(),
+        }),
+        cleanup: Arc::new(FakeCleanup {
+            outcome: "Hello, world.".into(),
+        }),
         clipboard: clipboard.clone(),
         notification: Arc::new(NoopNotifier),
         feedback: Arc::new(NoopSound),
         snapshot_resolver: Arc::new(FixedResolver(RecordingConfigSnapshot::default())),
-        audio_capture: Arc::new(shama_capture_unavailable::Capture), // serve uploads never open a microphone
+        audio_capture: Arc::new(NoMicrophone),
     };
-
+    let dictation = FieldDictation {
+        transcription: backends.transcription.clone(),
+        cleanup: backends.cleanup.clone(),
+        snapshot_resolver: backends.snapshot_resolver.clone(),
+        store: store.clone(),
+        events: tokio::sync::broadcast::channel(1).0,
+        transcription_cap_bytes: 8 * 1024,
+    };
     let (actor, handles) = StateActor::new(
         backends,
         store.clone(),
         AppConfig::default(),
         AppState::default(),
     );
-    let command_tx = handles.command_tx.clone();
-    let state_rx = handles.state_rx.clone();
-    let event_rx = handles.event_tx.subscribe();
-    // Spawn the production run loop (the same one main.rs spawns).
+    let dictation = FieldDictation {
+        events: handles.event_tx.clone(),
+        ..dictation
+    };
+    let mut events = handles.event_tx.subscribe();
     tokio::spawn(actor.run());
 
-    Harness {
-        command_tx,
-        state_rx,
-        event_rx,
-        store,
-        clipboard,
-        _tmp: tmp,
-    }
-}
-
-/// Wait (bounded) until `pred` over the latest published state holds.
-async fn wait_state<F: Fn(&AppState) -> bool>(
-    rx: &mut tokio::sync::watch::Receiver<AppState>,
-    pred: F,
-) -> AppState {
-    for _ in 0..200 {
-        if pred(&rx.borrow()) {
-            return rx.borrow().clone();
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(25), rx.changed()).await;
-    }
-    panic!("state predicate never satisfied; last = {:?}", rx.borrow());
-}
-
-// ---------------------------------------------------------------------------
-// The end-to-end trace.
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn record_transcribe_clean_commits_session_end_to_end() {
-    let mut h = boot(
-        Arc::new(FakeTranscriber {
-            text: "hello world".into(),
-            fail: None,
-        }),
-        Arc::new(FakeCleanup {
-            outcome: "Hello, world.".into(),
-        }),
-    )
-    .await;
-
-    // Full record→transcribe→clean→commit via the serve path (carries encoded audio
-    // straight through the running actor and replies with the durable result).
-    let (reply_tx, reply_rx) = oneshot::channel();
-    h.command_tx
-        .send(Command::ServeTranscribe(ServeTranscribe {
-            audio: b"RIFF....headless-wav".to_vec(),
-            audio_format: shama::audio::UploadFormat::wav(),
-            project_path: None,
-            context: None,
-            reply: reply_tx,
-        }))
+    let request = DictationRequest {
+        audio: b"webm bytes".to_vec(),
+        audio_format: UploadFormat::from_upload(Some("recording.webm"), None),
+        project_path: None,
+        field: Some(
+            FieldContext::from_json(r#"{"field":{"label":"Comment","format":"markdown"}}"#)
+                .unwrap(),
+        ),
+    };
+    let transcript = dictation
+        .listen(request)
         .await
+        .unwrap()
+        .expect("speech was heard");
+    let done = dictation.write(transcript).await;
+    assert_eq!(done.raw_text, "hello world");
+    assert_eq!(done.clean_text, "Hello, world.");
+    assert_eq!(done.status, DictationStatus::Ok);
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("no event arrived")
         .unwrap();
+    assert_eq!(
+        event,
+        UiEvent::HistoryChanged,
+        "history refreshes, no toast"
+    );
 
-    let resp = tokio::time::timeout(Duration::from_secs(5), reply_rx)
-        .await
-        .expect("pipeline timed out")
-        .expect("actor dropped the reply")
-        .expect("serve transcription failed");
-
-    // The durable result is an `ok` session with the cleaned text.
-    assert_eq!(resp.status, ServeStatus::Ok);
-    assert_eq!(resp.raw_text, "hello world");
-    assert_eq!(resp.clean_text, "Hello, world.");
-    assert!(resp.session_id.unwrap() > 0);
-
-    // Back to Idle after commit.
-    wait_state(&mut h.state_rx, |s| s.phase == Phase::Idle).await;
-
-    // SessionCommitted event was broadcast for this session.
-    let mut saw_commit = false;
-    while let Ok(ev) = h.event_rx.try_recv() {
-        if matches!(
-            ev,
-            shama::domain::events::UiEvent::SessionCommitted { session_id, .. }
-                if Some(session_id) == resp.session_id
-        ) {
-            saw_commit = true;
-        }
-    }
-    assert!(saw_commit, "expected a SessionCommitted event");
-
-    // The durable SQLite row matches (mode=serve, status=ok, cleaned text).
-    let session = h
-        .store
-        .get_session(resp.session_id.unwrap())
+    let session = store
+        .get_session(done.session_id.unwrap())
         .await
         .unwrap()
         .expect("session row");
     assert_eq!(session.mode, SessionMode::Serve);
     assert_eq!(session.status, SessionStatus::Ok);
-    assert_eq!(session.clean_text.as_deref(), Some("Hello, world."));
-    assert_eq!(session.raw_text.as_deref(), Some("hello world"));
 
-    // The clipboard received the cleaned text (§ 9.1 step 7).
-    assert_eq!(
-        h.clipboard.last.lock().unwrap().as_deref(),
-        Some("Hello, world.")
-    );
-
-    // last_session_id now points at the committed session (correction-eligible).
-    let final_state = h.state_rx.borrow().clone();
-    assert_eq!(final_state.last_session_id, resp.session_id);
+    let state = handles.state_rx.borrow().clone();
+    assert_eq!(state.phase, Phase::Idle);
+    assert_eq!(state.last_session_id, None);
+    assert_eq!(*clipboard.last.lock().unwrap(), None);
 }
 
-/// A transcription failure produces a `transcribe_failed` durable row and a
-/// 5xx-style serve error, without committing an `ok` session (§ 9.1 step 8).
-#[tokio::test]
-async fn transcription_failure_writes_failed_row_and_errs() {
-    let mut h = boot(
-        Arc::new(FakeTranscriber {
-            text: String::new(),
-            fail: Some("openai 500".into()),
-        }),
-        Arc::new(FakeCleanup {
-            outcome: "unused".into(),
-        }),
-    )
-    .await;
-
-    let (reply_tx, reply_rx) = oneshot::channel();
-    h.command_tx
-        .send(Command::ServeTranscribe(ServeTranscribe {
-            audio: b"RIFF....bad".to_vec(),
-            audio_format: shama::audio::UploadFormat::wav(),
-            project_path: None,
-            context: None,
-            reply: reply_tx,
-        }))
-        .await
-        .unwrap();
-
-    let result = tokio::time::timeout(Duration::from_secs(5), reply_rx)
-        .await
-        .expect("timed out")
-        .expect("actor dropped reply");
-    assert!(result.is_err(), "expected a pipeline error");
-
-    wait_state(&mut h.state_rx, |s| s.phase == Phase::Idle).await;
-
-    // A transcribe_failed diagnostic row exists; no ok session was committed.
-    let rows = h.store.list_history(None, 10, 0).await.unwrap();
-    assert!(rows
-        .iter()
-        .any(|r| r.session.status == SessionStatus::TranscribeFailed));
-    assert!(!rows.iter().any(|r| r.session.status == SessionStatus::Ok));
-}
-
-mod shama_capture_unavailable {
-    pub struct Capture;
-    impl shama::audio::capture::AudioCapture for Capture {
-        fn open(&self) -> shama::Result<shama::audio::capture::CaptureSession> {
-            panic!("serve must not open the microphone")
-        }
+struct NoMicrophone;
+impl shama::audio::capture::AudioCapture for NoMicrophone {
+    fn open(&self) -> shama::Result<shama::audio::capture::CaptureSession> {
+        panic!("field dictation must not open the microphone")
     }
 }

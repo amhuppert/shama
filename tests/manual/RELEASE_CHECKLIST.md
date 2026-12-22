@@ -113,12 +113,14 @@ The NSPanel/Spaces checks are macOS-only. Use the final item on Linux/X11.
 
 ## 9. HTTP server (FR-G10)
 
-- [ ] **`serve` accepts a request while idle:** `POST /transcribe` with a WAV
-      returns the GUI shape `{ rawText, cleanText, status, sessionId }`.
-- [ ] **Concurrent recording refused cleanly:** a `serve` request during an
-      active hotkey recording returns `409 { error, state }`; a hotkey during an
-      active `serve` pipeline is ignored with the § 5.3 notice.
-- [ ] **`GET /health`** returns `{ status, version, activeJob }`.
+- [ ] **Dictation from a browser:** `cargo test --test live_openai -- --ignored`
+      transcribes the WebM/Opus fixture, and a clip recorded in Command Center
+      comes back as cleaned text.
+- [ ] **Field prompts:** `cargo test --test live_field_prompts -- --ignored`
+      passes against the installed Claude CLI.
+- [ ] **Independent of the hotkeys:** a `POST /transcribe` during an active
+      hotkey recording completes; the indicator, clipboard, and hotkey recording
+      are unaffected.
 - [ ] **Default-port collision with legacy TS serve (FR-G10.8):** when `7880` is
       held by a legacy TS `serve`, the Fix-deps panel says "legacy TS serve is
       already running on this port", not a generic bind error.

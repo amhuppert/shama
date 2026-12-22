@@ -103,6 +103,23 @@ impl ClaudeCliCleanup {
         }
     }
 }
+/// Say why Claude stopped. The CLI reports failures such as an expired login or
+/// a usage limit on stdout, so both streams are read; the first line is enough to
+/// act on and cannot carry a whole prompt into the logs.
+fn describe_exit(output: &ProcessOutput) -> String {
+    const MAX_CHARS: usize = 160;
+    let reason = [&output.stderr, &output.stdout]
+        .into_iter()
+        .flat_map(|stream| stream.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(MAX_CHARS).collect::<String>())
+        .unwrap_or_else(|| "no output".into());
+    match output.exit_code {
+        Some(code) => format!("claude exited with code {code}: {reason}"),
+        None => format!("claude was stopped by a signal: {reason}"),
+    }
+}
 #[async_trait]
 impl CleanupBackend for ClaudeCliCleanup {
     async fn clean(&self, input: &PreparedCleanup, cancel: CancellationToken) -> Result<String> {
@@ -119,11 +136,7 @@ impl CleanupBackend for ClaudeCliCleanup {
             return Err(AppError::Cleanup("claude cleanup timed out".into()));
         }
         if output.exit_code != Some(0) {
-            return Err(AppError::Cleanup(format!(
-                "claude exited with {:?}: {} stderr chars",
-                output.exit_code,
-                output.stderr.chars().count()
-            )));
+            return Err(AppError::Cleanup(describe_exit(&output)));
         }
         let text = output.stdout.trim();
         if text.is_empty() {
@@ -289,8 +302,12 @@ mod unsupported {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::pipeline::{assemble_correction_prompts, assemble_normal_prompts, PromptSet};
+    use crate::actor::pipeline::{
+        assemble_correction_prompts, assemble_field_prompts, assemble_normal_prompts, PromptSet,
+    };
+    use crate::domain::field::FieldContext;
     use crate::domain::snapshot::{FileSource, RecordingConfigSnapshot, ResolvedFileSnapshot};
+    use crate::prompts::keywords::Keywords;
     use std::sync::Mutex;
     struct FakeSpawn {
         result: Mutex<Option<Result<ProcessOutput>>>,
@@ -345,14 +362,13 @@ mod tests {
     async fn sends_prepared_shell_prompts_and_model() {
         let snap = snapshot();
         for prompts in [
-            assemble_normal_prompts(&snap, PromptSet::Shell, "raw", 8192, None),
+            assemble_normal_prompts(&snap, PromptSet::Shell, "raw", Keywords::default()),
             assemble_correction_prompts(&snap, PromptSet::Shell, "raw", "prior", "refine"),
-            assemble_normal_prompts(
+            assemble_field_prompts(
                 &snap,
-                PromptSet::Clipboard,
+                &FieldContext::from_json(r#"{"field":{"label":"Name","format":"title"}}"#).unwrap(),
                 "raw",
-                8192,
-                Some("prior document"),
+                Keywords::default(),
             ),
         ] {
             let persisted = prompts.to_persisted(&snap, &[]);
@@ -379,7 +395,8 @@ mod tests {
     #[tokio::test]
     async fn large_prompt_goes_to_stdin_with_identical_flags() {
         let input =
-            assemble_normal_prompts(&snapshot(), PromptSet::Shell, "raw", 8192, None).cleanup;
+            assemble_normal_prompts(&snapshot(), PromptSet::Shell, "raw", Keywords::default())
+                .cleanup;
         let (backend, fake) = backend(Ok(output()), 1);
         backend
             .clean(&input, CancellationToken::new())
@@ -398,7 +415,8 @@ mod tests {
     #[tokio::test]
     async fn transport_reports_failures_without_selecting_fallback_policy() {
         let input =
-            assemble_normal_prompts(&snapshot(), PromptSet::Shell, "raw", 8192, None).cleanup;
+            assemble_normal_prompts(&snapshot(), PromptSet::Shell, "raw", Keywords::default())
+                .cleanup;
         let mut nonzero = output();
         nonzero.exit_code = Some(1);
         let mut empty = output();
@@ -422,6 +440,25 @@ mod tests {
             backend.clean(&input, CancellationToken::new()).await,
             Err(AppError::Cancelled)
         ));
+    }
+    #[test]
+    fn a_failed_exit_quotes_the_first_line_claude_printed() {
+        let mut failed = output();
+        failed.exit_code = Some(1);
+        failed.stdout = "\nClaude usage limit reached\nsecond line".into();
+        assert_eq!(
+            describe_exit(&failed),
+            "claude exited with code 1: Claude usage limit reached"
+        );
+        failed.stderr = "x".repeat(500);
+        assert!(describe_exit(&failed).len() < 200);
+        failed.stdout.clear();
+        failed.stderr.clear();
+        failed.exit_code = None;
+        assert_eq!(
+            describe_exit(&failed),
+            "claude was stopped by a signal: no output"
+        );
     }
     #[cfg(unix)]
     async fn descendant_fixture(cancel_after: Option<Duration>) -> Result<ProcessOutput> {

@@ -43,6 +43,7 @@ use shama::bootstrap::{
     APP_META_CLAUDE_PATH,
 };
 use shama::config::{AppConfig, AppPaths};
+use shama::dictation::FieldDictation;
 use shama::domain::commands::Command;
 use shama::domain::events::UiEvent;
 use shama::domain::ids::HotkeyId;
@@ -330,12 +331,12 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
     ));
 
     let backends = ActorBackends {
-        transcription,
-        cleanup,
+        transcription: transcription.clone(),
+        cleanup: cleanup.clone(),
         clipboard: platform.clipboard.clone(),
         notification: platform.notification.clone(),
         feedback: platform.feedback_sound.clone(),
-        snapshot_resolver: resolver,
+        snapshot_resolver: resolver.clone(),
         // Live cpal capture (spec § 5.7). A denied/absent mic surfaces as an
         // `open()` Err at record time → the actor notifies + returns to Idle.
         audio_capture: Arc::new(shama::audio::capture::CpalCapture),
@@ -409,7 +410,14 @@ async fn build_services(paths: &AppPaths, config: AppConfig) -> Result<Services>
     // --- HTTP serve server (FR-G10), if enabled. ---
     let bind_diagnostic = spawn_server(
         &config,
-        command_tx.clone(),
+        FieldDictation {
+            transcription,
+            cleanup,
+            snapshot_resolver: resolver,
+            store: store.clone(),
+            events: event_tx.clone(),
+            transcription_cap_bytes: config.settings.prompt.transcription_cap_bytes,
+        },
         state_rx.clone(),
         platform.notification.clone(),
     )
@@ -711,13 +719,13 @@ fn hotkey_to_command(id: HotkeyId) -> Command {
 /// Fix-dependencies panel + tray badge render the warning.
 async fn spawn_server(
     config: &AppConfig,
-    command_tx: mpsc::Sender<Command>,
+    dictation: FieldDictation,
     state_rx: watch::Receiver<AppState>,
     notification: Arc<dyn NotificationBackend>,
 ) -> Option<server::BindDiagnostic> {
     match server::bind(&config.settings.serve).await {
         BindOutcome::Bound(listener) => {
-            let st = ServerState::new(command_tx, state_rx, &config.settings.serve);
+            let st = ServerState::new(dictation, state_rx, &config.settings.serve);
             let addr = listener.local_addr().ok();
             tokio::spawn(async move {
                 if let Err(e) = server::serve(listener, st).await {

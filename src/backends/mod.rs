@@ -25,12 +25,15 @@ pub struct RawTranscript(pub String);
 
 /// Inputs to OpenAI transcription beyond the audio itself (spec § 6).
 pub struct TranscriptionContext<'a> {
-    /// Vocabulary prompt built from `voice.json` `vocabularyFile` entries.
-    pub vocabulary_prompt: Option<&'a str>,
-    /// Optional language hint (unused by the gpt-4o-transcribe default path).
-    pub language_hint: Option<&'a str>,
+    /// A sentence about the recording, such as which field it is dictated into.
+    pub prompt: Option<&'a str>,
+    /// Literal terms the audio may contain: `voice.json` vocabulary, then any
+    /// terms the caller supplied. Must already satisfy
+    /// [`crate::prompts::keywords::is_valid_keyword`], because OpenAI rejects the
+    /// whole request over one bad keyword.
+    pub keywords: &'a [String],
     /// Canonical filename/MIME for the audio bytes. Native capture is WAV;
-    /// `serve` uploads preserve the legacy client format.
+    /// field dictation keeps the browser's format.
     pub audio_format: UploadFormat,
 }
 
@@ -46,7 +49,7 @@ pub struct PreparedCleanup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CleanupOperation {
     Normal,
-    File,
+    Field,
     Correction,
 }
 
@@ -83,12 +86,13 @@ mod fakes {
     /// Scriptable fake transcription backend for actor tests.
     ///
     /// Responds with a canned [`RawTranscript`] or error, records the last
-    /// vocabulary prompt seen, and honors a pre-cancelled token.
+    /// prompt and keywords seen, and honors a pre-cancelled token.
     #[derive(Default)]
     pub struct FakeTranscriber {
         pub response: Option<RawTranscript>,
         pub error: Option<String>,
-        pub last_vocabulary_prompt: Mutex<Option<String>>,
+        pub last_prompt: Mutex<Option<String>>,
+        pub last_keywords: Mutex<Vec<String>>,
     }
 
     impl FakeTranscriber {
@@ -117,8 +121,8 @@ mod fakes {
             ctx: &TranscriptionContext<'_>,
             cancel: CancellationToken,
         ) -> Result<RawTranscript> {
-            *self.last_vocabulary_prompt.lock().unwrap() =
-                ctx.vocabulary_prompt.map(|s| s.to_string());
+            *self.last_prompt.lock().unwrap() = ctx.prompt.map(str::to_string);
+            *self.last_keywords.lock().unwrap() = ctx.keywords.to_vec();
             if cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
             }

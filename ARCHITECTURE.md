@@ -31,7 +31,7 @@ The behavior contract is [voice-to-text-gui-spec.md](voice-to-text-gui-spec.md);
 
 `main.rs` composes services and owns egui/native UI objects. `Services` holds the platform handles, database, project catalog, configuration, and actor channels. There is no global service registry.
 
-`actor/mod.rs` owns phase, readiness, active project, correction target, and pipeline admission. UI, tray, hotkeys, and HTTP send `Command` values. Hotkeys send record-toggle intent; only the actor interprets the current phase. Shared command dispatch remains active during backend awaits, so project and readiness changes are not lost. History opens only after `HistoryRequested`; history mutations are admitted only while idle.
+`actor/mod.rs` owns phase, readiness, active project, correction target, and admission to the hotkey pipeline. UI, tray, and hotkeys send `Command` values. Hotkeys send record-toggle intent; only the actor interprets the current phase. Shared command dispatch remains active during backend awaits, so project and readiness changes are not lost. History opens only after `HistoryRequested`; history mutations are admitted only while idle.
 
 The actor publishes latest state through `watch` and discrete outcomes through `broadcast`. Phase predicates are exhaustive and cancel availability is derived. Correction failure has its own event; generic errors do not imply a failed correction. Clipboard success is explicit in result events. `WakeSender` wakes egui whenever deferred/background UI work is queued.
 
@@ -39,15 +39,17 @@ The actor publishes latest state through `watch` and discrete outcomes through `
 
 A `RecordingJob` captures mode, project, configuration snapshot, and cancellation token. Snapshot files are read with a byte limit and one sentinel byte; an exhausted total budget prevents further reads. Project switches affect the next job.
 
-`ActiveCapture` owns the capture session, samples, monotonic start, and duration limit. Native callbacks write to the bounded ring and latch stream/overflow failures. The actor drains periodically, stops at the normal/shell/instruction cap, and rejects unreliable audio. Stopping normalizes once and encodes directly to an owned WAV buffer. Uploads remain bounded in memory and move directly to the actor; their undecoded duration is recorded as unknown (zero).
+`ActiveCapture` owns the capture session, samples, monotonic start, and duration limit. Native callbacks write to the bounded ring and latch stream/overflow failures. The actor drains periodically, stops at the normal/shell/instruction cap, and rejects unreliable audio. Stopping normalizes once and encodes directly to an owned WAV buffer. Uploads remain bounded in memory and move directly to `FieldDictation`; their undecoded duration is recorded as unknown (zero).
 
-`actor/pipeline.rs` assembles prompts and applies outcome policy. A `PreparedCleanup` contains the exact system prompt, user prompt, model, and operation. Both execution and history use this value. Cleanup backends return text or an error; normal failures preserve raw text, while correction failures preserve the previous revision. The transcription base sentence is sent even when the separately persisted vocabulary prompt is absent.
+`actor/pipeline.rs` assembles prompts and applies outcome policy. A `PreparedCleanup` contains the exact system prompt, user prompt, model, and operation. Both execution and history use this value. Cleanup backends return text or an error; normal failures preserve raw text, while correction failures preserve the previous revision. A transcript without words ends the pipeline before cleanup (`domain/speech.rs`), because Claude answers an empty transcript instead of cleaning it.
+
+`dictation.rs` owns HTTP dictation. It shares the actor's backends, resolver, history, and event channel, and holds no state of its own, so requests run concurrently and never touch the phase, clipboard, or correction target. The work is two futures: `listen` ends with the raw transcript and `write` with the cleaned text, which is what lets the server stream one before the other. Dropping either future is how a request is cancelled. `domain/field.rs` describes the destination field and `prompts/field.rs` turns it into prompts; on-screen text reaches Claude only.
 
 `backends/openai.rs` resolves the key through its injected credential reader for each request. Saving a key updates actor readiness and works in the same launch. Environment fallback remains subject to the existing development gate.
 
 `backends/claude_cli.rs` owns the child process group, stdin, stdout, and stderr under one deadline. Timeout/cancel drops pipe operations and escalates the whole group from SIGTERM to SIGKILL even if the leader has already exited. Reader/writer tasks are not detached. Linux uses stdin for the user prompt; macOS uses argv below its configured combined-size cap and stdin above it.
 
-Clipboard delivery and history persistence are independent. A failed write does not discard produced text or advance `last_session_id`. If both delivery and saving fail, the UI retains the text in a recovery window. HTTP returns produced text with `sessionId: null` and `historySaved: false` when saving fails. Typed `ServeError` values own HTTP error classification; normal cleanup cancellation remains a successful raw fallback.
+Clipboard delivery and history persistence are independent. A failed write does not discard produced text or advance `last_session_id`. If both delivery and saving fail, the UI retains the text in a recovery window. HTTP returns produced text with `sessionId: null` and `historySaved: false` when saving fails. Normal cleanup cancellation remains a successful raw fallback.
 
 ## Projects and history
 

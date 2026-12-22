@@ -306,13 +306,15 @@ impl HistoryStore {
     /// **in one transaction** (spec § 7). `last_session_id` is updated only for
     /// rows whose status is correction-eligible (`ok` / `cleanup_fallback`);
     /// failures/cancellations leave it unchanged (spec § 7 `app_meta` rules,
-    /// FR-G5.10). Returns the new session id.
+    /// FR-G5.10). Field dictation leaves it unchanged too: its text went into
+    /// another app, so "correct last" keeps pointing at the last recording made
+    /// in Shama. Returns the new session id.
     pub async fn insert_session(&self, new: NewSession) -> Result<i64> {
         self.conn
             .call(move |c| {
                 let tx = c.transaction()?;
                 let id = insert_session_tx(&tx, &new)?;
-                if new.status.is_correctable() {
+                if new.status.is_correctable() && new.mode != SessionMode::Serve {
                     set_last_session_id_tx(&tx, id)?;
                 }
                 tx.commit()?;
@@ -634,7 +636,7 @@ mod tests {
             raw_text: Some(format!("raw {clean}")),
             clean_text: Some(clean.to_string()),
             duration_ms: 1000,
-            transcription_model: "gpt-4o-transcribe".into(),
+            transcription_model: "gpt-transcribe".into(),
             cleanup_model: Some("claude-sonnet-4-5".into()),
             mode: SessionMode::Clipboard,
             cleanup_fallback: false,
@@ -734,6 +736,19 @@ mod tests {
         let got = s.get_session(id).await.unwrap().unwrap();
         assert_eq!(got.clean_text.as_deref(), Some("hello"));
         assert_eq!(got.status, SessionStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn field_dictation_does_not_bump_last_session_id() {
+        let s = fresh_store().await;
+        let own = s
+            .insert_session(ok_session(1, None, "hotkey"))
+            .await
+            .unwrap();
+        let mut field = ok_session(2, None, "typed into another app");
+        field.mode = SessionMode::Serve;
+        s.insert_session(field).await.unwrap();
+        assert_eq!(s.last_session_id().await.unwrap(), Some(own));
     }
 
     #[tokio::test]
